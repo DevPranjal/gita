@@ -10,51 +10,56 @@ import os
 from typing import Any, Literal
 
 from . import tools
-from ..legacy import legacy_enabled
 
-LEGACY_SERVER_INSTRUCTIONS = """\
+SERVER_INSTRUCTIONS = """\
 gita gives you context diffs instead of line diffs.
 
-Start with gita_diff for a headline and a list of changed entities. It is cheap.
-Then drill only where you need to:
-  gita_expand   children of a rolled-up entity ("Parent (+4 nested)")
-  gita_show     the exact hunks for one entity  -- the expensive layer
+Start with gita_diff: by default it returns headline, changed entities, and code
+hunks in one call. If `truncated` is false, all material hunks are already shown
+-- do not re-call gita_diff (or switch to brief=true).
+When `truncated` is true, inspect `omitted` / `next` and drill only where needed:
+  gita_expand   children of a rolled-up container ("Parent (+4 nested)") or all
+                changed entities in a file path
+  gita_show     exact hunks for one entity (accepts entity ID, bare name, or file path)
 
-gita_diff takes `filter` to restrict to entities matching a term, and
-`interface_only` to show just the changes that can break a caller. Both are
-exact; gita does not guess at intent.
+gita_diff takes `filter` to restrict to entities or paths matching a term, and
+`interface_only` to show just the changes that can break a caller. Pass
+base="HEAD", head=null to any of gita_diff / gita_expand / gita_show to inspect
+uncommitted working-tree changes. Both filters are exact; gita does not guess.
 
 Use gita_history with entity for one function, or base/head for a commit range.
-History is indexed by default; indexed=true is a compatibility no-op.
-Set legacy=true only to reconstruct unindexed history. History
+Set indexed=true for persistent lineage or recorded range events. History
 includes exact-source patches within budget; brief=true skips source reads.
 Inspect each event's patch_status: omitted_budget retains retrievable source
 references; unavailable marks missing or non-UTF-8 source, never an empty edit.
-Range events include intermediate changes; gita_diff --indexed currently uses those events
-too, not a net endpoint comparison. Plain gita_diff compares endpoints.
+Range events in gita_history include intermediate changes (including reverted
+edits); gita_diff compares net endpoints (with indexed=true using persistent
+indexed identities).
 
 The indexed workflow is gita_index(action="status"), an explicit build if needed,
-then gita_id -> gita_history/gita_state -> gita_source. gita_entities lists a
-file's occurrences. Reads never build an index and exclude uncommitted work.
-Keep returned scopes, generations, occurrences and cursors together. Report
-partial coverage or ambiguity instead of treating it as proof of absence.
-Use budget/limit and continuation cursors; source is never silently truncated.
-gita_index build/gc mutate only the local index; verify is not yet available.
-There is no caller graph, semantic equivalence proof, or merge-safety verdict.
-"""
-
-SERVER_INSTRUCTIONS = """\
-Gita provides published indexed entity evidence.
-Start with gita_index(action="status"); build explicitly if needed.
-Use gita_id -> gita_history/gita_state -> gita_source.
-gita_entities lists a file's recorded occurrences.
-History is indexed by default; indexed is a compatibility no-op.
-Range history returns intermediate events, not endpoint diffs.
-Reads never build or parse; working-tree/staged/untracked queries are out of scope.
-Keep scope, generation, occurrence references and continuation cursors together.
-Report ambiguity and partial coverage. Source is never silently truncated.
-Patches are included within budget unless brief=true; inspect patch_status.
-Verification is unavailable; there is no semantic equivalence or merge-safety verdict.
+then gita_context (flagship one-shot pre-edit briefing: identity, source, live
+working-tree delta, churn/oscillation risk, recent material history, and top
+historically coupled siblings & tests in one <3,000-token call), gita_hotspots
+(highest-churn, oscillatory, and risky entities across the repo), gita_entity
+(identity, state and exact committed source), gita_history, gita_related
+(historically co-changed entities/tests across files and languages), or
+gita_impact (coupled live entities NOT yet edited in your working tree or PR
+range). gita_id, gita_state, gita_source and gita_entities remain available for
+targeted queries. gita_source, gita_entity, and gita_context accept short occ1_
+prefixes as well as names/locators/EID prefixes. Indexed responses default to
+compact envelopes; pass provenance=true for full cryptographic audit metadata.
+Reads never build an index and exclude uncommitted work (except gita_diff with
+indexed=true, head=null, gita_impact with head=null, and gita_context with
+include_worktree=true, which overlay dirty working-tree files read-only). Keep
+returned scopes, generations, occurrences and cursors together. Report partial
+coverage or ambiguity instead of treating it as proof of absence. Use
+budget/limit and continuation cursors; gita_source never silently truncates
+source, while gita_context trims patches/source explicitly in its budget field.
+gita_index build/gc mutate only the local index; action="verify" (with optional
+source_check=true) audits integrity read-only. gita_related, gita_impact,
+gita_hotspots, and gita_context report historical co-change and churn evidence
+(not a static call graph); there is no caller graph, semantic equivalence proof,
+or merge-safety verdict.
 """
 
 
@@ -64,7 +69,6 @@ def _default_repo() -> str:
 
 def build_server(repo_path: str | None = None):
     """Construct the MCP server. Imported lazily so the CLI works without the SDK."""
-    enabled = legacy_enabled()
     # Absolute import: this resolves to the SDK, not to the enclosing gita.mcp.
     try:
         from mcp.server import MCPServer as _Server  # SDK 2.x
@@ -78,44 +82,43 @@ def build_server(repo_path: str | None = None):
             ) from error
 
     root = repo_path or _default_repo()
-    instructions = SERVER_INSTRUCTIONS
-    if enabled:
-        instructions += "\nLegacy opt-in enabled (GITA_ENABLE_LEGACY=1).\n" + LEGACY_SERVER_INSTRUCTIONS
-    server = _Server("gita", instructions=instructions)
+    server = _Server("gita", instructions=SERVER_INSTRUCTIONS)
 
-    def legacy_tool():
-        return server.tool() if enabled else lambda function: function
-
-    @legacy_tool()
+    @server.tool()
     def gita_diff(base: str = tools.DEFAULT_BASE, head: str | None = tools.DEFAULT_HEAD,
                   budget: int = tools.DEFAULT_BUDGET, filter: str = "",
                   interface_only: bool = False, repo: str = "", brief: bool = False,
                   intent: str = "", patch: bool = False, indexed: bool = False,
                   scope: str | None = None, generation: str | None = None) -> dict:
-        """Context diff between two revisions: headline plus changed entities.
+        """Context diff between two revisions: headline, changed entities, and code hunks.
 
-        `filter` restricts to entities matching a term; `interface_only` shows
-        potential interface changes, not proven breakage. Pass base="HEAD",
-        head=null for uncommitted work. indexed=true reads range events, not net
-        endpoint changes, and requires a built index.
+        By default includes code hunks so a single call suffices when `truncated`
+        is false. When `truncated` is true, use `omitted`/`next` with `gita_show`,
+        `gita_expand`, or `gita_diff(filter=...)` rather than re-calling with
+        `brief=true`. `filter` restricts to entities or paths matching a term;
+        `interface_only` shows potential interface changes, not proven breakage.
+        Pass base="HEAD", head=null for uncommitted work. indexed=true compares
+        net endpoints using persistent indexed identities (and overlays
+        dirty/untracked working-tree files read-only when head=null); requires a
+        built index.
         """
         return tools.diff_tool(repo or root, base=base, head=head, budget=budget,
                                filter=filter, interface_only=interface_only, brief=brief,
                                intent=intent, patch=patch, indexed=indexed, scope=scope,
                                generation=generation)
 
-    @legacy_tool()
+    @server.tool()
     def gita_expand(entity: str, base: str = tools.DEFAULT_BASE,
-                    head: str = tools.DEFAULT_HEAD,
+                    head: str | None = tools.DEFAULT_HEAD,
                     budget: int = tools.DEFAULT_BUDGET, repo: str = "", intent: str = "") -> dict:
-        """List the changed descendants of a rolled-up entity."""
+        """List changed descendants of a rolled-up container or changed entities in a file."""
         return tools.expand_tool(repo or root, entity, base=base, head=head,
                                  budget=budget, intent=intent)
 
-    @legacy_tool()
+    @server.tool()
     def gita_show(entity: str, base: str = tools.DEFAULT_BASE,
-                  head: str = tools.DEFAULT_HEAD, repo: str = "") -> dict:
-        """Exact hunks for one entity. Call only after diff or expand named it."""
+                  head: str | None = tools.DEFAULT_HEAD, repo: str = "") -> dict:
+        """Exact hunks for one entity (accepts entity ID, bare name, or file path)."""
         return tools.show_tool(repo or root, entity, base=base, head=head)
 
     @server.tool()
@@ -124,31 +127,87 @@ def build_server(repo_path: str | None = None):
                      scope: str | None = None, generation: str | None = None,
                      at: str | None = None, order: Literal["newest", "oldest"] | None = None,
                      limit: int = 20, cursor: str | None = None, brief: bool = False,
-                     budget: int = tools.DEFAULT_BUDGET, repo: str = "",
-                     legacy: bool = False) -> dict:
+                     budget: int = tools.DEFAULT_BUDGET, provenance: bool = False,
+                     repo: str = "") -> dict:
         """Trace one entity, or supply base/head for changes throughout a commit range.
 
-        Persistent evidence is the default; indexed is a compatibility no-op.
-        legacy=true requires GITA_ENABLE_LEGACY=1 and reconstructs old history.
-        Indexed ranges are oldest-first.
+        indexed=true uses persistent evidence; indexed ranges are oldest-first.
         For indexed entity history use at, not base/head. Keep returned cursor,
         scope and pinned range together. Reads never build an index.
         Patches are included within budget unless brief=true. patch_status
         reports omitted patches while source/destination references remain usable.
+        Boundary events include unaccepted `candidates` when similarity or
+        ambiguity leads were recorded.
         """
         return tools.history_tool(repo or root, entity=entity, base=base, head=head,
                                   indexed=indexed, scope=scope, generation=generation,
                                   at=at, order=order, limit=limit, cursor=cursor,
-                                  brief=brief, budget=budget, legacy=legacy)
+                                  brief=brief, budget=budget, provenance=provenance)
 
     @server.tool()
     def gita_id(entity: str, scope: str | None = None, generation: str | None = None,
                 at: str | None = None, historical: bool = False, limit: int = 20,
                 cursor: str | None = None, budget: int = tools.DEFAULT_BUDGET,
-                repo: str = "") -> dict:
+                provenance: bool = False, repo: str = "") -> dict:
         """Resolve a persistent entity identity; ambiguity returns candidates, never a guess."""
         return tools.id_tool(repo or root, entity, scope=scope, generation=generation, at=at,
-                             historical=historical, limit=limit, cursor=cursor, budget=budget)
+                             historical=historical, limit=limit, cursor=cursor, budget=budget,
+                             provenance=provenance)
+
+    @server.tool()
+    def gita_entity(entity: str, scope: str | None = None, generation: str | None = None,
+                    at: str | None = None, historical: bool = False,
+                    include_source: bool = True, limit: int = 20,
+                    budget: int = tools.DEFAULT_BUDGET, provenance: bool = False,
+                    repo: str = "") -> dict:
+        """One-shot identity, lifecycle state, location, and exact committed source.
+
+        Accepts a bare name, path::name locator, eid1_/oeid1_ prefix, or short
+        occ1_ occurrence prefix. Returns candidates on ambiguity without guessing.
+        """
+        return tools.entity_tool(repo or root, entity, scope=scope, generation=generation,
+                                 at=at, historical=historical, include_source=include_source,
+                                 limit=limit, budget=budget, provenance=provenance)
+
+    @server.tool()
+    def gita_related(entity: str, scope: str | None = None, generation: str | None = None,
+                     at: str | None = None, limit: int = 15, min_co_changes: int = 1,
+                     min_confidence: float = 0.0, max_commit_entities: int = 50,
+                     include_removed: bool = False, budget: int = tools.DEFAULT_BUDGET,
+                     provenance: bool = False, repo: str = "") -> dict:
+        """Top historically co-changed entities and tests for one resolved entity.
+
+        Mined from the indexed entity event log (historical co-change, not a
+        static call graph). Works across files and languages, skips bulk
+        reformat commits, and resolves current names across renames.
+        """
+        return tools.related_tool(
+            repo or root, entity, scope=scope, generation=generation, at=at,
+            limit=limit, min_co_changes=min_co_changes,
+            min_confidence=min_confidence, max_commit_entities=max_commit_entities,
+            include_removed=include_removed, budget=budget, provenance=provenance,
+        )
+
+    @server.tool()
+    def gita_impact(base: str = "HEAD", head: str | None = None,
+                    scope: str | None = None, generation: str | None = None,
+                    limit: int = 20, min_co_changes: int = 2,
+                    min_confidence: float = 0.3, max_commit_entities: int = 50,
+                    budget: int = tools.DEFAULT_BUDGET, provenance: bool = False,
+                    repo: str = "") -> dict:
+        """Historically coupled live entities NOT yet modified in base..head or worktree.
+
+        Defaults to base="HEAD", head=null to inspect uncommitted working-tree
+        edits; pass base and head (or base="main...HEAD") for a committed range.
+        Reports historical co-change evidence with supporting commits (not a
+        static call graph).
+        """
+        return tools.impact_tool(
+            repo or root, base=base, head=head, scope=scope,
+            generation=generation, limit=limit, min_co_changes=min_co_changes,
+            min_confidence=min_confidence, max_commit_entities=max_commit_entities,
+            budget=budget, provenance=provenance,
+        )
 
     @server.tool()
     def gita_index(action: Literal["status", "build", "verify", "gc"] = "status",
@@ -156,44 +215,87 @@ def build_server(repo_path: str | None = None):
                    rebuild: bool = False, workers: int | None = None,
                    parse_timeout: float | None = None, generation: str | None = None,
                    source_check: bool = False, budget: int = tools.DEFAULT_BUDGET,
-                   repo: str = "") -> dict:
-        """Inspect index status or explicitly build/update or collect a generation.
+                   provenance: bool = False, repo: str = "") -> dict:
+        """Inspect index status, verify integrity, or explicitly build/update or collect a generation.
 
         Build/gc write local index storage, not Git. gc requires generation.
-        Verification currently returns verification_unavailable.
+        verify runs read-only SQLite, canonical payload/digest, and relational
+        invariant checks (pass source_check=True to also verify against Git).
         """
         return tools.index_tool(repo or root, action=action, scope=scope, ref=ref, since=since,
                                 rebuild=rebuild, workers=workers, parse_timeout=parse_timeout,
-                                generation=generation, source_check=source_check, budget=budget)
+                                generation=generation, source_check=source_check, budget=budget,
+                                provenance=provenance)
 
     @server.tool()
     def gita_state(eid: str, at: str | None = None, scope: str = "default",
                    generation: str | None = None, budget: int = tools.DEFAULT_BUDGET,
-                   repo: str = "") -> dict:
+                   provenance: bool = False, repo: str = "") -> dict:
         """Get present/removed/absent/unknown state and source occurrence for a full EID."""
         return tools.state_tool(repo or root, eid, at=at, scope=scope,
-                                generation=generation, budget=budget)
+                                generation=generation, budget=budget, provenance=provenance)
 
     @server.tool()
-    def gita_source(occurrence: dict[str, Any], scope: str = "default",
-                    generation: str | None = None, budget: int = tools.DEFAULT_BUDGET,
+    def gita_source(occurrence: dict[str, Any] | str, at: str | None = None,
+                    scope: str = "default", generation: str | None = None,
+                    budget: int = tools.DEFAULT_BUDGET, provenance: bool = False,
                     repo: str = "") -> dict:
-        """Get exact committed source using an occurrence returned by id/state/history/entities.
+        """Get exact committed source from an occurrence object or short occ1_ prefix.
 
         Content is UTF-8 or base64 with explicit encoding; budget overflow is an
         error, never silently truncated source. Reuse the occurrence's scope.
         """
-        return tools.source_tool(repo or root, occurrence, scope=scope,
-                                 generation=generation, budget=budget)
+        return tools.source_tool(repo or root, occurrence, at=at, scope=scope,
+                                 generation=generation, budget=budget, provenance=provenance)
+
+    @server.tool()
+    def gita_hotspots(scope: str | None = None, generation: str | None = None,
+                      at: str | None = None, since: str | None = None,
+                      limit: int = 20, path_filter: str | None = None,
+                      category: str | None = None, include_removed: bool = False,
+                      max_commit_entities: int = 50,
+                      budget: int = tools.DEFAULT_BUDGET,
+                      provenance: bool = False, repo: str = "") -> dict:
+        """Rank repository entities by churn, recency, signature instability, and oscillations."""
+        return tools.hotspots_tool(
+            repo or root, scope=scope, generation=generation, at=at, since=since,
+            limit=limit, path_filter=path_filter, category=category,
+            include_removed=include_removed, max_commit_entities=max_commit_entities,
+            budget=budget, provenance=provenance,
+        )
+
+    @server.tool()
+    def gita_context(entity: str, scope: str | None = None,
+                     generation: str | None = None, at: str | None = None,
+                     history_limit: int = 5, related_limit: int = 8,
+                     include_source: bool = True, include_patches: bool = True,
+                     include_worktree: bool = True, max_source_lines: int = 160,
+                     max_patch_lines: int = 30, max_commit_entities: int = 50,
+                     budget: int = 3000, provenance: bool = False,
+                     repo: str = "") -> dict:
+        """Flagship one-shot pre-edit briefing for an entity (< 3,000 tokens default).
+
+        Combines identity + source + live worktree delta + churn/oscillation risk
+        + recent material history + top coupled siblings & tests in one call.
+        """
+        return tools.context_tool(
+            repo or root, entity, scope=scope, generation=generation, at=at,
+            history_limit=history_limit, related_limit=related_limit,
+            include_source=include_source, include_patches=include_patches,
+            include_worktree=include_worktree, max_source_lines=max_source_lines,
+            max_patch_lines=max_patch_lines, max_commit_entities=max_commit_entities,
+            budget=budget, provenance=provenance,
+        )
 
     @server.tool()
     def gita_entities(path: str, at: str | None = None, scope: str = "default",
                       generation: str | None = None, limit: int = 20,
                       cursor: str | None = None, budget: int = tools.DEFAULT_BUDGET,
-                      repo: str = "") -> dict:
+                      provenance: bool = False, repo: str = "") -> dict:
         """List indexed entities in a repository-relative file, with pinned pagination."""
         return tools.entities_tool(repo or root, path, at=at, scope=scope,
-                                   generation=generation, limit=limit, cursor=cursor, budget=budget)
+                                   generation=generation, limit=limit, cursor=cursor,
+                                   budget=budget, provenance=provenance)
 
     return server
 

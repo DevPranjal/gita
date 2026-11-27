@@ -1009,6 +1009,126 @@ def test_generation_coverage_aggregate_is_reused_across_pages_and_methods(indexe
     assert len(aggregates) <= 1, aggregates
 
 
+def test_history_surfaces_unaccepted_candidate_links_on_rename_plus_edit(tmp_path):
+    """Rename + body edit breaks strict lineage, but surfaces stored candidate leads."""
+    from io import StringIO
+    from gita.cli import main as cli_main
+
+    before = (
+        b"def compute_total(items, tax_rate, discount):\n"
+        b"    subtotal = sum(item.price * item.qty for item in items)\n"
+        b"    after_discount = subtotal - discount\n"
+        b"    tax = after_discount * tax_rate\n"
+        b"    return after_discount + tax\n"
+    )
+    after = (
+        b"def calculate_order_total(items, tax_rate, discount):\n"
+        b"    subtotal = sum(item.price * item.qty for item in items)\n"
+        b"    after_discount = subtotal - discount\n"
+        b"    tax = after_discount * tax_rate\n"
+        b"    return round(after_discount + tax, 2)\n"
+    )
+    fixture = _timeline(tmp_path / "rename-edit", (
+        {"pricing.py": before},
+        {"pricing.py": after},
+    ))
+
+    with _open(fixture) as session:
+        old_eid = session.resolve("compute_total", historical=True)["results"][0]["eid"]
+        new_eid = session.resolve("calculate_order_total")["results"][0]["eid"]
+        assert old_eid.startswith("eid1_")
+        assert new_eid.startswith("oeid1_") and new_eid != old_eid
+
+        new_history = session.history(new_eid, order="oldest")["results"]
+        assert len(new_history) == 1
+        birth = new_history[0]
+        assert birth["flags"] == ["observed"]
+        assert birth["decision"] is None
+        candidates = birth.get("candidates")
+        assert candidates and len(candidates) == 1
+        pred = candidates[0]
+        assert pred["accepted"] is False
+        assert pred["status"] == "candidate"
+        assert pred["direction"] == "predecessor"
+        assert pred["method"] == "similarity"
+        assert pred["reason"] == "normalized_token_similarity"
+        assert pred["eid"] == old_eid
+        assert pred["similarity"] is not None
+        assert pred["similarity"]["denominator"] > 0
+        assert pred["similarity"]["score"] >= 0.6
+        assert pred["occurrence"]["names"] == ["compute_total"]
+        assert session.source(pred["occurrence"]) == before.rstrip(b"\n")
+
+        old_history = session.history(old_eid, order="oldest")["results"]
+        departure = old_history[-1]
+        assert departure["destination"] is None
+        succ_candidates = departure.get("candidates")
+        assert succ_candidates and len(succ_candidates) == 1
+        succ = succ_candidates[0]
+        assert succ["accepted"] is False
+        assert succ["status"] == "candidate"
+        assert succ["direction"] == "successor"
+        assert succ["eid"] == new_eid
+        assert succ["occurrence"]["names"] == ["calculate_order_total"]
+
+        # Direct candidates_for API agrees with boundary events.
+        direct_pred = session.candidates_for(birth["destination"]["id"], direction="predecessor")
+        assert direct_pred == candidates
+        direct_succ = session.candidates_for(departure["source"]["id"], direction="successor")
+        assert direct_succ == succ_candidates
+        assert session.candidates_for(birth["destination"]["id"], direction="successor") == []
+        with pytest.raises(query.QueryError) as invalid:
+            session.candidates_for(birth["destination"]["id"], direction="sideways")
+        assert invalid.value.code == "invalid_query"
+
+    # CLI plain text (compact default + --verbose full IDs) surfaces the unaccepted candidate clearly.
+    text_out = StringIO()
+    assert cli_main(["-C", str(fixture["repo"].root), "history", "calculate_order_total", "--indexed"], out=text_out) == 0
+    rendered = text_out.getvalue()
+    assert "candidate predecessor (unaccepted, normalized_token_similarity" in rendered
+    assert old_eid[:13] in rendered
+    assert "pricing.py::compute_total" in rendered
+
+    verbose_out = StringIO()
+    assert cli_main(["-C", str(fixture["repo"].root), "history", "calculate_order_total", "--indexed", "--verbose"], out=verbose_out) == 0
+    assert old_eid in verbose_out.getvalue()
+
+
+def test_history_surfaces_ambiguous_copy_link_and_opens_without_perf_indexes(tmp_path):
+    """Copying a retained function surfaces an unaccepted ambiguous predecessor."""
+    body = (
+        b"def validate_token(raw):\n"
+        b"    parts = raw.split(':')\n"
+        b"    return len(parts) == 3 and bool(parts[0])\n"
+    )
+    fixture = _timeline(tmp_path / "copy-ambiguous", (
+        {"auth.py": body},
+        {"auth.py": body, "copy_auth.py": body},
+    ))
+
+    # Drop optional performance indexes to verify backward compatibility with existing schema-v2 DBs.
+    with IndexStore.open(IndexStore.locate(fixture["repo"]), read_only=False) as store:
+        store.connection.execute("DROP INDEX lineage_link_source_status")
+        store.connection.execute("DROP INDEX lineage_link_destination_status")
+
+    with _open(fixture) as session:
+        orig_eid = session.resolve("auth.py::validate_token")["results"][0]["eid"]
+        copy_eid = session.resolve("copy_auth.py::validate_token")["results"][0]["eid"]
+        assert copy_eid != orig_eid and copy_eid.startswith("oeid1_")
+
+        copy_birth = session.history(copy_eid, order="oldest")["results"][0]
+        assert copy_birth["flags"] == ["observed"]
+        candidates = copy_birth.get("candidates")
+        assert candidates and any(
+            item["accepted"] is False
+            and item["status"] == "ambiguous"
+            and item["direction"] == "predecessor"
+            and item["eid"] == orig_eid
+            for item in candidates
+        )
+
+
+
 @pytest.fixture
 def f3_manual(tmp_path, monkeypatch):
     path = Path(__file__).resolve().parents[1] / "verify" / "check.py"
@@ -1067,8 +1187,8 @@ class TestF3CheckpointHarness:
         assert any(completed.returncode == 6 and completed.stdout == ""
                    for _, _, completed in calls)
         verification = [completed for command, _, completed in calls if "--verify" in command]
-        assert verification and all(completed.returncode == 3 for completed in verification)
-        assert all(json.loads(completed.stdout)["status"] == "unverified" for completed in verification)
+        assert verification and all(completed.returncode == 0 for completed in verification)
+        assert all(json.loads(completed.stdout)["status"] == "verified" for completed in verification)
         missing = [(command, payload) for command, payload in payloads
                    if payload["status"] == "not_built"]
         assert missing
@@ -1128,7 +1248,6 @@ class TestF3CheckpointHarness:
         self, f3_manual, refactor_repo, monkeypatch,
     ):
         """Generated by AI (UnitTest MCP)."""
-        monkeypatch.setenv("GITA_ENABLE_LEGACY", "1")
         monkeypatch.setattr(f3_manual, "build_refactor_repo", lambda: refactor_repo["repo"].root)
         monkeypatch.setattr(f3_manual, "_module_exists", lambda name: False)
         baseline = f3_manual.check_year1_target()

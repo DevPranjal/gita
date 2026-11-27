@@ -2,8 +2,7 @@
 
 from __future__ import annotations
 
-from hashlib import blake2b, file_digest
-from pathlib import Path
+from hashlib import blake2b
 
 from ..entities import languages
 from .model import (
@@ -143,17 +142,16 @@ def classify_transition(
 	return tuple(sorted(flags))
 
 
+MATCH_POLICY_VERSION = "strict-v1"
+MATCH_RULES_VERSION = 1
 MIN_BODY_TOKENS = 3
 SHINGLE_WIDTH = 3
 SIMILARITY_THRESHOLD = (3, 5)
 
 
-def match_manifest(builder_digest: bytes, max_candidates: int, max_pairs: int) -> tuple:
-	"""Describe strict-v1, including both files that decide accepted identity."""
-	with Path(__file__).open("rb") as stream:
-		rules_digest = file_digest(stream, "sha256").digest()
+def match_manifest(max_candidates: int, max_pairs: int) -> tuple:
+	"""Describe the active matching policy using explicit semantic versions and rules."""
 	return tuple(sorted({
-		"builder_digest": builder_digest,
 		"candidate_limits": (max_candidates, max_pairs),
 		"containers": "exact-complete-subtree; own-only-refused; role-by-children",
 		"copy_guard": "full-population-distinctive-leaf-own-or-body/container-subtree-outside-locator",
@@ -162,11 +160,12 @@ def match_manifest(builder_digest: bytes, max_candidates: int, max_pairs: int) -
 		"kind_vocabulary": tuple(sorted({"module"} | {
 			kind.value for spec in languages.BY_EXTENSION.values() for kind in spec.kinds.values()
 		})),
-		"matching_digest": rules_digest,
+		"merge_side_parents": "direct-side-parent-blob-and-exact-attribution",
 		"min_body_tokens": MIN_BODY_TOKENS,
 		"module_guard": "same-path-or-unique-full-blob-delete-add-same-mode-type",
-		"policy": "strict-v1",
+		"policy": MATCH_POLICY_VERSION,
 		"population": "complete-compatible-language; unsupported-excluded",
+		"rules_version": MATCH_RULES_VERSION,
 		"siblings": "same-locator-established-parent; globally-unique-own-or-subtree; copy-swap-guard; no-ordinal",
 		"shingle_width": SHINGLE_WIDTH,
 		"similarity_threshold": SIMILARITY_THRESHOLD,

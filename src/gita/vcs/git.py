@@ -7,7 +7,7 @@ import os
 import re
 import subprocess
 import sys
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from functools import lru_cache
@@ -886,17 +886,103 @@ class CommittedRepo:
             with self._cleanup_guard(sys.exc_info()[1]):
                 records.close()
 
+    def _parse_change_header(self, header: bytes, path: bytes, zeros: bytes) -> GitTreeChange:
+        fields = header.split(b" ")
+        if len(fields) != 5 or not fields[0].startswith(b":") or fields[4] not in (b"A", b"D", b"M", b"T"):
+            raise GitObjectError("invalid_output", "Malformed raw diff header")
+        endpoints: list[GitTreeEntry | None] = []
+        for raw_mode, raw_oid in ((fields[0][1:], fields[2]), (fields[1], fields[3])):
+            if raw_mode == b"000000":
+                if raw_oid != zeros:
+                    raise GitObjectError("invalid_output", "Absent diff endpoint has an object ID")
+                endpoints.append(None)
+            else:
+                endpoints.append(self._entry(path, raw_oid, raw_mode))
+        before, after = endpoints
+        presence = (before is not None, after is not None)
+        expected = {b"A": (False, True), b"D": (True, False), b"M": (True, True), b"T": (True, True)}
+        if presence != expected[fields[4]]:
+            raise GitObjectError("invalid_output", "Raw diff status disagrees with endpoints")
+        return GitTreeChange(path, before, after)
+
+    def batch_tree_changes(
+        self, pairs: Sequence[tuple[GitOid, GitOid]],
+    ) -> dict[tuple[GitOid, GitOid], tuple[GitTreeChange, ...]]:
+        """Compute raw tree diffs for multiple (old_tree, new_tree) pairs in one Git invocation."""
+        self._ensure_open()
+        self._check_grafts()
+        results: dict[tuple[GitOid, GitOid], tuple[GitTreeChange, ...]] = {}
+        unique_pairs: list[tuple[GitOid, GitOid]] = []
+        for old_tree, new_tree in pairs:
+            self._validate_oid(old_tree)
+            self._validate_oid(new_tree)
+            key = (old_tree, new_tree)
+            if key in results:
+                continue
+            if old_tree == new_tree:
+                results[key] = ()
+            else:
+                results[key] = ()
+                unique_pairs.append(key)
+        if not unique_pairs:
+            return results
+        payload = "".join(
+            f"{old.digest.hex()} {new.digest.hex()}\n" for old, new in unique_pairs
+        ).encode("ascii")
+        args = (
+            "diff-tree", "--stdin", "--raw", "-z", "--no-renames", "-r",
+            "--no-abbrev", "--no-ext-diff", "--no-textconv", "--ignore-submodules=none",
+            "-O", os.devnull,
+        )
+        completed = self._run(*args, input=payload)
+        data = completed.stdout
+        zeros = b"0" * (40 if self.object_format == "sha1" else 64)
+        pos = 0
+        length = len(data)
+        for old_tree, new_tree in unique_pairs:
+            expected_header = f"{old_tree.digest.hex()} {new_tree.digest.hex()}\n".encode("ascii")
+            if not data.startswith(expected_header, pos):
+                raise GitObjectError("invalid_output", "Batched diff-tree header mismatch")
+            pos += len(expected_header)
+            entries: list[GitTreeChange] = []
+            while pos < length and data[pos:pos + 1] == b":":
+                nul1 = data.find(b"\0", pos)
+                if nul1 == -1:
+                    raise GitObjectError("invalid_output", "Truncated batched diff header")
+                header = data[pos:nul1]
+                nul2 = data.find(b"\0", nul1 + 1)
+                if nul2 == -1:
+                    raise GitObjectError("invalid_output", "Truncated batched diff path")
+                path = data[nul1 + 1:nul2]
+                entries.append(self._parse_change_header(header, path, zeros))
+                pos = nul2 + 1
+            results[(old_tree, new_tree)] = tuple(entries)
+        if pos != length:
+            raise GitObjectError("invalid_output", "Unexpected trailing bytes in batched diff-tree output")
+        return results
+
     def changes(self, parent: GitOid | None, oid: GitOid, *,
-                page_size: int = 1000) -> Iterator[tuple[GitTreeChange, ...]]:
+                page_size: int = 1000,
+                parent_tree: GitOid | None = None,
+                commit_tree: GitOid | None = None) -> Iterator[tuple[GitTreeChange, ...]]:
         self._page_size(page_size)
-        committed = self.commit(oid)
-        if parent is None:
-            if committed.parents:
-                raise GitObjectError("invalid_parent", "A non-root commit requires an explicit base")
-            revisions = ("--root", oid.digest.hex())
+        if parent_tree is not None or commit_tree is not None:
+            if parent_tree is None or commit_tree is None:
+                raise GitObjectError("invalid_parent", "Both tree endpoints must be supplied together")
+            self._validate_oid(parent_tree)
+            self._validate_oid(commit_tree)
+            if parent_tree == commit_tree:
+                return
+            revisions = (parent_tree.digest.hex(), commit_tree.digest.hex())
         else:
-            self.commit(parent)
-            revisions = (parent.digest.hex(), oid.digest.hex())
+            committed = self.commit(oid)
+            if parent is None:
+                if committed.parents:
+                    raise GitObjectError("invalid_parent", "A non-root commit requires an explicit base")
+                revisions = ("--root", oid.digest.hex())
+            else:
+                self.commit(parent)
+                revisions = (parent.digest.hex(), oid.digest.hex())
         records = self._records((
             "diff-tree", "--raw", "-z", "--no-renames", "--no-commit-id", "-r",
             "--no-abbrev", "--no-ext-diff", "--no-textconv", "--ignore-submodules=none",
@@ -906,26 +992,10 @@ class CommittedRepo:
         zeros = b"0" * (40 if self.object_format == "sha1" else 64)
         try:
             for header in records:
-                fields = header.split(b" ")
-                if len(fields) != 5 or not fields[0].startswith(b":") or fields[4] not in (b"A", b"D", b"M", b"T"):
-                    raise GitObjectError("invalid_output", "Malformed raw diff header")
                 path = next(records, None)
                 if path is None:
                     raise GitObjectError("invalid_output", "Raw diff path is missing")
-                endpoints: list[GitTreeEntry | None] = []
-                for raw_mode, raw_oid in ((fields[0][1:], fields[2]), (fields[1], fields[3])):
-                    if raw_mode == b"000000":
-                        if raw_oid != zeros:
-                            raise GitObjectError("invalid_output", "Absent diff endpoint has an object ID")
-                        endpoints.append(None)
-                    else:
-                        endpoints.append(self._entry(path, raw_oid, raw_mode))
-                before, after = endpoints
-                presence = (before is not None, after is not None)
-                expected = {b"A": (False, True), b"D": (True, False), b"M": (True, True), b"T": (True, True)}
-                if presence != expected[fields[4]]:
-                    raise GitObjectError("invalid_output", "Raw diff status disagrees with endpoints")
-                page.append(GitTreeChange(path, before, after))
+                page.append(self._parse_change_header(header, path, zeros))
                 if len(page) == page_size:
                     yield tuple(page)
                     page.clear()

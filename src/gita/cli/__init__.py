@@ -11,8 +11,19 @@ import json
 import sys
 from typing import TextIO
 
-from ..context.tokens import count_tokens
-from ..legacy import LegacyError, legacy_enabled, require_legacy
+from ..context import (
+    build_view,
+    count_tokens,
+    entity_diff,
+    expand,
+    focus,
+    focus_label,
+)
+from ..context.answer import DEFAULT_BUDGET, compose, material_patch
+from ..context.layers import fit_text
+from ..context.rank import Intent
+from ..context.resolve import Ambiguous, resolve_entity, suggest_entities
+from ..revisions import diff_revisions
 from ..telemetry import annotate, record, timed
 from ..vcs.git import GitError, Repo
 from . import render
@@ -26,32 +37,23 @@ ALIASES = {
 }
 
 USAGE = """\
-gita - persistent indexed entity history
+gita - context diffs for agent coders
 
-  gita index --status        inspect the committed index
-  gita index                explicitly build/update the index
-  gita id <entity>           resolve an indexed identity
-  gita history <entity>      recorded identity history and exact-source patches
-  gita history <base> <head> recorded range events, not an endpoint diff
-  gita serve                serve the indexed MCP tools
+  gita diff <base> <head>     what changed: summary, files, functions and code
+  gita diff <base> <head> --interface-only   only changes that can break a caller
+  gita diff <base> <head> --patch            plain unified diff, noise removed
+  gita history <entity>       how one function changed over time
+    gita history <base> <head>  entity changes throughout a commit range
+  gita related <entity>       historically co-changed entities and tests
+  gita impact [base] [head]   coupled entities not yet edited in a change
+  gita hotspots               highest-churn, oscillatory, and risky entities
+  gita context <entity>       one-shot pre-edit briefing (source, history, churn, coupling)
+  gita show <entity>          exact hunks for one entity
 
-Legacy diff/show/expand and history --legacy require GITA_ENABLE_LEGACY=1.
-Reads never build an index. Run `gita <command> --help` for details."""
+One `gita diff` should answer the question; it says so when output was cut.
+Run `gita <command> --help` for details."""
 
-DEFAULT_BUDGET = 6000
-
-
-def _load_legacy():
-    from .. import context
-    from ..context import answer, layers, rank, resolve
-    from .. import revisions
-
-    for name in ("build_view", "entity_diff", "expand", "focus", "focus_label"):
-        globals()[name] = getattr(context, name)
-    globals().update(compose=answer.compose, material_patch=answer.material_patch,
-                     fit_text=layers.fit_text, Intent=rank.Intent,
-                     Ambiguous=resolve.Ambiguous, resolve_entity=resolve.resolve_entity,
-                     diff_revisions=revisions.diff_revisions)
+DEFAULT_BUDGET = DEFAULT_BUDGET
 
 
 class _IndexedUsageError(ValueError):
@@ -75,7 +77,7 @@ def _parser(indexed_errors: bool = False) -> argparse.ArgumentParser:
     parser_type = _IndexedParser if indexed_errors else argparse.ArgumentParser
     parser = parser_type(
         prog="gita",
-        description="persistent indexed entity history; legacy commands require GITA_ENABLE_LEGACY=1",
+        description="context diffs for agent coders — what changed, not which bytes",
     )
     parser.add_argument("-C", "--repo", default=".", metavar="PATH",
                         help="repository to inspect (default: current directory)")
@@ -112,6 +114,10 @@ def _parser(indexed_errors: bool = False) -> argparse.ArgumentParser:
         sp.add_argument("--at", default=None, metavar="COMMITISH")
         sp.add_argument("--generation", default=None)
         sp.add_argument("--cursor", default=None)
+        sp.add_argument("--compact", action="store_true",
+                        help="omit verbose cryptographic provenance in JSON output")
+        sp.add_argument("--verbose", action="store_true",
+                        help="include full 64-hex IDs in text and full provenance in JSON")
 
     index = sub.add_parser("index", parents=[common],
                            help="build or inspect a committed entity index")
@@ -119,6 +125,10 @@ def _parser(indexed_errors: bool = False) -> argparse.ArgumentParser:
     actions.add_argument("--status", action="store_true")
     actions.add_argument("--verify", action="store_true")
     actions.add_argument("--gc", action="store_true")
+    actions.add_argument("--install-hook", action="store_true",
+                         help="install non-destructive post-commit/merge/checkout auto-index hooks")
+    actions.add_argument("--uninstall-hook", action="store_true",
+                         help="remove gita-managed blocks from Git hooks")
     index.add_argument("--scope", default=None)
     index.add_argument("--ref", default=None, metavar="COMMITISH")
     index.add_argument("--since", default=None, metavar="COMMITISH")
@@ -127,8 +137,14 @@ def _parser(indexed_errors: bool = False) -> argparse.ArgumentParser:
                        help="parallel parse workers, 1-32 (default: up to 4 CPUs)")
     index.add_argument("--parse-timeout", type=float, default=None, metavar="SECONDS",
                        help="per-file worker deadline (default: 5 seconds)")
+    index.add_argument("--strict-parse", action="store_true",
+                       help="fail closed and roll back on per-file parse timeouts instead of recording parse_timeout gaps")
+    index.add_argument("--checkpoint", type=int, default=None, metavar="N",
+                       help="publish resumable checkpoints every N commits (default: 100; 0 disables)")
     index.add_argument("--generation", default=None)
     index.add_argument("--source-check", action="store_true")
+    index.add_argument("--compact", action="store_true")
+    index.add_argument("--verbose", action="store_true")
     budget(index)
 
     identity = sub.add_parser("id", parents=[common],
@@ -139,8 +155,85 @@ def _parser(indexed_errors: bool = False) -> argparse.ArgumentParser:
     identity.add_argument("--limit", type=int, default=20)
     budget(identity)
 
+    entity_cmd = sub.add_parser("entity", parents=[common],
+                                help="one-shot identity, state, location, and exact committed source")
+    entity_cmd.add_argument("entity")
+    indexed_query(entity_cmd)
+    entity_cmd.add_argument("--historical", action="store_true")
+    entity_cmd.add_argument("--no-source", action="store_true",
+                            help="omit committed source bytes from the response")
+    entity_cmd.add_argument("--limit", type=int, default=20)
+    budget(entity_cmd)
+
+    rel = sub.add_parser("related", parents=[common],
+                         help="historically co-changed entities and tests from the entity index")
+    rel.add_argument("entity")
+    indexed_query(rel)
+    rel.add_argument("--limit", type=int, default=15)
+    rel.add_argument("--min-co-changes", type=int, default=1, metavar="N",
+                     help="minimum shared commits required (default: 1)")
+    rel.add_argument("--min-confidence", type=float, default=0.0, metavar="PROB",
+                     help="minimum P(B|A) confidence in [0, 1] (default: 0.0)")
+    rel.add_argument("--max-commit-entities", type=int, default=50, metavar="N",
+                     help="skip bulk commits touching more than N entities (default: 50)")
+    rel.add_argument("--include-removed", action="store_true",
+                     help="include coupled entities that are no longer live at --at")
+    budget(rel)
+
+    imp = sub.add_parser("impact", parents=[common],
+                         help="historically coupled entities not yet modified in a diff or working tree")
+    revisions(imp, worktree_default=True)
+    indexed_query(imp)
+    imp.add_argument("--limit", type=int, default=20)
+    imp.add_argument("--min-co-changes", type=int, default=2, metavar="N",
+                     help="minimum shared commits required (default: 2)")
+    imp.add_argument("--min-confidence", type=float, default=0.3, metavar="PROB",
+                     help="minimum P(B|A) confidence in [0, 1] (default: 0.3)")
+    imp.add_argument("--max-commit-entities", type=int, default=50, metavar="N",
+                     help="skip bulk commits touching more than N entities (default: 50)")
+    budget(imp)
+
+    hs = sub.add_parser("hotspots", parents=[common],
+                        help="rank entities by churn, recency, signature instability, and oscillations")
+    indexed_query(hs)
+    hs.add_argument("--since", default=None, metavar="WINDOW",
+                    help="time or commit window (e.g. 30d, 90d, 50, 2026-08-01, or commit SHA)")
+    hs.add_argument("--limit", type=int, default=20)
+    hs.add_argument("--filter", default=None, metavar="TERM",
+                    help="only entities whose path or locator contains TERM")
+    hs.add_argument("--category", default=None, choices=("code", "test", "config", "doc"),
+                    help="restrict to one category: code, test, config, or doc")
+    hs.add_argument("--include-removed", action="store_true",
+                    help="include entities removed before --at")
+    hs.add_argument("--max-commit-entities", type=int, default=50, metavar="N",
+                    help="skip bulk commits touching more than N entities (default: 50)")
+    budget(hs)
+
+    ctx = sub.add_parser("context", parents=[common],
+                         help="one-shot pre-edit briefing for an entity (source, worktree, history, churn, coupling)")
+    ctx.add_argument("entity")
+    indexed_query(ctx)
+    ctx.add_argument("--history-limit", type=int, default=5, metavar="N",
+                     help="recent material commits to include (default: 5)")
+    ctx.add_argument("--related-limit", type=int, default=8, metavar="N",
+                     help="top coupled siblings and tests to include (default: 8)")
+    ctx.add_argument("--no-source", action="store_true",
+                     help="omit committed source code")
+    ctx.add_argument("--no-patches", action="store_true",
+                     help="omit unified patches on recent history events")
+    ctx.add_argument("--no-worktree", action="store_true",
+                     help="skip live working-tree delta check")
+    ctx.add_argument("--max-source-lines", type=int, default=160, metavar="N",
+                     help="maximum source lines before truncation (default: 160)")
+    ctx.add_argument("--max-patch-lines", type=int, default=30, metavar="N",
+                     help="maximum unified diff lines per patch (default: 30)")
+    ctx.add_argument("--max-commit-entities", type=int, default=50, metavar="N",
+                     help="skip bulk commits touching more than N entities (default: 50)")
+    ctx.add_argument("--budget", type=int, default=3000, metavar="TOKENS",
+                     help="maximum output size in tokens (default: 3000)")
+
     diff = sub.add_parser("diff", aliases=["darshan"], parents=[common],
-                          help="legacy context diff (requires GITA_ENABLE_LEGACY=1)")
+                          help="context diff between two revisions")
     revisions(diff, worktree_default=True)
     budget(diff)
     diff.add_argument("--filter", default="", metavar="TERM",
@@ -157,21 +250,25 @@ def _parser(indexed_errors: bool = False) -> argparse.ArgumentParser:
                       help="summary only, without the code")
     diff.add_argument("--patch", action="store_true",
                       help="unified diff with noise removed")
+    # The indexed engine decides identity once, strictly, at build time rather
+    # than re-guessing it from similarity on every call. It reads a published
+    # generation and never builds on demand, so this is opt-in: it needs
+    # `gita index` first and cannot see uncommitted work.
     diff.add_argument("--indexed", action="store_true",
-                      help="legacy range-event adapter, not an endpoint diff; "
-                           "requires GITA_ENABLE_LEGACY=1 and gita index")
+                      help="compare using the committed entity index instead of "
+                           "re-deriving entities (requires gita index)")
     diff.add_argument("--scope", default=None,
                       help="named index scope for --indexed (default: default)")
     diff.add_argument("--generation", default=None,
                       help="pin --indexed to one published generation")
 
     show = sub.add_parser("show", aliases=["shloka"], parents=[common],
-                          help="legacy entity hunks (requires GITA_ENABLE_LEGACY=1)")
+                          help="exact hunks for one entity")
     show.add_argument("entity")
     revisions(show)
 
     exp = sub.add_parser("expand", aliases=["vistaar"], parents=[common],
-                         help="legacy rolled-up descendants (requires GITA_ENABLE_LEGACY=1)")
+                         help="drill into a rolled-up entity")
     exp.add_argument("entity")
     revisions(exp)
     budget(exp)
@@ -195,9 +292,7 @@ def _parser(indexed_errors: bool = False) -> argparse.ArgumentParser:
     hist.add_argument("--brief", "--stat", "--oneline", action="store_true",
                       help="history summaries only, without code patches")
     hist.add_argument("--indexed", action="store_true",
-                      help="compatibility no-op: history is indexed by default")
-    hist.add_argument("--legacy", action="store_true",
-                      help="reconstruct unindexed history (requires GITA_ENABLE_LEGACY=1)")
+                      help="query the published committed entity index")
     indexed_query(hist)
     hist.add_argument("--order", choices=("newest", "oldest"), default=None)
     budget(hist)
@@ -267,11 +362,6 @@ def main(argv: list[str] | None = None, out: TextIO | None = None) -> int:
 
     out = out or sys.stdout
     argv = list(sys.argv[1:] if argv is None else argv)
-    try:
-        legacy_enabled()
-    except LegacyError as error:
-        _feature_error(out, error, "--json" in argv)
-        return 2
     indexed_command = indexed.intent(argv)
     parser = _parser(indexed_errors=indexed_command is not None)
     try:
@@ -361,20 +451,13 @@ def _normalize_history_arguments(repo, args) -> None:
 
 def _dispatch(command, out, repo, args, colour, parser) -> int:
     try:
-        legacy_enabled()
-        if command in ("diff", "show", "expand") or (
-                command == "history" and getattr(args, "legacy", False)):
-            require_legacy(f"gita {command}")
-            if command == "history" and (
-                    args.indexed or any(getattr(args, name, None) is not None
-                                        for name in ("scope", "at", "generation", "cursor", "order"))):
-                raise LegacyError("invalid_arguments",
-                                  "--legacy cannot be combined with indexed history selectors.")
-            _load_legacy()
         if command == "history":
             _normalize_history_arguments(repo, args)
-        if command in ("index", "id") or (
-            command == "history" and not getattr(args, "legacy", False)
+        if command in ("index", "id", "entity", "related", "impact", "hotspots", "context") or (
+            command == "history" and (
+                args.indexed or any(getattr(args, name, None) is not None
+                                    for name in ("scope", "at", "generation", "cursor", "order"))
+            )
         ):
             from . import indexed
 
@@ -398,9 +481,6 @@ def _dispatch(command, out, repo, args, colour, parser) -> int:
         if command == "expand":
             return _cmd_expand(out, repo, args, colour)
 
-    except LegacyError as error:
-        _feature_error(out, error, args.as_json)
-        return 2
     except GitError as error:
         # A bad revision and a missing repository look identical from inside git,
         # and "unknown revision: HEAD" sent agents hunting for a branch.
@@ -416,14 +496,6 @@ def _dispatch(command, out, repo, args, colour, parser) -> int:
     return 2
 
 
-def _feature_error(out, error, as_json):
-    payload = {"status": error.code, "error": {
-        "code": error.code, "message": str(error), "retryable": False,
-        "recovery": "Use indexed operations, or explicitly configure GITA_ENABLE_LEGACY=1.",
-    }}
-    _emit(out, payload, f"gita: {error.code}: {error}", as_json)
-
-
 def _indexed_changeset(repo, args):
     """``ChangeSet`` from the indexed engine, or a message saying why not.
 
@@ -436,10 +508,6 @@ def _indexed_changeset(repo, args):
     from ..index.query import QueryError
     from ..vcs.git import CommittedRepo, GitObjectError
 
-    if not args.head:
-        return None, None, ("gita: --indexed compares committed revisions; it "
-                            "cannot see uncommitted work.\ngive two revisions, "
-                            "e.g. `gita diff HEAD~1 HEAD --indexed`")
     scope = args.scope or "default"
     try:
         with CommittedRepo(repo.root) as repository:
@@ -452,7 +520,8 @@ def _indexed_changeset(repo, args):
                                 f"run `gita index --scope {scope}` first, or drop "
                                 "--indexed to use the re-derived comparison")
         if error.code == "outside_scope":
-            return None, None, (f"gita: {args.base}..{args.head} is not on the "
+            target = f"{args.base}..{args.head}" if args.head else args.base
+            return None, None, (f"gita: {target} is not on the "
                                 f"first-parent history recorded for scope "
                                 f"'{scope}'.\nre-run `gita index --scope {scope}` "
                                 "to extend it, or drop --indexed")
@@ -531,6 +600,8 @@ def _cmd_diff(out, repo, args, colour) -> int:
         "budget": result.budget,
         "truncated": result.truncated,
         "detailed": result.detailed,
+        "omitted": result.omitted,
+        "capped_by_raw": result.capped_by_raw,
         "unreferenced": result.unreferenced,
         "filter": args.filter,
         "engine": "indexed" if getattr(args, "indexed", False) else "derived",
@@ -592,9 +663,13 @@ def _cmd_show(out, repo, args, colour) -> int:
 
     if not patch:
         changeset = diff_revisions(repo, args.base, args.head)
+        suggestions = suggest_entities([c.entity.id for c in changeset.material()], args.entity)
         message = _absent_entity_message(repo, changeset, args.entity,
                                          args.base, args.head)
-        _emit(out, {"entity": args.entity, "patch": "", "error": "not found"},
+        if suggestions:
+            message += "\ndid you mean: " + ", ".join(suggestions[:3])
+        _emit(out, {"entity": args.entity, "patch": "", "error": "not found",
+                    "suggestions": suggestions},
               message, args.as_json)
         return 4
 
@@ -624,7 +699,7 @@ def _absent_entity_message(repo, changeset, entity: str, base, head) -> str:
 
 
 def _cmd_expand(out, repo, args, colour) -> int:
-    changeset = diff_revisions(repo, args.base, args.head)
+    changeset = diff_revisions(repo, args.base, args.head, collapse_files=False)
     entity = args.entity
     intent = Intent.parse(getattr(args, "intent", ""))
     lines = expand(changeset, entity, budget=args.budget, intent=intent)
@@ -638,8 +713,12 @@ def _cmd_expand(out, repo, args, colour) -> int:
             lines = expand(changeset, entity, budget=args.budget, intent=intent)
 
     if not lines:
+        suggestions = suggest_entities([c.entity.id for c in changeset.material()], args.entity)
         message = f"gita: no nested changes under {args.entity}"
-        _emit(out, {"entity": args.entity, "lines": [], "error": "not found"},
+        if suggestions:
+            message += "\ndid you mean: " + ", ".join(suggestions[:3])
+        _emit(out, {"entity": args.entity, "lines": [], "error": "not found",
+                    "suggestions": suggestions},
               message, args.as_json)
         return 4
 

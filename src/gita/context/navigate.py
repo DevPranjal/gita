@@ -20,6 +20,7 @@ from typing import Iterable
 from ..diff.changes import ChangeSet, EntityChange
 from .layers import ContextView, build_view
 from .rank import Intent
+from .resolve import normalize_entity_query
 from .rollup import MAX_DEPTH, fit_lines
 
 _WORD = re.compile(r"[a-z0-9_]+")
@@ -48,13 +49,46 @@ def filter_changes(changes: Iterable[EntityChange], term: str = "",
     return selected
 
 
+def expand_matches(changes: Iterable[EntityChange],
+                   entity_id: str) -> list[EntityChange]:
+    """Material changes scoped to ``entity_id`` — a container id or file path."""
+    material = [c for c in changes if not c.is_noise]
+    if not material:
+        return []
+
+    prefix = f"{entity_id}::"
+    selected = [c for c in material if c.entity.id.startswith(prefix)]
+    if selected:
+        return selected
+
+    normalized = normalize_entity_query(entity_id)
+    if normalized and normalized != entity_id:
+        norm_prefix = f"{normalized}::"
+        selected = [c for c in material if c.entity.id.startswith(norm_prefix)]
+        if selected:
+            return selected
+
+    probe = normalized or entity_id
+    if probe and "::" not in probe:
+        exact_file = [c for c in material if c.entity.path == probe]
+        if exact_file:
+            named = [c for c in exact_file if not c.entity.synthetic]
+            return named or exact_file
+        suffix = f"/{probe}"
+        suffix_paths = {c.entity.path for c in material if c.entity.path.endswith(suffix)}
+        if len(suffix_paths) == 1:
+            target = next(iter(suffix_paths))
+            by_suffix = [c for c in material if c.entity.path == target]
+            named = [c for c in by_suffix if not c.entity.synthetic]
+            return named or by_suffix
+    return []
+
+
 def expand(changes: Iterable[EntityChange], entity_id: str,
            budget: int = 400, max_depth: int = MAX_DEPTH,
            intent: Intent | None = None) -> list[str]:
     """L1 lines for the descendants of ``entity_id``, within ``budget``."""
-    prefix = f"{entity_id}::"
-    selected = [c for c in changes
-                if not c.is_noise and c.entity.id.startswith(prefix)]
+    selected = expand_matches(changes, entity_id)
     if not selected:
         return []
     lines, _ = fit_lines(selected, budget, max_depth=max_depth, intent=intent)

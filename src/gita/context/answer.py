@@ -20,7 +20,6 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from typing import Literal
-from ..legacy import legacy_operation
 
 from ..diff.changes import ChangeKind, ChangeSet, EntityChange
 from ..vcs.git import Repo
@@ -50,6 +49,9 @@ class Answer:
     text: str
     detailed: list[str] = field(default_factory=list)
     unreferenced: list[str] = field(default_factory=list)
+    omitted: list[str] = field(default_factory=list)
+    names_hidden: int = 0
+    capped_by_raw: bool = False
     truncated: bool = False
     budget: int = 0
 
@@ -82,14 +84,17 @@ class PatchAnswer:
 
 
 def _headline(changeset: ChangeSet, material: list[EntityChange],
-              worktree: bool = False) -> str:
+              worktree: bool = False,
+              surface: Literal["cli", "mcp"] = "cli") -> str:
     if not material:
         if changeset.files_changed == 0:
             base = "nothing to compare: no files differ between these revisions"
             # Without a next step the agent has to guess, and a guess costs a turn.
             if worktree:
+                hint = ("gita_diff(base='HEAD^', head='HEAD')"
+                        if surface == "mcp" else "gita diff HEAD^ HEAD")
                 return ("working tree is clean, nothing uncommitted to review\n"
-                        "to review the last commit: gita diff HEAD^ HEAD")
+                        f"to review the last commit: {hint}")
             return base
         return f"no material changes ({changeset.files_changed} files, all noise)"
 
@@ -154,7 +159,8 @@ MIN_USEFUL_DETAIL = 80
 
 
 def _notice(names_hidden: int, hunks_hidden: int = 0,
-            can_raise_budget: bool = True) -> str:
+            can_raise_budget: bool = True,
+            surface: Literal["cli", "mcp"] = "cli") -> str:
     """Name what is missing and the cheap way to reach it.
 
     An answer that stops early without saying so is worse than a short one: the
@@ -173,9 +179,14 @@ def _notice(names_hidden: int, hunks_hidden: int = 0,
         parts.append(f"code not shown for {hunks_hidden}")
     if not parts:
         parts.append("output cut to fit")
-    routes = "`gita show ID` for one entity, `gita diff --filter PATH` to narrow"
-    if can_raise_budget:
-        routes += ", or raise --budget"
+    if surface == "mcp":
+        routes = "`gita_show(entity=...)` for one entity, `gita_diff(filter=...)` to narrow"
+        if can_raise_budget:
+            routes += ", or raise `budget`"
+    else:
+        routes = "`gita show ID` for one entity, `gita diff --filter PATH` to narrow"
+        if can_raise_budget:
+            routes += ", or raise --budget"
     return f"[{'; '.join(parts)}. {routes}]"
 
 
@@ -259,15 +270,98 @@ def _summary_lines(material: list[EntityChange], headline: str, budget: int,
     return rows, summary, shown
 
 
-@legacy_operation
+def _ordered_omitted(keys: set[str], lookup: dict[str, EntityChange],
+                     intent: Intent | None) -> list[str]:
+    return [
+        lookup[k].entity.id
+        for k in sorted(keys, key=lambda k: (-score_change(lookup[k], intent), k))
+        if k in lookup
+    ]
+
+
+def _try_compact_complete(
+    repo: Repo,
+    base: str,
+    head: str | None,
+    headline: str,
+    worktree: bool,
+    budget: int,
+    material: list[EntityChange],
+    orphans: list[str],
+    plan: DisplayDiffs,
+    ranked: list[EntityChange],
+    metadata_only_moves: set[str],
+    cache: dict,
+    intent: Intent | None,
+) -> tuple[str, list[str], list[str], set[str]] | None:
+    """Fit 100% of hunks by dropping redundant L1 summary rows when possible.
+
+    On small-to-medium diffs the L1 summary repeats entity names already shown
+    in section headers, which can push a complete diff just over ``budget``
+    (especially when capped by raw diff tokens) and cause false truncation.
+    Returns ``(text, sections, detailed, shown_details)`` only when every
+    required hunk, every metadata-only move, and (if present) orphan info fit
+    strictly within ``budget``.
+    """
+    non_empty = [c for c in ranked if plan.patches[c.id]]
+    if not non_empty or len(non_empty) > MAX_DETAILED:
+        return None
+
+    all_sections: list[str] = []
+    all_detailed: list[str] = []
+    all_shown: set[str] = set()
+    for change in non_empty:
+        section = _detail(repo, base, head, change, cache, plan.patches[change.id])
+        if not section:
+            continue
+        all_sections.append(section)
+        all_detailed.append(change.entity.id)
+        all_shown.add(change.id)
+
+    if plan.required.keys() - plan.covered(all_shown):
+        return None
+
+    move_lines = (
+        rollup_lines([c for c in material if c.id in metadata_only_moves],
+                     MAX_DEPTH, intent=intent, group_paths=True)
+        if metadata_only_moves else []
+    )
+
+    headlines = [headline]
+    compact_head = headline.split("\n", 1)[0]
+    if not worktree and compact_head != headline:
+        headlines.append(compact_head)
+
+    for cand_head in headlines:
+        base_summary = "\n".join([cand_head, "", *move_lines]) if move_lines else cand_head
+        if count_tokens(_assemble(base_summary, all_sections)) > budget:
+            continue
+        if orphans:
+            matched: str | None = None
+            for count in range(min(len(orphans), MAX_ORPHANS_SHOWN), 0, -1):
+                orphan_line = _ORPHAN_PREFIX + ", ".join(orphans[:count])
+                cand_summary = "\n".join([cand_head, "", *move_lines, orphan_line])
+                cand_text = _assemble(cand_summary, all_sections)
+                if count_tokens(cand_text) <= budget:
+                    matched = cand_text
+                    break
+            if matched is None:
+                continue
+            return matched, all_sections, all_detailed, all_shown
+        return _assemble(base_summary, all_sections), all_sections, all_detailed, all_shown
+    return None
+
+
 def compose(repo: Repo, base: str, head: str | None, changeset: ChangeSet,
             budget: int = DEFAULT_BUDGET, detail: bool = True,
             respect_raw_diff: bool = True,
             check_references: bool = True,
-            intent: Intent | None = None) -> Answer:
+            intent: Intent | None = None,
+            surface: Literal["cli", "mcp"] = "cli") -> Answer:
     """A complete answer in one call, within budget and never costlier than git."""
     material = changeset.material()
     material_ids = {c.id for c in material}
+    lookup = {change.id: change for change in changeset}
     worktree = head is None or head == ""
     capped_by_raw = False
 
@@ -278,10 +372,13 @@ def compose(repo: Repo, base: str, head: str | None, changeset: ChangeSet,
             capped_by_raw = raw_tokens < budget
             budget = min(budget, raw_tokens)
 
-    headline = fit_text(_headline(changeset, material, worktree), budget)
+    raw_headline = _headline(changeset, material, worktree, surface=surface)
+    headline = fit_text(raw_headline, budget)
     if not material or budget <= 0:
-        return Answer(text=headline, budget=budget,
-                      truncated=headline != _headline(changeset, material, worktree))
+        omitted = _ordered_omitted(material_ids, lookup, intent) if material else []
+        return Answer(text=headline, omitted=omitted, names_hidden=len(omitted),
+                      capped_by_raw=capped_by_raw, budget=budget,
+                      truncated=headline != raw_headline or bool(omitted))
 
     orphans = unreferenced(repo, changeset) if check_references else []
     # A brief answer has no hunks to protect, so reserving a share for them
@@ -294,30 +391,38 @@ def compose(repo: Repo, base: str, head: str | None, changeset: ChangeSet,
 
     if not detail:
         summary_ids = {key for row in rows for key in row.entity_ids}
-        names_hidden = len(material_ids - summary_ids)
+        missing_names = material_ids - summary_ids
+        names_hidden = len(missing_names)
         cut = bool(names_hidden) or lost_orphans
         text = summary
         if cut:
-            candidate = _assemble(summary, [],
-                                  _notice(names_hidden,
-                                          can_raise_budget=not capped_by_raw))
+            notice = _notice(names_hidden, can_raise_budget=not capped_by_raw,
+                             surface=surface)
+            candidate = _assemble(summary, [], notice)
             if count_tokens(candidate) <= budget:
                 text = candidate
-        return Answer(text=text, unreferenced=orphans, budget=budget,
-                      truncated=cut)
+        return Answer(
+            text=text,
+            unreferenced=orphans,
+            omitted=_ordered_omitted(missing_names, lookup, intent),
+            names_hidden=names_hidden,
+            capped_by_raw=capped_by_raw,
+            budget=budget,
+            truncated=cut,
+        )
 
     sections: list[str] = []
     detailed: list[str] = []
     cache: dict = {}
     plan = display_change_diffs(repo, base, head, list(changeset), cache=cache)
-    lookup = {change.id: change for change in changeset}
+    ranked = _ranked_details(plan, lookup, intent)
     shown_details: set[str] = set()
     attempted = 0
 
     def assembled(extra: str) -> str:
         return _assemble(summary, [*sections, extra])
 
-    for change in _ranked_details(plan, lookup, intent):
+    for change in ranked:
         if not plan.patches[change.id]:
             continue
         if attempted >= MAX_DETAILED:
@@ -344,7 +449,8 @@ def compose(repo: Repo, base: str, head: str | None, changeset: ChangeSet,
         # Reserve the largest notice this answer could need, so re-flowing buys
         # names with genuinely spare budget rather than out of a hunk.
         reserve = count_tokens(_notice(len(full_lines), len(plan.required),
-                                       can_raise_budget=not capped_by_raw))
+                                       can_raise_budget=not capped_by_raw,
+                                       surface=surface))
         spare = budget - count_tokens(_assemble(summary, sections)) - reserve
         if spare > 0:
             grown, grown_summary, grown_shown = _summary_lines(
@@ -366,33 +472,59 @@ def compose(repo: Repo, base: str, head: str | None, changeset: ChangeSet,
         return names_missing, code_missing
 
     names_missing, code_missing = omissions()
-    # A cap that is not the budget must still report itself. MAX_DETAILED used
-    # to drop entities silently, so an answer could spend a third of its budget,
-    # withhold fourteen of thirty-four changes, and still claim to be complete.
-    truncated = bool(names_missing or code_missing) or lost_orphans
-    text = _assemble(summary, sections)
 
-    if truncated:
-        # Buy the notice with detail, never by exceeding the cap: appending an
-        # unmeasured line is what made `--budget 120` emit 211 tokens in v1.0.0.
-        while True:
-            notice = _notice(len(names_missing), len(code_missing),
-                             can_raise_budget=not capped_by_raw)
-            if (not sections
-                    or count_tokens(_assemble(summary, sections, notice)) <= budget):
-                break
-            sections.pop()
-            shown_details.remove(detailed.pop())
-            names_missing, code_missing = omissions()
+    # If hunks were dropped only because L1 summary rows consumed budget, check
+    # whether omitting those redundant summary rows lets 100% of hunks fit.
+    rescued = None
+    if code_missing:
+        rescued = _try_compact_complete(
+            repo, base, head, headline, worktree, budget, material, orphans,
+            plan, ranked, metadata_only_moves, cache, intent,
+        )
+
+    if rescued is not None:
+        text, sections, detailed, shown_details = rescued
+        names_missing = set()
+        code_missing = set()
+        lost_orphans = False
+        truncated = False
+    else:
+        # A cap that is not the budget must still report itself. MAX_DETAILED used
+        # to drop entities silently, so an answer could spend a third of its budget,
+        # withhold fourteen of thirty-four changes, and still claim to be complete.
+        truncated = bool(names_missing or code_missing) or lost_orphans
         text = _assemble(summary, sections)
-        if count_tokens(_assemble(summary, sections, notice)) <= budget:
-            text = _assemble(summary, sections, notice)
 
-    return Answer(text=text, detailed=detailed, unreferenced=orphans,
-                  budget=budget, truncated=truncated)
+        if truncated:
+            # Buy the notice with detail, never by exceeding the cap: appending an
+            # unmeasured line is what made `--budget 120` emit 211 tokens in v1.0.0.
+            while True:
+                notice = _notice(len(names_missing), len(code_missing),
+                                 can_raise_budget=not capped_by_raw,
+                                 surface=surface)
+                if (not sections
+                        or count_tokens(_assemble(summary, sections, notice)) <= budget):
+                    break
+                sections.pop()
+                shown_details.remove(detailed.pop())
+                names_missing, code_missing = omissions()
+            text = _assemble(summary, sections)
+            if count_tokens(_assemble(summary, sections, notice)) <= budget:
+                text = _assemble(summary, sections, notice)
+
+    omitted = _ordered_omitted(names_missing | code_missing, lookup, intent)
+    return Answer(
+        text=text,
+        detailed=detailed,
+        unreferenced=orphans,
+        omitted=omitted,
+        names_hidden=len(names_missing),
+        capped_by_raw=capped_by_raw,
+        budget=budget,
+        truncated=truncated,
+    )
 
 
-@legacy_operation
 def material_patch(repo: Repo, base: str, head: str | None,
                    changeset: ChangeSet, budget: int = DEFAULT_BUDGET,
                    respect_raw_diff: bool = True) -> PatchAnswer:

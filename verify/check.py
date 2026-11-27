@@ -627,8 +627,8 @@ def check_f1_foundation() -> list[Result]:
             )
 
         with IndexStore.create(database) as writer:
-            if writer.connection.execute("PRAGMA user_version").fetchone()[0] != 2:
-                raise ValueError("foundation fixture requires schema 2")
+            if writer.connection.execute("PRAGMA user_version").fetchone()[0] != 3:
+                raise ValueError("foundation fixture requires schema 3")
             with writer.transaction():
                 writer.put_interpretation("parse", context.parse_fingerprint, (("manual_fixture", 1),))
                 writer.put_interpretation("match", context.match_fingerprint, (("manual_fixture", 1),))
@@ -951,7 +951,7 @@ def check_f2_lineage() -> list[Result]:
         def binding_at(store, generation, sequence, path, name):
             rows = store.connection.execute("""
                 SELECT binding.eid, file_state.blob_digest, definition.version_id
-                FROM file_state JOIN binding USING (binding_set_id)
+                FROM effective_file_state AS file_state JOIN binding USING (binding_set_id)
                 JOIN definition ON definition.id = binding.definition_id
                 LEFT JOIN definition AS parent_definition ON parent_definition.id = definition.parent_id
                 WHERE file_state.generation_id = ? AND file_state.path = ?
@@ -986,7 +986,7 @@ def check_f2_lineage() -> list[Result]:
                    {side}_def.start_byte AS {side}_start_byte, {side}_def.end_byte AS {side}_end_byte,
                    {side}_def.start_line AS {side}_start_line, {side}_def.end_line AS {side}_end_line
         """ for side in ("before", "after")) + """
-            FROM generation_event JOIN event ON event.id = generation_event.event_id
+            FROM effective_generation_event AS generation_event JOIN event ON event.id = generation_event.event_id
             LEFT JOIN occurrence AS before ON before.id = event.source
             LEFT JOIN definition AS before_def ON before_def.id = before.definition_id
             LEFT JOIN definition AS before_parent ON before_parent.id = before_def.parent_id
@@ -1138,7 +1138,7 @@ def check_f2_lineage() -> list[Result]:
                         and copy_events["events"][0]["before_id"] is None,
                         "Copy should start a separate observed chain")
                 accepted = store.connection.execute("""
-                    SELECT count(*) FROM generation_link
+                    SELECT count(*) FROM effective_generation_link AS generation_link
                     JOIN lineage_link ON lineage_link.id = generation_link.link_id
                     JOIN occurrence ON occurrence.id = lineage_link.destination
                     WHERE generation_link.generation_id = ? AND lineage_link.status = 'accepted'
@@ -1311,7 +1311,7 @@ def check_f3() -> list[Result]:
         metadata(first, old_generation, commits[2])
         require(first["status"] == "ok" and first["page"]["total"] == 3
                 and first["page"]["shown"] == 1 and type(cursor) is str and cursor, "Missing prefix cursor")
-        event_sql = ("SELECT sequence, event_id FROM generation_event JOIN event ON event.id = event_id "
+        event_sql = ("SELECT sequence, event_id FROM effective_generation_event JOIN event ON event.id = event_id "
                      "WHERE generation_id = ? AND eid = ? ORDER BY sequence, event_id")
         with IndexStore.open(database) as store, store.snapshot():
             old_record = store.generation(old_generation)
@@ -1399,12 +1399,19 @@ def check_f3() -> list[Result]:
                 and missing["generation"] is None and not absent.parent.exists(), "Status created an absent index")
         results.append(Result(label, "exit 6; not_built without writes", PASS, note))
 
-        label = "F4 verification explicitly unavailable"
-        verification = cli("index", "--verify", "--source-check", "--scope", "demo", expected=3)
+        label = "Index verification & source check"
+        verification = cli("index", "--verify", "--source-check", "--scope", "demo", expected=0)
         metadata(verification, generation, commits[4])
-        require(verification["status"] == "unverified" and verification["results"] == []
-                and verification["error"]["code"] == "verification_unavailable", "F4 must not claim verification")
-        results.append(Result(label, "exit 3; unverified", PASS, note))
+        require(verification["status"] == "verified" and len(verification["results"]) == 1
+                and verification["results"][0]["checks"] == {
+                    "sqlite_integrity": "pass",
+                    "canonical_records": "pass",
+                    "relational_invariants": "pass",
+                    "source_check": "pass",
+                }
+                and verification["results"][0]["findings"] == []
+                and verification["error"] is None, "Verification must pass on clean index")
+        results.append(Result(label, "exit 0; verified with source check", PASS, note))
     except Exception as error:
         note = f"{type(error).__name__}: {error}"
         if root is not None:

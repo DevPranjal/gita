@@ -76,8 +76,7 @@ class TestFailureModes:
     @pytest.mark.parametrize("tool,args", [
         (diff_tool, ()),
     ])
-    def test_non_repository_reports_an_error(self, tmp_path, tool, args, monkeypatch):
-        monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(tmp_path.parent))
+    def test_non_repository_reports_an_error(self, tmp_path, tool, args):
         assert "error" in tool(str(tmp_path), *args)
 
     def test_bad_revision_reports_an_error(self, repo):
@@ -110,7 +109,9 @@ class TestServer:
 
         registered = {tool.name: tool for tool in asyncio.run(server.list_tools())}
         assert set(registered) == {"gita_diff", "gita_expand", "gita_show", "gita_history",
-                                   "gita_id", "gita_index", "gita_state", "gita_source", "gita_entities"}
+                                   "gita_id", "gita_entity", "gita_context", "gita_hotspots",
+                                   "gita_related", "gita_impact",
+                                   "gita_index", "gita_state", "gita_source", "gita_entities"}
         result = asyncio.run(server.call_tool("gita_diff", {"brief": True, "intent": "handle"}))
         assert "handle" in str(result)
         assert "@@" not in str(result)
@@ -118,11 +119,11 @@ class TestServer:
     def test_history_executes_through_the_server(self, server):
         import asyncio
 
-        result = asyncio.run(server.call_tool("gita_history", {"entity": "handle", "brief": True, "legacy": True}))
+        result = asyncio.run(server.call_tool("gita_history", {"entity": "handle", "brief": True}))
         assert "signature_changed" in str(result)
 
     def test_instructions_point_at_the_cheap_layer_first(self):
-        from gita.mcp.server import LEGACY_SERVER_INSTRUCTIONS as SERVER_INSTRUCTIONS
+        from gita.mcp.server import SERVER_INSTRUCTIONS
 
         assert SERVER_INSTRUCTIONS.index("gita_diff") < \
                SERVER_INSTRUCTIONS.index("gita_show")
@@ -130,12 +131,12 @@ class TestServer:
 
 class TestHistoryTool:
     def test_entity_history_needs_no_index(self, repo):
-        result = history_tool(str(repo.root), entity="handle", brief=True, legacy=True)
+        result = history_tool(str(repo.root), entity="handle", brief=True)
         assert result["entity"] == "handle"
         assert result["events"][0]["kind"] == "signature_changed"
 
     def test_range_history_selects_commits(self, repo):
-        result = history_tool(str(repo.root), base="HEAD^", head="HEAD", legacy=True)
+        result = history_tool(str(repo.root), base="HEAD^", head="HEAD")
         assert [commit["subject"] for commit in result["commits"]] == ["second"]
 
     def test_missing_selector_is_an_error(self, repo):
@@ -245,9 +246,22 @@ class TestIndexedTools:
         assert result["engine"] == "indexed"
         assert result["changes"]
 
-    def test_verifier_reports_its_actual_unavailable_status(self, repo, built):
-        result = index_tool(str(repo.root), action="verify")
-        assert result["error"]["code"] == "verification_unavailable"
+    def test_verifier_validates_generation_with_and_without_source_check(self, repo, built):
+        plain = index_tool(str(repo.root), action="verify")
+        assert plain["error"] is None
+        assert plain["status"] == "verified"
+        assert plain["results"][0]["checks"]["source_check"] == "skipped"
+
+        checked = index_tool(str(repo.root), action="verify", source_check=True)
+        assert checked["error"] is None
+        assert checked["status"] == "verified"
+        assert checked["results"][0]["checks"] == {
+            "sqlite_integrity": "pass",
+            "canonical_records": "pass",
+            "relational_invariants": "pass",
+            "source_check": "pass",
+        }
+        assert checked["results"][0]["counts"]["slices_checked"] > 0
 
     def test_old_source_and_entity_cursor_survive_a_new_publication(self, repo, built):
         first = entities_tool(str(repo.root), "app.py", limit=1)
@@ -275,3 +289,182 @@ class TestIndexedTools:
         assert "error" in index_tool(str(repo.root), action="gc")
         assert "error" in index_tool(str(repo.root), action="status", workers=1)
         assert not IndexStore.locate(repo).exists()
+
+    def test_entity_tool_returns_identity_state_and_source_in_one_call(self, repo, built):
+        from gita.mcp.tools import entity_tool
+
+        (repo.root / "app.py").write_text("dirty uncommitted edit", encoding="utf-8")
+        one_shot = entity_tool(str(repo.root), "handle")
+        assert one_shot["error"] is None
+        assert one_shot["status"] == "unique"
+        item = one_shot["results"][0]
+        assert item["eid"].startswith("eid1_")
+        assert item["lifecycle"] == "present"
+        assert item["source"]["encoding"] == "utf-8"
+        assert item["source"]["content"] == "def handle(request, context):\n    total = 0\n    return total"
+
+        # Same one-shot lookup works with a short occ1_ prefix (no 11-key dict echo).
+        short_occ = item["occurrence"]["id"][:13]
+        by_occ = entity_tool(str(repo.root), short_occ)
+        assert by_occ["error"] is None
+        assert by_occ["results"][0]["eid"] == item["eid"]
+        assert by_occ["results"][0]["source"]["content"] == item["source"]["content"]
+
+        # source_tool also accepts a short occ1_ prefix directly.
+        src = source_tool(str(repo.root), short_occ)
+        assert src["error"] is None
+        assert src["results"][0]["content"] == item["source"]["content"]
+
+    def test_compact_envelope_cuts_metadata_tokens_and_provenance_opt_in_restores_full_audit(self, repo, built):
+        import json
+        from gita.context import count_tokens
+
+        compact = history_tool(str(repo.root), entity="handle", indexed=True, brief=True)
+        verbose = history_tool(str(repo.root), entity="handle", indexed=True, brief=True, provenance=True)
+        assert compact["error"] is None and verbose["error"] is None
+        assert "policy" not in compact and "boundary" not in compact
+        assert "policy" in verbose and "boundary" in verbose
+        compact_tokens = count_tokens(json.dumps(compact, separators=(",", ":")))
+        verbose_tokens = count_tokens(json.dumps(verbose, separators=(",", ":")))
+        reduction = 1.0 - (compact_tokens / verbose_tokens)
+        assert reduction >= 0.40, f"expected >=40% envelope token reduction, got {reduction:.1%} ({compact_tokens} vs {verbose_tokens})"
+
+    def test_mcp_tools_bypass_cli_arg_parsing(self, repo, built, monkeypatch):
+        from gita import cli
+        from gita.mcp.tools import entity_tool
+
+        def forbidden(*args, **kwargs):
+            pytest.fail("MCP tools must call gita.api directly, not CLI arg parsing")
+
+        monkeypatch.setattr(cli, "_parser", forbidden)
+        assert history_tool(str(repo.root), entity="handle", indexed=True, brief=True)["error"] is None
+        assert id_tool(str(repo.root), "handle")["error"] is None
+        assert entity_tool(str(repo.root), "handle")["error"] is None
+        assert index_tool(str(repo.root), action="status")["error"] is None
+        assert diff_tool(str(repo.root), indexed=True)["changes"]
+
+    def test_cli_entity_command_text_and_json(self, repo, built):
+        import io
+        import json
+        from gita.cli import main
+
+        text_out = io.StringIO()
+        assert main(["-C", str(repo.root), "entity", "handle"], out=text_out) == 0
+        rendered = text_out.getvalue()
+        assert "entity: unique" in rendered
+        assert "def handle(request, context):" in rendered
+
+        json_out = io.StringIO()
+        assert main(["-C", str(repo.root), "entity", "handle", "--json"], out=json_out) == 0
+        payload = json.loads(json_out.getvalue())
+        assert payload["status"] == "unique"
+        assert "policy" not in payload
+        assert payload["results"][0]["source"]["content"].startswith("def handle")
+
+        verbose_out = io.StringIO()
+        assert main(["-C", str(repo.root), "entity", "handle", "--json", "--verbose"], out=verbose_out) == 0
+        verbose_payload = json.loads(verbose_out.getvalue())
+        assert "policy" in verbose_payload and "boundary" in verbose_payload
+
+
+class TestFrictionFreeMcpNavigation:
+    """WI-08: eliminate raw-diff fallback, bad tool errors, and wrong follow-up hints."""
+
+    def test_expand_accepts_file_paths_and_returns_show_hints(self, repo):
+        result = expand_tool(str(repo.root), "app.py")
+        assert "error" not in result
+        assert any("handle" in line for line in result["lines"])
+        assert any("Store::get" in line for line in result["lines"])
+        assert result["next"]
+        assert all(step["tool"] == "gita_show" for step in result["next"])
+
+    def test_expand_handles_prefix_miss_suggestions_and_working_tree(self, repo):
+        prefixed = expand_tool(str(repo.root), "body_changed app.py::Store")
+        assert "error" not in prefixed
+        assert any("get" in line for line in prefixed["lines"])
+
+        miss = expand_tool(str(repo.root), "app.py::NotARealClass")
+        assert "error" in miss
+        assert miss["suggestions"]
+        assert "app.py" in miss["changed_files"]
+
+        (repo.root / "app.py").write_text(
+            (repo.root / "app.py").read_text(encoding="utf-8").replace("total = 0", "total = 99"),
+            encoding="utf-8",
+        )
+        wt = expand_tool(str(repo.root), "app.py", base="HEAD", head=None)
+        assert "error" not in wt
+        assert any("handle" in line for line in wt["lines"])
+
+    def test_show_accepts_module_suffix_status_prefix_bare_name_and_working_tree(self, repo):
+        by_module = show_tool(str(repo.root), "app.py::<module>")
+        assert "error" not in by_module
+        assert "@@" in by_module["patch"]
+
+        by_prefix = show_tool(str(repo.root), "body_changed `app.py::Store.get` L1-20")
+        assert "error" not in by_prefix
+        assert "self.data[key]" in by_prefix["patch"]
+
+        by_bare = show_tool(str(repo.root), "handle")
+        assert "error" not in by_bare
+        assert "def handle" in by_bare["patch"]
+
+        miss = show_tool(str(repo.root), "app.py::Store::nonexistent")
+        assert "error" in miss
+        assert miss["suggestions"]
+        assert "app.py" in miss["changed_files"]
+
+        (repo.root / "app.py").write_text(
+            (repo.root / "app.py").read_text(encoding="utf-8").replace("total = 0", "total = 42"),
+            encoding="utf-8",
+        )
+        wt = show_tool(str(repo.root), "handle", base="HEAD", head=None)
+        assert "error" not in wt
+        assert "+    total = 42" in wt["patch"]
+
+    def test_diff_next_targets_omitted_entities_and_uses_mcp_notices(self, repo):
+        cut = diff_tool(str(repo.root), budget=140)
+        assert cut["truncated"] is True
+        assert cut["omitted"]
+        assert "gita_show(" in cut["answer"]
+        assert "gita diff" not in cut["answer"]
+        assert cut["next"]
+        suggested = [step["entity"] for step in cut["next"]]
+        assert set(suggested) <= set(cut["omitted"])
+
+    def test_empty_filter_returns_available_files_and_suggestions(self, repo):
+        result = diff_tool(str(repo.root), filter="kubernetes")
+        assert "error" not in result
+        assert result["changes"] == []
+        assert "matched filter" in result["answer"]
+        assert "app.py" in result["available_files"]
+        assert result["suggestions"]
+
+    def test_expand_on_newly_added_file_lists_real_entities_not_module(self, repo):
+        (repo.root / "discounts.py").write_text(
+            "def apply_coupon(amount):\n    return amount * 0.9\n\n"
+            "def seasonal_promo(amount):\n    return amount * 0.85\n",
+            encoding="utf-8",
+        )
+        repo._run("add", "discounts.py")
+        repo._run("commit", "-qm", "add discounts")
+
+        expanded = expand_tool(str(repo.root), "discounts.py", base="HEAD^", head="HEAD")
+        assert "error" not in expanded
+        joined = "\n".join(expanded["lines"])
+        assert "apply_coupon" in joined
+        assert "seasonal_promo" in joined
+        assert "<module>" not in joined
+        assert all(step["entity"].startswith("discounts.py::") for step in expanded["next"])
+
+    def test_indexed_diff_populates_omitted_and_mcp_surface(self, repo):
+        built = index_tool(str(repo.root), action="build", workers=1)
+        cut = diff_tool(str(repo.root), indexed=True, generation=built["generation"], budget=120)
+        assert cut["engine"] == "indexed"
+        assert cut["truncated"] is True
+        assert cut["omitted"]
+        assert "capped_by_raw" in cut
+        assert "gita_show(" in cut["answer"]
+        assert "gita diff" not in cut["answer"]
+        assert cut["next"]
+        assert all(step["entity"] in cut["omitted"] for step in cut["next"])

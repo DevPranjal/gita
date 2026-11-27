@@ -19,10 +19,15 @@ gita has two entity engines, and until now only one of them could answer
            rather than being resolved. The answer is then read back from a
            pinned, immutable generation.
 
-This module converts the indexed engine's *events* into the same ``ChangeSet``
-of ``EntityChange`` that the whole ``context/`` layer already consumes, so the
-headline, rollup, ranking and rendering work unchanged. The engine changes; the
-vocabulary does not.
+This module compares net active entity states at two committed endpoints using
+the indexed engine's persistent EIDs and converts those transitions into the
+same ``ChangeSet`` of ``EntityChange`` that the whole ``context/`` layer already
+consumes, so the headline, rollup, ranking and rendering work unchanged. The
+engine changes; the vocabulary does not.
+
+Unlike ``history A B --indexed`` (which replays every intermediate transition,
+including reverted or transient edits), indexed compare produces a true net
+endpoint diff between ``base`` and ``head``.
 
 WHAT THIS CANNOT DO, AND WHY IT IS NOT A DEFECT
 ----------------------------------------------
@@ -43,7 +48,6 @@ from __future__ import annotations
 
 import hashlib
 from typing import Any
-from ..legacy import legacy_operation
 
 from ..diff.changes import ChangeKind, ChangeSet, EntityChange
 from ..entities.model import Entity, EntityKind
@@ -108,8 +112,17 @@ def _entity(session, occurrence: dict) -> Entity | None:
         # this should not happen -- but guessing a kind would corrupt ranking.
         kind = EntityKind.MODULE if definition.synthetic_root else EntityKind.TYPE
 
+    synthetic = bool(definition.synthetic_root)
+    entity_id = path if synthetic else (f"{path}::{'::'.join(names)}" if names else path)
+    if synthetic or definition.parent_id is None:
+        parent_entity_id = None
+    elif len(names) > 1:
+        parent_entity_id = f"{path}::{'::'.join(names[:-1])}"
+    else:
+        parent_entity_id = path
+
     return Entity(
-        id=f"{path}::{'::'.join(names)}" if names else path,
+        id=entity_id,
         kind=kind,
         name=names[-1] if names else path,
         path=path,
@@ -121,8 +134,8 @@ def _entity(session, occurrence: dict) -> Entity | None:
         body_hash=_digest(getattr(version, "body", None)),
         body_size=len(getattr(version, "body", None) or ()),
         signature=_signature_text(version),
-        parent_id=None if definition.parent_id is None else str(definition.parent_id),
-        synthetic=bool(definition.synthetic_root),
+        parent_id=parent_entity_id,
+        synthetic=synthetic,
     )
 
 
@@ -179,11 +192,18 @@ def _change(session, event: dict) -> EntityChange | None:
     )
 
 
-@legacy_operation
-def compare(repository, base: str, head: str, *, scope: str = "default",
+def compare(repository, base: str, head: str | None, *, scope: str = "default",
             generation: str | None = None, page: int = PAGE
             ) -> tuple[ChangeSet, dict[str, Any]]:
-    """``(changeset, coverage)`` for ``base..head``, decided by the indexed engine.
+    """Net endpoint ``(changeset, coverage)`` for ``base..head`` via the indexed engine.
+
+    When ``head`` is ``None``, overlays dirty and untracked working-tree files on
+    top of the committed ``base`` generation (read-only; never modifies SQLite).
+    When ``head`` is a committed revision, compares active entity bindings at
+    ``base`` and ``head`` joined by persistent EID: multi-commit edits collapse
+    into one net change, and reverted or transient entities vanish. Use
+    ``history base head --indexed`` when you want chronological intermediate
+    transitions.
 
     Coverage is returned, not discarded, because indexed compare inherits the
     index's completeness. An index built with parse gaps cannot prove that an
@@ -197,26 +217,27 @@ def compare(repository, base: str, head: str, *, scope: str = "default",
     answer from a different engine under the same flag would make the two
     indistinguishable in the output.
     """
+    del page  # retained for signature compatibility with callers
+    if head is None:
+        from ..vcs.git import Repo
+        from .overlay import compare_worktree
+
+        return compare_worktree(Repo(repository.root), base, scope=scope, generation=generation)
     changeset = ChangeSet()
     paths: set[str] = set()
     undecodable = 0
     coverage: dict[str, Any] = {}
 
     with open_index(repository, scope, generation) as session:
-        cursor = None
-        while True:
-            result = session.events_in(base, head, limit=page, cursor=cursor)
-            coverage = result.get("coverage") or coverage
-            for event in result["results"]:
-                change = _change(session, event)
-                if change is None:
-                    undecodable += 1
-                    continue
-                changeset.add(change)
-                paths.add(change.entity.path)
-            cursor = result["page"].get("next_cursor")
-            if not cursor:
-                break
+        result = session.endpoint_diff(base, head)
+        coverage = result.get("coverage") or {}
+        for transition in result["changes"]:
+            change = _change(session, transition)
+            if change is None:
+                undecodable += 1
+                continue
+            changeset.add(change)
+            paths.add(change.entity.path)
 
     changeset.files_changed = len(paths)
     # Not "skipped because uninteresting": these are entities whose raw path is
@@ -247,3 +268,4 @@ def coverage_warning(coverage: dict[str, Any]) -> str:
 
 
 __all__ = ["compare", "coverage_warning", "QueryError", "PAGE"]
+

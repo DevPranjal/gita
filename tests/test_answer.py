@@ -396,6 +396,51 @@ class TestTruthfulSummaryCoverage:
         assert small.truncated and not small.detailed
         assert not full.truncated and not full.detailed
 
+
+class TestCompactCompleteRescueAndSurface:
+    """Small diffs should not falsely truncate solely because of duplicated L1 headers."""
+
+    def test_compact_rescue_delivers_all_hunks_under_tight_raw_diff_cap(self, repo):
+        changeset = diff_revisions(repo, "HEAD^", "HEAD")
+        raw = repo.raw_diff("HEAD^", "HEAD", changeset.paths())
+        raw_tokens = count_tokens(raw)
+        result = compose(repo, "HEAD^", "HEAD", changeset, budget=raw_tokens,
+                         respect_raw_diff=True)
+        assert result.tokens <= raw_tokens
+        assert not result.truncated
+        assert result.omitted == []
+        assert result.names_hidden == 0
+        assert set(result.detailed) == {c.id for c in changeset.material()}
+
+    def test_omitted_and_capped_by_raw_report_what_was_cut(self, repo):
+        changeset = diff_revisions(repo, "HEAD^", "HEAD")
+        result = compose(repo, "HEAD^", "HEAD", changeset, budget=95,
+                         respect_raw_diff=False)
+        assert result.truncated
+        assert result.omitted
+        assert not (set(result.omitted) & set(result.detailed))
+        assert result.capped_by_raw is False
+
+        raw_capped = compose(repo, "HEAD^", "HEAD", changeset, budget=50000,
+                             respect_raw_diff=True)
+        assert raw_capped.capped_by_raw is True
+
+    def test_mcp_surface_uses_tool_guidance_not_cli_commands(self, repo):
+        changeset = diff_revisions(repo, "HEAD^", "HEAD")
+        cli_cut = compose(repo, "HEAD^", "HEAD", changeset, budget=140,
+                          respect_raw_diff=False, surface="cli")
+        mcp_cut = compose(repo, "HEAD^", "HEAD", changeset, budget=140,
+                          respect_raw_diff=False, surface="mcp")
+        assert cli_cut.truncated and mcp_cut.truncated
+        assert "gita show" in cli_cut.text
+        assert "gita_show(" in mcp_cut.text
+        assert "gita diff" not in mcp_cut.text
+
+        # Clean working tree notice on MCP surface also stays MCP-native.
+        clean_mcp = answer(repo, base="HEAD", head=None, surface="mcp").text
+        assert "gita_diff(" in clean_mcp
+        assert "gita diff" not in clean_mcp
+
 class TestNeverWorseThanGit:
     """The invariant that makes gita safe to adopt."""
 

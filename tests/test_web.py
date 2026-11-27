@@ -16,7 +16,9 @@ def demo_view(tmp_path_factory):
     create_demo(root)
     result = index_tool(str(root), action="build", scope="relay", budget=60000)
     assert result.get("error") is None
-    return DemoView(root)
+    view = DemoView(root)
+    yield view
+    view.close()
 
 
 @pytest.fixture(scope="module")
@@ -217,6 +219,73 @@ def test_cli_post_returns_output_and_does_not_modify_git(web_server, demo_view):
 def test_cli_post_rejects_malformed_bodies(web_server, body):
     assert request(web_server, "/api/cli", method="POST", body=body,
                    headers={"Content-Type": "application/json"})[0] == 400
+
+
+def test_bootstrap_exposes_sql_catalog_freshness_and_hooks(demo_view):
+    import gita.web.__main__ as web_main
+
+    assert not hasattr(web_main, "entities_tool")
+    boot = demo_view.api("/api/bootstrap", {})
+    assert boot["total_files"] == len(boot["files"])
+    assert boot["total_entities"] == len(boot["entities"])
+    assert boot["entities_lazy"] is False
+    pricing = next(item for item in boot["files"] if item["path"] == "relay/pricing.py")
+    assert pricing["status"] == "present"
+    assert pricing["language"] == "python"
+    assert pricing["count"] > 0
+    assert boot["freshness"]["status"] == "current"
+    assert boot["freshness"]["hooks"]["status"] in {"installed", "partial", "not_installed", "disabled"}
+
+
+def test_file_entities_and_search_entities_endpoints(web_server, demo_view):
+    status, _, body = request(web_server, "/api/file-entities?path=relay/pricing.py")
+    assert status == 200
+    payload = json.loads(body)
+    assert payload["status"] == "present"
+    assert payload["language"] == "python"
+    assert payload["total"] == len(payload["entities"])
+    assert any(item["id"] == "relay/pricing.py::calculate_order_total" for item in payload["entities"])
+
+    status, _, body = request(web_server, "/api/search-entities?q=calculate_order&limit=10")
+    assert status == 200
+    found = json.loads(body)
+    assert found["total"] >= 1
+    assert found["truncated"] is False
+    assert any(item["id"] == "relay/pricing.py::calculate_order_total" for item in found["entities"])
+
+    # Historical search honors the selected commit snapshot
+    anchor = demo_view.commits[-1]["sha"]
+    hist = demo_view.api("/api/search-entities", {"at": [anchor], "q": ["calculate_total"], "limit": ["10"]})
+    assert any(item["id"] == "relay/pricing.py::calculate_total" for item in hist["entities"])
+
+    # Truncated search reports exact total
+    limited = demo_view.api("/api/search-entities", {"q": ["relay/"], "limit": ["3"]})
+    assert len(limited["entities"]) == 3
+    assert limited["truncated"] is True
+    assert limited["total"] > 3
+
+    # Input validation
+    assert request(web_server, "/api/file-entities")[0] == 400
+    assert request(web_server, "/api/file-entities?path=relay/pricing.py&limit=99999")[0] == 400
+    assert request(web_server, "/api/search-entities?q=foo&limit=0")[0] == 400
+
+
+def test_lazy_catalog_mode_omits_inline_entities_on_large_repos(demo_view, monkeypatch):
+    import gita.web.__main__ as web_main
+
+    monkeypatch.setattr(web_main, "INLINE_ENTITY_LIMIT", 5)
+    demo_view.catalog.cache_clear()
+    try:
+        boot = demo_view.api("/api/bootstrap", {})
+        assert boot["entities_lazy"] is True
+        assert boot["entities"] == []
+        assert boot["total_entities"] >= 60
+        assert boot["total_files"] == len(boot["files"])
+        pricing = demo_view.api("/api/file-entities", {"path": ["relay/pricing.py"]})
+        assert any(item["id"] == "relay/pricing.py::calculate_order_total" for item in pricing["entities"])
+    finally:
+        demo_view.catalog.cache_clear()
+
 
 
 def test_cli_post_rejects_cross_origin_and_foreign_host(web_server):

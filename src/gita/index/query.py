@@ -6,9 +6,8 @@ import base64
 from collections import OrderedDict
 from contextlib import ExitStack, contextmanager
 from copy import deepcopy
-from hashlib import blake2b, file_digest
+from hashlib import blake2b
 import json
-from pathlib import Path
 import re
 import sqlite3
 from typing import Any, Iterator
@@ -18,7 +17,7 @@ from . import evidence, matching, model
 from .model import (
 	EntityDefinition, EntityOccurrence, EntityVersion, GitOid, IdentityContext,
 	IndexContractError, LineageSeed, PageCounts, SourceSpan, _identifier, _path,
-	canonical_encode, content_id,
+	canonical_encode, content_id, decode_stored_fields,
 )
 from .store import IndexStore, IndexStoreError, _dump, _load, _record_errors, _storage_errors
 
@@ -73,6 +72,7 @@ class IndexSession:
 		self._stack = ExitStack()
 		self._closed = False
 		self._coverage_cache: OrderedDict[int, dict[str, Any]] = OrderedDict()
+		self._parse_cache: OrderedDict[str, tuple[int, str, tuple]] = OrderedDict()
 		self._repository = repository
 		try:
 			with _query_errors():
@@ -128,9 +128,7 @@ class IndexSession:
 			raise QueryError("parse_mismatch", "Installed parse policy differs from this generation")
 		_check(0 <= limits["max_candidates"] <= 64 and 0 <= limits["max_pairs"] <= 10000,
 			   "Invalid saved matching limits")
-		with Path(__file__).with_name("builder.py").open("rb") as stream:
-			builder_digest = file_digest(stream, "sha256").digest()
-		manifest = matching.match_manifest(builder_digest, limits["max_candidates"], limits["max_pairs"])
+		manifest = matching.match_manifest(limits["max_candidates"], limits["max_pairs"])
 		if matching.match_fingerprint(manifest) != self.context.match_fingerprint:
 			raise QueryError("match_mismatch", "Installed matching policy differs from this generation")
 
@@ -145,6 +143,7 @@ class IndexSession:
 		if not self._closed:
 			self._closed = True
 			self._coverage_cache.clear()
+			self._parse_cache.clear()
 			with _query_errors():
 				self._stack.close()
 
@@ -165,6 +164,33 @@ class IndexSession:
 		finally:
 			cursor.close()
 
+	@staticmethod
+	def _decode(stored: bytes, domain: str) -> tuple[bytes, tuple]:
+		try:
+			return decode_stored_fields(stored, domain)
+		except ValueError as error:
+			raise QueryError("corrupt", f"Corrupt stored {domain} payload: {error}") from error
+
+	def _parse_meta(self, parse_id: str) -> tuple[int, str, tuple]:
+		cached = self._parse_cache.get(parse_id)
+		if cached is not None:
+			self._parse_cache.move_to_end(parse_id)
+			return cached
+		row = self._one(
+			"SELECT byte_length, language, canonical_payload FROM parse_result WHERE id = ?",
+			(parse_id,),
+		)
+		_check(row is not None, "Missing definition parse")
+		assert row is not None
+		_, fields = self._decode(row["canonical_payload"], "par1")
+		_check(fields[3] == row["language"] and fields[5] == row["byte_length"],
+			   "Parse metadata disagrees with canonical payload")
+		entry = (row["byte_length"], row["language"], fields[6])
+		self._parse_cache[parse_id] = entry
+		if len(self._parse_cache) > 256:
+			self._parse_cache.popitem(last=False)
+		return entry
+
 	def _at(self, at: GitOid | str | None) -> tuple[GitOid, int]:
 		if at is None:
 			oid = self.tip
@@ -178,7 +204,7 @@ class IndexSession:
 		else:
 			raise QueryError("outside_scope", "Expected a committed revision or GitOid")
 		row = self._one(
-			"SELECT sequence FROM membership WHERE generation_id = ? AND commit_format = ? AND commit_digest = ?",
+			"SELECT sequence FROM effective_membership WHERE generation_id = ? AND commit_format = ? AND commit_digest = ?",
 			(self.generation, *oid.fields()),
 		)
 		if row is None:
@@ -193,17 +219,21 @@ class IndexSession:
 		row = self._one(
 			"SELECT * FROM lineage WHERE id = ? AND context_id = ? AND (EXISTS ("
 			"SELECT 1 FROM binding JOIN file_state ON file_state.binding_set_id = binding.binding_set_id "
-			"WHERE binding.eid = lineage.id AND file_state.generation_id = ?) OR EXISTS ("
+			"JOIN generation_ancestor ga ON ga.ancestor_id = file_state.generation_id "
+			"WHERE binding.eid = lineage.id AND ga.generation_id = ?) OR EXISTS ("
 			"SELECT 1 FROM event JOIN generation_event ON generation_event.event_id = event.id "
-			"WHERE event.eid = lineage.id AND generation_event.generation_id = ?) OR EXISTS ("
-			"SELECT 1 FROM departure WHERE eid = lineage.id AND generation_id = ?))",
+			"JOIN generation_ancestor ga ON ga.ancestor_id = generation_event.generation_id "
+			"WHERE event.eid = lineage.id AND ga.generation_id = ?) OR EXISTS ("
+			"SELECT 1 FROM departure JOIN generation_ancestor ga ON ga.ancestor_id = departure.generation_id "
+			"WHERE departure.eid = lineage.id AND ga.generation_id = ?))",
 			(eid, self.context.id, self.generation, self.generation, self.generation),
 		)
 		if row is None:
 			raise QueryError("identity_outside_scope", "Identity is not in this generation's population")
-		fields = _load(row["fields_json"])
+		domain = eid.split("_")[0]
+		raw, fields = self._decode(row["canonical_payload"], domain)
 		seed = LineageSeed(fields[0], GitOid(*fields[1]), *fields[2:])
-		_check(seed.id == eid and canonical_encode(eid.split("_")[0], seed.fields()) == row["canonical_payload"]
+		_check(seed.id == eid and canonical_encode(domain, seed.fields()) == raw
 			   and (seed.context_id, seed.commit, seed.occurrence_id, seed.reason)
 			   == (row["context_id"], self._store._row_oid(row, "commit"), row["occurrence_id"], row["reason"]),
 			   "Lineage payload disagrees with its stored identity")
@@ -224,24 +254,20 @@ class IndexSession:
 		blob = GitOid(row["blob_format"], row["blob_digest"])
 		_check(definition.parse_id == content_id("par1", (row["parse_fp"], blob.fields(), row["path"])),
 			   "Definition parse key disagrees with its blob and path")
-		parsed = self._one(
-			"SELECT byte_length, json_extract(fields_json, '$[1][3]') AS language, "
-			"json_extract(fields_json, ?) AS definition_json FROM parse_result WHERE id = ?",
-			(f"$[1][6][1][{row['ordinal']}]", definition.parse_id),
-		)
-		_check(parsed is not None, "Missing definition parse")
-		assert parsed is not None
-		saved = _load(parsed["definition_json"])
+		byte_length, language, parsed_defs = self._parse_meta(definition.parse_id)
+		ordinal = row["ordinal"]
+		_check(0 <= ordinal < len(parsed_defs), "Definition ordinal out of range")
+		saved = parsed_defs[ordinal]
 		_check(saved == (definition.parse_id, definition.version_id, definition.span.fields(),
 						 definition.kind, definition.names, definition.parent_id,
 						 definition.discriminator, int(definition.synthetic_root))
-			   and definition.span.end_byte <= parsed["byte_length"],
+			   and definition.span.end_byte <= byte_length,
 			   "Definition bounds or fields disagree with saved parse evidence")
 		version = self._store.get_version(definition.version_id)
 		_check(version is not None, "Missing definition version")
 		assert version is not None
 		_check(version.kind == definition.kind and version.parse_fingerprint == row["parse_fp"]
-			   and version.language == parsed["language"], "Definition version disagrees with parse evidence")
+			   and version.language == language, "Definition version disagrees with parse evidence")
 		return definition, version
 
 	@staticmethod
@@ -277,22 +303,23 @@ class IndexSession:
 	def _bound_state(self, commit: GitOid, path: bytes, definition_id: str) -> sqlite3.Row:
 		unused_oid, sequence = self._at(commit)
 		row = self._one(
-			"SELECT file_state.*, binding.eid FROM file_state "
+			"SELECT file_state.*, binding.eid FROM effective_file_state AS file_state "
 			"JOIN binding ON binding.binding_set_id = file_state.binding_set_id "
-			"JOIN lineage ON lineage.id = binding.eid WHERE generation_id = ? "
-			"AND path = ? AND from_seq <= ? AND (to_seq IS NULL OR to_seq > ?) "
-			"AND status = 'present' AND binding.definition_id = ? AND lineage.context_id = ?",
+			"JOIN lineage ON lineage.id = binding.eid WHERE file_state.generation_id = ? "
+			"AND file_state.path = ? AND file_state.from_seq <= ? "
+			"AND (file_state.to_seq IS NULL OR file_state.to_seq > ?) "
+			"AND file_state.status = 'present' AND binding.definition_id = ? AND lineage.context_id = ?",
 			(self.generation, path, sequence, sequence, definition_id, self.context.id),
 		)
 		_check(row is not None, "Occurrence is not bound at this generation member")
 		assert row is not None
 		return row
 
-	def _stored_occurrence(self, identifier: str, eid: str | None = None) -> dict[str, Any]:
+	def _stored_occurrence_with_eid(self, identifier: str, eid: str | None = None) -> tuple[dict[str, Any], str]:
 		row = self._store._required("occurrence", identifier)
-		fields = _load(row["fields_json"])
+		raw, fields = self._decode(row["canonical_payload"], "occ1")
 		occurrence = EntityOccurrence(GitOid(*fields[0]), fields[1], GitOid(*fields[2]), *fields[3:])
-		_check(occurrence.id == identifier and canonical_encode("occ1", occurrence.fields()) == row["canonical_payload"]
+		_check(occurrence.id == identifier and canonical_encode("occ1", occurrence.fields()) == raw
 			   and (occurrence.commit, occurrence.path, occurrence.blob, occurrence.object_type,
 					occurrence.mode, occurrence.definition_id)
 			   == (self._store._row_oid(row, "commit"), row["path"], self._store._row_oid(row, "blob"),
@@ -302,6 +329,10 @@ class IndexSession:
 		_check(eid is None or state["eid"] == eid, "Occurrence belongs to another identity")
 		result = self._occurrence(state, occurrence.definition_id, occurrence.commit)
 		_check(result["id"] == identifier, "Stored occurrence disagrees with the active file state")
+		return result, state["eid"]
+
+	def _stored_occurrence(self, identifier: str, eid: str | None = None) -> dict[str, Any]:
+		result, _ = self._stored_occurrence_with_eid(identifier, eid)
 		return result
 
 	def _state(self, eid: str, commit: GitOid, sequence: int) -> dict[str, Any]:
@@ -314,10 +345,12 @@ class IndexSession:
 						  reason="before_birth" if eid.startswith("eid1_") else "before_observation")
 			return result
 		cursor = self._store.connection.execute(
-			"SELECT file_state.*, binding.definition_id FROM binding JOIN file_state "
+			"SELECT file_state.*, binding.definition_id FROM binding "
+			"JOIN effective_file_state AS file_state "
 			"ON file_state.binding_set_id = binding.binding_set_id WHERE binding.eid = ? "
-			"AND generation_id = ? AND status = 'present' AND from_seq <= ? "
-			"AND (to_seq IS NULL OR to_seq > ?) LIMIT 2", (eid, self.generation, sequence, sequence),
+			"AND file_state.generation_id = ? AND file_state.status = 'present' AND file_state.from_seq <= ? "
+			"AND (file_state.to_seq IS NULL OR file_state.to_seq > ?) LIMIT 2",
+			(eid, self.generation, sequence, sequence),
 		)
 		try:
 			active = cursor.fetchall()
@@ -329,7 +362,7 @@ class IndexSession:
 						  occurrence=self._occurrence(active[0], active[0]["definition_id"], commit))
 			return result
 		departure = self._one(
-			"SELECT * FROM departure WHERE generation_id = ? AND eid = ? AND sequence <= ?",
+			"SELECT * FROM effective_departure WHERE generation_id = ? AND eid = ? AND sequence <= ?",
 			(self.generation, eid, sequence),
 		)
 		if departure is not None:
@@ -344,35 +377,124 @@ class IndexSession:
 			commit, sequence = self._at(at)
 			return self._state(eid, commit, sequence)
 
-	def source(self, reference: dict[str, Any]) -> bytes:
+	def resolve_occurrence(
+		self, occurrence_id: str, *, at: GitOid | str | None = None,
+	) -> tuple[dict[str, Any], str]:
+		"""Resolve an exact or 8+ hex prefix ``occ1_`` ID within this generation."""
+		with self._reading():
+			if type(occurrence_id) is not str or re.fullmatch(r"occ1_[0-9a-f]{8,64}", occurrence_id) is None:
+				raise QueryError("invalid_source", "Occurrence ID must be occ1_ followed by 8 to 64 lowercase hex digits")
+			exact = len(occurrence_id.split("_")[1]) == 64
+			if exact:
+				predicate, params = "occurrence.id = ?", (occurrence_id,)
+			else:
+				predicate, params = "occurrence.id >= ? AND occurrence.id < ?", (occurrence_id, occurrence_id + "g")
+			cursor = self._store.connection.execute(
+				f"SELECT occurrence.id FROM occurrence "
+				f"JOIN effective_membership AS membership ON membership.generation_id = ? "
+				f"AND membership.commit_format = occurrence.commit_format "
+				f"AND membership.commit_digest = occurrence.commit_digest "
+				f"WHERE {predicate} ORDER BY occurrence.id LIMIT 2",
+				(self.generation, *params),
+			)
+			try:
+				rows = cursor.fetchall()
+			finally:
+				cursor.close()
+			matches: list[tuple[dict[str, Any], str]] = []
+			for row in rows:
+				try:
+					matches.append(self._stored_occurrence_with_eid(row["id"]))
+				except QueryError:
+					continue
+			if len(matches) == 1:
+				return matches[0]
+			if len(matches) > 1:
+				raise QueryError("ambiguous", "More than one occurrence matches this prefix")
+
+			# Occurrences from resolve/state_at/entities_in on unchanged files are
+			# derived at the requested commit rather than persisted in `occurrence`.
+			commit, sequence = self._at(at)
+			cursor = self._store.connection.execute(
+				"SELECT file_state.*, binding.definition_id, binding.eid, "
+				"gita_query_occurrence(?, ?, file_state.path, file_state.blob_format, "
+				"file_state.blob_digest, file_state.object_type, file_state.mode, binding.definition_id) AS occ_id "
+				"FROM effective_file_state AS file_state JOIN binding ON binding.binding_set_id = file_state.binding_set_id "
+				"JOIN lineage ON lineage.id = binding.eid "
+				"WHERE file_state.generation_id = ? AND file_state.status = 'present' "
+				"AND file_state.from_seq <= ? AND (file_state.to_seq IS NULL OR file_state.to_seq > ?) "
+				"AND lineage.context_id = ?",
+				(*commit.fields(), self.generation, sequence, sequence, self.context.id),
+			)
+			try:
+				live_matches: list[tuple[dict[str, Any], str]] = []
+				for row in cursor:
+					occ_id = row["occ_id"]
+					if (exact and occ_id == occurrence_id) or (not exact and occ_id.startswith(occurrence_id)):
+						live_matches.append((self._occurrence(row, row["definition_id"], commit), row["eid"]))
+						if len(live_matches) > 1:
+							raise QueryError("ambiguous", "More than one occurrence matches this prefix")
+			finally:
+				cursor.close()
+			if not live_matches:
+				raise QueryError("not_found", "No occurrence matches this identifier in the selected generation")
+			return live_matches[0]
+
+	def source(self, reference: dict[str, Any] | str, *, at: GitOid | str | None = None) -> bytes:
 		with self._reading():
 			try:
-				required = {"id", "generation", "commit", "path_bytes_b64", "path", "blob",
-							"object_type", "mode", "definition_id", "names", "span"}
-				if type(reference) is not dict or set(reference) != required:
-					raise QueryError("invalid_source", "Expected a complete occurrence reference")
+				if type(reference) is str:
+					resolved, _ = self.resolve_occurrence(reference, at=at)
+					return self.source(resolved)
+				full_keys = {"id", "generation", "commit", "path_bytes_b64", "path", "blob",
+							 "object_type", "mode", "definition_id", "names", "span"}
+				compact_keys = {"id", "generation", "commit", "path", "names", "span"}
+				compact_raw_keys = compact_keys | {"path_bytes_b64"}
+				if type(reference) is not dict:
+					raise QueryError("invalid_source", "Expected an occurrence reference or occ1_ identifier")
+				keys = set(reference)
+				is_compact = (
+					keys == compact_keys
+					or (keys == compact_raw_keys and reference.get("path") is None)
+				)
+				if keys != full_keys and not is_compact:
+					raise QueryError("invalid_source", "Expected a complete or compact occurrence reference")
 				if (reference["generation"] != self.generation or type(reference["generation"]) is not str
-						or type(reference["mode"]) is not int or type(reference["object_type"]) is not str
 						or type(reference["names"]) is not list
 						or any(type(name) is not str for name in reference["names"])
-						or type(reference["path_bytes_b64"]) is not str
 						or (reference["path"] is not None and type(reference["path"]) is not str)):
 					raise QueryError("invalid_source", "Invalid occurrence metadata")
 				_identifier(reference["id"], ("occ1",))
-				_identifier(reference["definition_id"], ("def1",))
-				commit, blob = _json_oid(reference["commit"]), _json_oid(reference["blob"])
-				path = base64.b64decode(reference["path_bytes_b64"], validate=True)
-				_path(path)
+				commit = _json_oid(reference["commit"])
 				span_fields = reference["span"]
 				if type(span_fields) is not dict or set(span_fields) != {"start_byte", "end_byte", "start_line", "end_line"}:
 					raise QueryError("invalid_source", "Invalid occurrence bounds")
 				span = SourceSpan(span_fields["start_byte"], span_fields["end_byte"],
 								  span_fields["start_line"], span_fields["end_line"])
-				state = self._bound_state(commit, path, reference["definition_id"])
-				expected = self._occurrence(state, reference["definition_id"], commit)
-				if reference != expected:
-					raise QueryError("invalid_source", "Occurrence does not match the selected generation state")
-				unused_definition, version = self._definition(reference["definition_id"])
+				if keys == full_keys:
+					if (type(reference["mode"]) is not int or type(reference["object_type"]) is not str
+							or type(reference["path_bytes_b64"]) is not str):
+						raise QueryError("invalid_source", "Invalid occurrence metadata")
+					_identifier(reference["definition_id"], ("def1",))
+					blob = _json_oid(reference["blob"])
+					path = base64.b64decode(reference["path_bytes_b64"], validate=True)
+					_path(path)
+					state = self._bound_state(commit, path, reference["definition_id"])
+					expected = self._occurrence(state, reference["definition_id"], commit)
+					if reference != expected:
+						raise QueryError("invalid_source", "Occurrence does not match the selected generation state")
+					mode = reference["mode"]
+					definition_id = reference["definition_id"]
+				else:
+					expected, _ = self.resolve_occurrence(reference["id"], at=commit)
+					for key, value in reference.items():
+						if expected.get(key) != value:
+							raise QueryError("invalid_source", "Occurrence does not match the selected generation state")
+					blob = _json_oid(expected["blob"])
+					path = base64.b64decode(expected["path_bytes_b64"], validate=True)
+					mode = expected["mode"]
+					definition_id = expected["definition_id"]
+				unused_definition, version = self._definition(definition_id)
 			except QueryError as error:
 				if error.code == "invalid_source":
 					raise
@@ -380,12 +502,62 @@ class IndexSession:
 			except (ValueError, TypeError, KeyError, OverflowError) as error:
 				raise QueryError("invalid_source", "Malformed occurrence reference") from error
 			try:
-				source = self._repository.source(commit, path, blob, reference["mode"], span.start_byte, span.end_byte)
+				source = self._repository.source(commit, path, blob, mode, span.start_byte, span.end_byte)
 			except (GitObjectError, OSError) as error:
 				raise QueryError("source_unavailable", "Committed source bytes are unavailable") from error
 			if blake2b(source, digest_size=32).digest() != version.source_digest:
 				raise QueryError("source_unavailable", "Committed bytes disagree with the stored source digest")
 			return source
+
+	def entity(
+		self, token: str, *, at: GitOid | str | None = None, historical: bool = False,
+		include_source: bool = True, limit: int = 20,
+	) -> dict[str, Any]:
+		"""One-shot identity, lifecycle state, occurrence, and optional exact committed source."""
+		with self._reading():
+			self._limit(limit)
+			if type(token) is not str or not token:
+				raise QueryError("invalid_query", "Expected a nonempty entity token or occ1_ identifier")
+			if type(historical) is not bool or type(include_source) is not bool:
+				raise QueryError("invalid_query", "historical and include_source must be booleans")
+			commit, sequence = self._at(at)
+			if token.startswith("occ1_"):
+				occurrence, eid = self.resolve_occurrence(token, at=commit)
+				state = self._state(eid, commit, sequence)
+				entry: dict[str, Any] = {
+					"eid": eid,
+					"lifecycle": state["state"],
+					"occurrence": occurrence,
+					"last_known_occurrence": state["last_known_occurrence"],
+				}
+				origin = self._seed_origin(eid)
+				if origin is not None:
+					entry["origin"] = origin
+				if include_source:
+					raw = self.source(occurrence)
+					try:
+						content, encoding = raw.decode("utf-8", errors="strict"), "utf-8"
+					except UnicodeDecodeError:
+						content, encoding = base64.b64encode(raw).decode("ascii"), "base64"
+					entry["source"] = {"content": content, "encoding": encoding, "byte_length": len(raw)}
+				return self._page([entry], 1, None, "unique", sequence)
+
+			resolved = self.resolve(token, at=commit, historical=historical, limit=limit)
+			if resolved["status"] != "unique":
+				return resolved
+			match = dict(resolved["results"][0])
+			origin = self._seed_origin(match["eid"])
+			if origin is not None:
+				match["origin"] = origin
+			target_occ = match["occurrence"] or (match["last_known_occurrence"] if historical else None)
+			if include_source and target_occ is not None:
+				raw = self.source(target_occ)
+				try:
+					content, encoding = raw.decode("utf-8", errors="strict"), "utf-8"
+				except UnicodeDecodeError:
+					content, encoding = base64.b64encode(raw).decode("ascii"), "base64"
+				match["source"] = {"content": content, "encoding": encoding, "byte_length": len(raw)}
+			return self._page([match], 1, None, "unique", sequence)
 
 	@staticmethod
 	def _limit(limit: int) -> None:
@@ -495,7 +667,7 @@ class IndexSession:
 			f"SELECT count(*) AS records, coalesce(sum({model.GAP_SQL}), 0) AS gaps, "
 			f"coalesce(sum(CASE WHEN {model.UNCOVERED_SQL} THEN 1 ELSE 0 END), 0) AS uncovered, "
 			f"coalesce(sum(CASE WHEN {model.EXCLUDED_SQL} THEN 1 ELSE 0 END), 0) AS excluded "
-			"FROM coverage WHERE generation_id = ? AND sequence <= ?", (self.generation, sequence),
+			"FROM effective_coverage WHERE generation_id = ? AND sequence <= ?", (self.generation, sequence),
 		)
 		assert row is not None
 		cached = {"working_tree": "out_of_scope", "source_availability": "unchecked",
@@ -572,15 +744,22 @@ class IndexSession:
 							SELECT 1 FROM binding INDEXED BY binding_eid
 							JOIN file_state INDEXED BY file_state_binding
 								ON file_state.binding_set_id = binding.binding_set_id
-							WHERE binding.eid = lineage.id AND file_state.generation_id = ?
+							JOIN generation_ancestor ga
+								ON ga.ancestor_id = file_state.generation_id
+							WHERE binding.eid = lineage.id AND ga.generation_id = ?
 						) OR EXISTS (
 							SELECT 1 FROM event INDEXED BY event_history
 							WHERE event.eid = lineage.id AND EXISTS (
 								SELECT 1 FROM generation_event
-								WHERE generation_event.event_id = event.id AND generation_event.generation_id = ?
+								JOIN generation_ancestor ga
+									ON ga.ancestor_id = generation_event.generation_id
+								WHERE generation_event.event_id = event.id AND ga.generation_id = ?
 							)
 						) OR EXISTS (
-							SELECT 1 FROM departure WHERE eid = lineage.id AND generation_id = ?
+							SELECT 1 FROM departure
+							JOIN generation_ancestor ga
+								ON ga.ancestor_id = departure.generation_id
+							WHERE departure.eid = lineage.id AND ga.generation_id = ?
 						)
 					)
 				), selected AS (
@@ -601,7 +780,7 @@ class IndexSession:
 							row_number() OVER (PARTITION BY binding.eid ORDER BY file_state.from_seq DESC,
 								file_state.path, definition.start_byte, definition.kind, definition.id) AS rank
 						FROM definition JOIN binding ON binding.definition_id = definition.id
-							JOIN file_state ON file_state.binding_set_id = binding.binding_set_id
+							JOIN effective_file_state AS file_state ON file_state.binding_set_id = binding.binding_set_id
 							JOIN lineage ON lineage.id = binding.eid
 						WHERE file_state.generation_id = ? AND lineage.context_id = ?
 							AND file_state.status = 'present' AND file_state.from_seq <= ? AND """ + predicate + active_only + """
@@ -644,22 +823,22 @@ class IndexSession:
 				SELECT file_state.*, binding.definition_id, definition.start_byte, definition.kind,
 					gita_query_occurrence(?, ?, file_state.path, file_state.blob_format,
 						file_state.blob_digest, file_state.object_type, file_state.mode, definition.id) AS sort_id
-				FROM file_state JOIN binding ON binding.binding_set_id = file_state.binding_set_id
+				FROM effective_file_state AS file_state JOIN binding ON binding.binding_set_id = file_state.binding_set_id
 					JOIN definition ON definition.id = binding.definition_id
 					JOIN lineage ON lineage.id = binding.eid
-				WHERE generation_id = ? AND file_state.path = ? AND from_seq <= ?
-					AND (to_seq IS NULL OR to_seq > ?) AND file_state.status = 'present'
+				WHERE file_state.generation_id = ? AND file_state.path = ? AND file_state.from_seq <= ?
+					AND (file_state.to_seq IS NULL OR file_state.to_seq > ?) AND file_state.status = 'present'
 					AND lineage.context_id = ?
 			)"""
 			parameters = (*commit.fields(), self.generation, path, sequence, sequence, self.context.id)
 			rows, total, next_cursor = self._take(cte, parameters, context, last, limit)
 			file_state = self._one(
-				"SELECT status FROM file_state WHERE generation_id = ? AND path = ? AND from_seq <= ? "
+				"SELECT status FROM effective_file_state WHERE generation_id = ? AND path = ? AND from_seq <= ? "
 				"AND (to_seq IS NULL OR to_seq > ?)", (self.generation, path, sequence, sequence),
 			)
 			status = "absent" if file_state is None else file_state["status"]
 			if file_state is None and self._one(
-				"SELECT 1 FROM coverage WHERE generation_id = ? AND sequence <= ? AND path IS NULL "
+				"SELECT 1 FROM effective_coverage WHERE generation_id = ? AND sequence <= ? AND path IS NULL "
 				"AND category = 'extraction' AND reason NOT IN ('complete', 'removed') LIMIT 1",
 				(self.generation, sequence),
 			) is not None:
@@ -668,12 +847,325 @@ class IndexSession:
 			return self._page(results, None if status == "unknown" else total, next_cursor, status, sequence)
 
 	@staticmethod
+	def _catalog_path(raw: bytes) -> str:
+		return raw.decode("utf-8", errors="replace")
+
+	@staticmethod
+	def _catalog_entity(path_str: str, names_json: str, start_line: int, end_line: int, kind: str) -> dict[str, Any]:
+		names = list(_load(names_json))
+		qualified = "::".join(names)
+		return {
+			"id": f"{path_str}::{qualified}",
+			"name": qualified,
+			"names": names,
+			"path": path_str,
+			"line": start_line,
+			"end_line": end_line,
+			"kind": kind,
+		}
+
+	def catalog(
+		self, at: GitOid | str | None = None, *, include_entities_up_to: int = 500,
+	) -> dict[str, Any]:
+		"""Return file summaries (and inline entities on small repos) in one snapshot query."""
+		with self._reading():
+			if type(include_entities_up_to) is not int or include_entities_up_to < 0:
+				raise QueryError("invalid_options", "include_entities_up_to must be a non-negative integer")
+			commit, sequence = self._at(at)
+			cursor = self._store.connection.execute(
+				"SELECT fs.path, fs.status, pr.language, "
+				"CASE WHEN fs.parse_id IS NULL THEN 0 ELSE ("
+				"SELECT COUNT(*) FROM definition AS d "
+				"WHERE d.parse_id = fs.parse_id AND d.synthetic_root = 0"
+				") END AS entity_count "
+				"FROM effective_file_state AS fs "
+				"LEFT JOIN parse_result AS pr ON pr.id = fs.parse_id "
+				"WHERE fs.generation_id = ? AND fs.from_seq <= ? "
+				"AND (fs.to_seq IS NULL OR fs.to_seq > ?) AND fs.status != 'removed' "
+				"ORDER BY fs.path",
+				(self.generation, sequence, sequence),
+			)
+			try:
+				file_rows = cursor.fetchall()
+			finally:
+				cursor.close()
+			files = [
+				{
+					"path": self._catalog_path(row["path"]),
+					"status": row["status"],
+					"language": row["language"],
+					"count": int(row["entity_count"]),
+				}
+				for row in file_rows
+			]
+			total_entities = sum(item["count"] for item in files)
+			entities: list[dict[str, Any]] = []
+			entities_lazy = total_entities > include_entities_up_to
+			if not entities_lazy and total_entities > 0:
+				cursor = self._store.connection.execute(
+					"SELECT fs.path, d.names_json, d.start_line, d.end_line, d.kind "
+					"FROM effective_file_state AS fs "
+					"JOIN definition AS d ON d.parse_id = fs.parse_id "
+					"WHERE fs.generation_id = ? AND fs.from_seq <= ? "
+					"AND (fs.to_seq IS NULL OR fs.to_seq > ?) "
+					"AND fs.status = 'present' AND d.synthetic_root = 0 "
+					"ORDER BY fs.path, d.start_byte, d.kind, d.id",
+					(self.generation, sequence, sequence),
+				)
+				try:
+					for row in cursor:
+						entities.append(self._catalog_entity(
+							self._catalog_path(row["path"]),
+							row["names_json"],
+							int(row["start_line"]),
+							int(row["end_line"]),
+							row["kind"],
+						))
+				finally:
+					cursor.close()
+			return {
+				"commit": _oid_json(commit),
+				"files": files,
+				"entities": entities,
+				"total_files": len(files),
+				"total_entities": total_entities,
+				"entities_lazy": entities_lazy,
+				"coverage": self._coverage(sequence),
+			}
+
+	def file_entities(
+		self, path: bytes, at: GitOid | str | None = None, *, limit: int = 1000,
+	) -> dict[str, Any]:
+		"""Return named entities for a single file at a pinned revision in one SQL lookup."""
+		with self._reading():
+			if type(limit) is not int or not 1 <= limit <= 5000:
+				raise QueryError("invalid_options", "limit must be an integer between 1 and 5000")
+			try:
+				_path(path)
+			except IndexContractError as error:
+				raise QueryError("unsupported_path_input", str(error)) from error
+			commit, sequence = self._at(at)
+			path_str = self._catalog_path(path)
+			state = self._one(
+				"SELECT fs.status, fs.parse_id, pr.language "
+				"FROM effective_file_state AS fs "
+				"LEFT JOIN parse_result AS pr ON pr.id = fs.parse_id "
+				"WHERE fs.generation_id = ? AND fs.path = ? AND fs.from_seq <= ? "
+				"AND (fs.to_seq IS NULL OR fs.to_seq > ?)",
+				(self.generation, path, sequence, sequence),
+			)
+			if state is None or state["status"] == "removed":
+				return {
+					"commit": _oid_json(commit), "path": path_str, "status": "absent",
+					"language": None, "total": 0, "truncated": False, "entities": [],
+				}
+			if state["status"] != "present" or state["parse_id"] is None:
+				return {
+					"commit": _oid_json(commit), "path": path_str, "status": state["status"],
+					"language": state["language"], "total": 0, "truncated": False, "entities": [],
+				}
+			total_row = self._one(
+				"SELECT COUNT(*) AS n FROM definition WHERE parse_id = ? AND synthetic_root = 0",
+				(state["parse_id"],),
+			)
+			total = int(total_row["n"]) if total_row is not None else 0
+			cursor = self._store.connection.execute(
+				"SELECT names_json, start_line, end_line, kind FROM definition "
+				"WHERE parse_id = ? AND synthetic_root = 0 "
+				"ORDER BY start_byte, kind, id LIMIT ?",
+				(state["parse_id"], limit),
+			)
+			try:
+				entities = [
+					self._catalog_entity(
+						path_str, row["names_json"], int(row["start_line"]), int(row["end_line"]), row["kind"],
+					)
+					for row in cursor
+				]
+			finally:
+				cursor.close()
+			return {
+				"commit": _oid_json(commit),
+				"path": path_str,
+				"status": "present",
+				"language": state["language"],
+				"total": total,
+				"truncated": total > len(entities),
+				"entities": entities,
+			}
+
+	def search_entities(
+		self, query_text: str, at: GitOid | str | None = None, *, limit: int = 100,
+	) -> dict[str, Any]:
+		"""Search named entities across all active files at a pinned revision via SQL."""
+		with self._reading():
+			if type(query_text) is not str:
+				raise QueryError("invalid_options", "query must be text")
+			if type(limit) is not int or not 1 <= limit <= 500:
+				raise QueryError("invalid_options", "limit must be an integer between 1 and 500")
+			commit, sequence = self._at(at)
+			needle = query_text.strip().lower()
+			sql_prefilter = bool(needle) and needle.isascii() and "\\" not in needle and '"' not in needle
+			if sql_prefilter:
+				sql = (
+					"SELECT fs.path, d.names_json, d.start_line, d.end_line, d.kind "
+					"FROM effective_file_state AS fs "
+					"JOIN definition AS d ON d.parse_id = fs.parse_id "
+					"WHERE fs.generation_id = ? AND fs.from_seq <= ? "
+					"AND (fs.to_seq IS NULL OR fs.to_seq > ?) "
+					"AND fs.status = 'present' AND d.synthetic_root = 0 "
+					"AND instr(lower(CAST(fs.path AS TEXT) || '::' || "
+					"replace(replace(replace(d.names_json, '\",\"', '::'), '[\"tuple\",[\"', ''), '\"]]', '')), ?) > 0 "
+					"ORDER BY fs.path, d.start_byte, d.kind, d.id"
+				)
+				params: tuple[Any, ...] = (self.generation, sequence, sequence, needle)
+			else:
+				sql = (
+					"SELECT fs.path, d.names_json, d.start_line, d.end_line, d.kind "
+					"FROM effective_file_state AS fs "
+					"JOIN definition AS d ON d.parse_id = fs.parse_id "
+					"WHERE fs.generation_id = ? AND fs.from_seq <= ? "
+					"AND (fs.to_seq IS NULL OR fs.to_seq > ?) "
+					"AND fs.status = 'present' AND d.synthetic_root = 0 "
+					"ORDER BY fs.path, d.start_byte, d.kind, d.id"
+				)
+				params = (self.generation, sequence, sequence)
+			cursor = self._store.connection.execute(sql, params)
+			entities: list[dict[str, Any]] = []
+			total = 0
+			try:
+				for row in cursor:
+					if len(entities) >= limit and sql_prefilter and "\\" not in row["names_json"]:
+						total += 1
+						continue
+					path_str = self._catalog_path(row["path"])
+					names = list(_load(row["names_json"]))
+					qualified = "::".join(names)
+					entity_id = f"{path_str}::{qualified}"
+					if needle and needle not in entity_id.lower():
+						continue
+					total += 1
+					if len(entities) < limit:
+						entities.append({
+							"id": entity_id,
+							"name": qualified,
+							"names": names,
+							"path": path_str,
+							"line": int(row["start_line"]),
+							"end_line": int(row["end_line"]),
+							"kind": row["kind"],
+						})
+			finally:
+				cursor.close()
+			return {
+				"commit": _oid_json(commit),
+				"query": query_text.strip(),
+				"total": total,
+				"truncated": total > len(entities),
+				"entities": entities,
+			}
+
+	@staticmethod
 	def _evidence_json(value: Any) -> Any:
 		if type(value) is bytes:
 			return {"bytes_b64": base64.b64encode(value).decode("ascii")}
 		if type(value) is tuple:
 			return [IndexSession._evidence_json(item) for item in value]
 		return value
+
+	@staticmethod
+	def _candidate_sort_key(item: dict[str, Any]) -> tuple:
+		sim = item["similarity"]
+		score = -(sim["numerator"] / sim["denominator"]) if sim is not None else 1.0
+		rank = 0 if item["status"] == "candidate" else (1 if item["status"] == "ambiguous" else 2)
+		return (rank, score, item["id"])
+
+	def _candidate_entry(self, link, direction: str, expected_sequence: int | None = None) -> dict[str, Any]:
+		link_sequence = self._store._link_sequence(self.generation, link)
+		if expected_sequence is not None:
+			_check(link_sequence == expected_sequence, "Candidate link is not attached at its generation edge")
+		related_id = link.source if direction == "predecessor" else link.destination
+		related_occurrence, related_eid = self._stored_occurrence_with_eid(related_id)
+		raw_evidence = dict(link.evidence)
+		numerator = raw_evidence.get("numerator")
+		denominator = raw_evidence.get("denominator")
+		similarity = None
+		if type(numerator) is int and type(denominator) is int and denominator > 0:
+			similarity = {
+				"numerator": numerator,
+				"denominator": denominator,
+				"score": round(numerator / denominator, 4),
+			}
+		return {
+			"id": link.id,
+			"direction": direction,
+			"accepted": False,
+			"status": link.status.value,
+			"method": link.method,
+			"reason": link.reason,
+			"similarity": similarity,
+			"eid": related_eid,
+			"occurrence": related_occurrence,
+			"evidence": {key: self._evidence_json(value) for key, value in link.evidence},
+		}
+
+	def _boundary_candidates(
+		self, occurrence_id: str, direction: str, *, expected_sequence: int | None = None,
+		include_rejected: bool = False,
+	) -> list[dict[str, Any]]:
+		column = "destination" if direction == "predecessor" else "source"
+		statuses = ("candidate", "ambiguous", "rejected") if include_rejected else ("candidate", "ambiguous")
+		placeholders = ", ".join("?" for _ in statuses)
+		cursor = self._store.connection.execute(
+			f"SELECT link.id FROM lineage_link link "
+			f"JOIN effective_generation_link gl ON gl.link_id = link.id AND gl.generation_id = ? "
+			f"WHERE link.context_id = ? AND link.{column} = ? AND link.status IN ({placeholders}) "
+			f"ORDER BY link.id",
+			(self.generation, self.context.id, occurrence_id, *statuses),
+		)
+		try:
+			rows = cursor.fetchall()
+		finally:
+			cursor.close()
+		items = [
+			self._candidate_entry(self._store._link(row["id"]), direction, expected_sequence=expected_sequence)
+			for row in rows
+		]
+		items.sort(key=self._candidate_sort_key)
+		return items
+
+	def candidates_for(
+		self, occurrence_id: str, *, direction: str = "both", include_rejected: bool = False,
+	) -> list[dict[str, Any]]:
+		"""Return unaccepted candidate/ambiguous lineage leads attached to an occurrence."""
+		with self._reading():
+			try:
+				_identifier(occurrence_id, ("occ1",))
+			except IndexContractError as error:
+				raise QueryError("invalid_query", str(error)) from error
+			if type(direction) is not str or direction not in ("predecessor", "successor", "both"):
+				raise QueryError("invalid_query", "Direction must be predecessor, successor, or both")
+			if type(include_rejected) is not bool:
+				raise QueryError("invalid_query", "include_rejected must be a boolean")
+			self._stored_occurrence(occurrence_id)
+			directions = ("predecessor", "successor") if direction == "both" else (direction,)
+			items: list[dict[str, Any]] = []
+			for side in directions:
+				items.extend(self._boundary_candidates(occurrence_id, side, include_rejected=include_rejected))
+			items.sort(key=self._candidate_sort_key)
+			return items
+
+	def _seed_origin(self, eid: str, *, occurrence_id: str | None = None) -> dict[str, Any] | None:
+		seed = self._identity(eid)
+		if occurrence_id is not None and seed.occurrence_id != occurrence_id:
+			return None
+		if seed.reason not in ("merged_from_side_parent", "side_parent_origin_unresolved"):
+			return None
+		parents = self._store._parents(seed.commit)
+		return {
+			"reason": seed.reason,
+			"merge_parents": [_oid_json(parent) for parent in parents[1:]],
+		}
 
 	def _event_json(self, identifier: str, sequence: int) -> dict[str, Any]:
 		event = self._store._event(identifier)
@@ -684,7 +1176,7 @@ class IndexSession:
 		if event.decision_id is not None:
 			link = self._store._link(event.decision_id)
 			attached = self._one(
-				"SELECT 1 FROM generation_link WHERE generation_id = ? AND link_id = ?",
+				"SELECT 1 FROM effective_generation_link WHERE generation_id = ? AND link_id = ?",
 				(self.generation, link.id),
 			)
 			_check(attached is not None and self._store._link_sequence(self.generation, link) == sequence,
@@ -692,9 +1184,21 @@ class IndexSession:
 			decision = {"id": link.id, "status": link.status.value, "method": link.method,
 						"reason": link.reason,
 						"evidence": {key: self._evidence_json(value) for key, value in link.evidence}}
-		return {"id": event.id, "eid": event.eid, "commit": _oid_json(event.commit),
-				"parent": _oid_json(event.parent), "source": source, "destination": destination,
-				"flags": list(sorted(event.flags)), "material": event.material, "decision": decision}
+		payload = {"id": event.id, "eid": event.eid, "commit": _oid_json(event.commit),
+				   "parent": _oid_json(event.parent), "source": source, "destination": destination,
+				   "flags": list(sorted(event.flags)), "material": event.material, "decision": decision}
+		if event.source is None and event.destination is not None:
+			origin = self._seed_origin(event.eid, occurrence_id=event.destination)
+			if origin is not None:
+				payload["origin"] = origin
+		candidates: list[dict[str, Any]] = []
+		if event.source is None and event.destination is not None:
+			candidates = self._boundary_candidates(event.destination, "predecessor", expected_sequence=sequence)
+		elif event.destination is None and event.source is not None:
+			candidates = self._boundary_candidates(event.source, "successor", expected_sequence=sequence)
+		if candidates:
+			payload["candidates"] = candidates
+		return payload
 
 	def history(
 		self, eid: str, *, at: GitOid | str | None = None, order: str = "newest",
@@ -710,14 +1214,127 @@ class IndexSession:
 			self._identity(eid)
 			cte = """WITH selected AS (
 				SELECT generation_event.sequence, generation_event.event_id
-				FROM generation_event JOIN event ON event.id = generation_event.event_id
-				WHERE generation_id = ? AND event.context_id = ? AND event.eid = ? AND sequence <= ?
+				FROM effective_generation_event AS generation_event JOIN event ON event.id = generation_event.event_id
+				WHERE generation_event.generation_id = ? AND event.context_id = ? AND event.eid = ? AND generation_event.sequence <= ?
 			)"""
 			rows, total, next_cursor = self._take(
 				cte, (self.generation, self.context.id, eid, sequence), context, last, limit,
 			)
 			results = [self._event_json(row["event_id"], row["sequence"]) for row in rows]
 			return self._page(results, total, next_cursor, "ok", sequence)
+
+	def _active_file_states(self, sequence: int) -> dict[bytes, sqlite3.Row]:
+		cursor = self._store.connection.execute(
+			"SELECT * FROM effective_file_state WHERE generation_id = ? "
+			"AND from_seq <= ? AND (to_seq IS NULL OR to_seq > ?)",
+			(self.generation, sequence, sequence),
+		)
+		try:
+			return {row["path"]: row for row in cursor.fetchall()}
+		finally:
+			cursor.close()
+
+	def _file_bindings(self, binding_set_id: str) -> list[tuple[str, str]]:
+		cursor = self._store.connection.execute(
+			"SELECT definition_id, eid FROM binding WHERE binding_set_id = ? ORDER BY definition_id",
+			(binding_set_id,),
+		)
+		try:
+			return [(row["definition_id"], row["eid"]) for row in cursor.fetchall()]
+		finally:
+			cursor.close()
+
+	def _occurrence_record(self, state: sqlite3.Row, definition_id: str, commit: GitOid) -> EntityOccurrence:
+		return EntityOccurrence(
+			commit, state["path"], GitOid(state["blob_format"], state["blob_digest"]),
+			state["object_type"], state["mode"], definition_id,
+		)
+
+	def endpoint_diff(self, base: GitOid | str, head: GitOid | str) -> dict[str, Any]:
+		"""Compare net active entity states at two committed endpoints in this generation.
+
+		Unlike ``events_in`` (which replays intermediate transitions), entities edited
+		multiple times produce one net change and reverted or transient entities vanish.
+		"""
+		with self._reading():
+			if base is None or head is None:
+				raise QueryError("outside_scope", "Endpoint diff requires both explicit endpoints")
+			base_oid, base_sequence = self._at(base)
+			head_oid, head_sequence = self._at(head)
+			coverage = self._coverage(max(base_sequence, head_sequence))
+			if base_sequence == head_sequence:
+				return {
+					"base": _oid_json(base_oid), "head": _oid_json(head_oid),
+					"changes": [], "coverage": coverage,
+				}
+			base_files = self._active_file_states(base_sequence)
+			head_files = self._active_file_states(head_sequence)
+			changed_paths = sorted(
+				path for path in (base_files.keys() | head_files.keys())
+				if base_files.get(path) is None
+				or head_files.get(path) is None
+				or base_files[path]["id"] != head_files[path]["id"]
+			)
+			base_map: dict[str, tuple[sqlite3.Row, str, dict[str, str]]] = {}
+			head_map: dict[str, tuple[sqlite3.Row, str, dict[str, str]]] = {}
+			for path in changed_paths:
+				for states, target in ((base_files, base_map), (head_files, head_map)):
+					state = states.get(path)
+					if state is None or state["status"] != "present":
+						continue
+					bindings = self._file_bindings(state["binding_set_id"])
+					def_to_eid = {definition_id: eid for definition_id, eid in bindings}
+					for definition_id, eid in bindings:
+						target[eid] = (state, definition_id, def_to_eid)
+			changes: list[tuple[tuple[bytes, int, str], dict[str, Any]]] = []
+			for eid in sorted(base_map.keys() | head_map.keys()):
+				before = base_map.get(eid)
+				after = head_map.get(eid)
+				if before is None:
+					assert after is not None
+					head_state, head_def_id, _ = after
+					destination = self._occurrence(head_state, head_def_id, head_oid)
+					sort_key = (head_state["path"], destination["span"]["start_byte"], eid)
+					changes.append((sort_key, {
+						"eid": eid, "source": None, "destination": destination,
+						"flags": ["added"], "material": True,
+					}))
+				elif after is None:
+					base_state, base_def_id, _ = before
+					source = self._occurrence(base_state, base_def_id, base_oid)
+					sort_key = (base_state["path"], source["span"]["start_byte"], eid)
+					changes.append((sort_key, {
+						"eid": eid, "source": source, "destination": None,
+						"flags": ["removed"], "material": True,
+					}))
+				else:
+					base_state, base_def_id, base_def_to_eid = before
+					head_state, head_def_id, head_def_to_eid = after
+					base_def, base_ver = self._definition(base_def_id)
+					head_def, head_ver = self._definition(head_def_id)
+					base_occ = self._occurrence_record(base_state, base_def_id, base_oid)
+					head_occ = self._occurrence_record(head_state, head_def_id, head_oid)
+					base_parent = None if base_def.parent_id is None else base_def_to_eid[base_def.parent_id]
+					head_parent = None if head_def.parent_id is None else head_def_to_eid[head_def.parent_id]
+					flags = matching.classify_transition(
+						base_occ, head_occ, base_def, head_def, base_ver, head_ver,
+						source_parent_identity=base_parent, destination_parent_identity=head_parent,
+					)
+					if not flags:
+						continue
+					material = bool(set(flags) & model._MATERIAL_FLAGS)
+					source = self._occurrence(base_state, base_def_id, base_oid)
+					destination = self._occurrence(head_state, head_def_id, head_oid)
+					sort_key = (head_state["path"], destination["span"]["start_byte"], eid)
+					changes.append((sort_key, {
+						"eid": eid, "source": source, "destination": destination,
+						"flags": list(flags), "material": material,
+					}))
+			changes.sort(key=lambda item: item[0])
+			return {
+				"base": _oid_json(base_oid), "head": _oid_json(head_oid),
+				"changes": [entry for _, entry in changes], "coverage": coverage,
+			}
 
 	def events_in(
 		self, base: GitOid | str, head: GitOid | str, *, limit: int = 100, cursor: str | None = None,
@@ -734,8 +1351,8 @@ class IndexSession:
 			last = self._decode_cursor(cursor, context)
 			cte = """WITH selected AS (
 				SELECT generation_event.sequence, generation_event.event_id
-				FROM generation_event JOIN event ON event.id = generation_event.event_id
-				WHERE generation_id = ? AND event.context_id = ? AND sequence > ? AND sequence <= ?
+				FROM effective_generation_event AS generation_event JOIN event ON event.id = generation_event.event_id
+				WHERE generation_event.generation_id = ? AND event.context_id = ? AND generation_event.sequence > ? AND generation_event.sequence <= ?
 			)"""
 			rows, total, next_cursor = self._take(
 				cte, (self.generation, self.context.id, base_sequence, head_sequence), context, last, limit,

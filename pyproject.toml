@@ -38,6 +38,13 @@ dev = ["pytest>=8.0", "mcp>=1.2", "pyyaml>=6.0"]
 # at package import, so the dashboard and the eval tests need this too.
 eval = ["pyyaml>=6.0"]
 mcp = ["mcp>=1.2"]
+docs = [
+    "sphinx>=8.0",
+    "myst-parser>=4.0",
+    "furo>=2024.8",
+    "sphinx-copybutton>=0.5",
+    "sphinxcontrib-mermaid>=1.0",
+]
 
 [project.scripts]
 gita = "gita.cli:main"
@@ -55,11 +62,7 @@ path = "src/gita/__init__.py"
 packages = ["src/gita"]
 
 [tool.hatch.build.targets.sdist]
-include = [
-    "src/gita", "tests", "verify", "docs",
-    "evals/README.md", "evals/PROTOCOL.md", "evals/RESULTS.md", "evals/aacr-manifest.json",
-    "constraints.txt", "README.md", "LICENSE", "CHANGELOG.md",
-]
+include = ["src/gita", "tests", "verify", "docs", "constraints.txt", "README.md", "LICENSE", "CHANGELOG.md"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

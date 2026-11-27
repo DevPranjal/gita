@@ -1668,105 +1668,81 @@ class TestEvidenceWorker:
 
 
 class TestParsePolicySeparation:
-    @pytest.mark.parametrize("old, new", (
-        pytest.param(
-            '    "own_content_changed",\n})',
-            '    "own_content_changed", "test_flag",\n})',
-            id="matching-vocabulary",
-        ),
-        pytest.param(
-            '"unknown link method"', '"unrecognized link method"',
-            id="lineage-link-validator",
-        ),
-    ))
-    def test_matching_only_model_changes_preserve_parse_identity(
-        self, tmp_path, monkeypatch, old, new,
+    def test_non_semantic_source_edits_preserve_parse_and_match_fingerprints(
+        self, tmp_path, monkeypatch,
     ):
-        from gita.index import evidence, model
+        from gita.index import builder, evidence, matching, model
 
         source, path = b"def validate_token(raw):\n    return raw\n", b"auth.py"
-        model_path = Path(model.__file__)
-        model_source = model_path.read_text(encoding="utf-8")
-        newline = "\r\n" if b"\r\n" in model_path.read_bytes() else "\n"
-        assert model_source.count(old) == 1
-        baseline = evidence.parse_fingerprint()
+        baseline_parse = evidence.parse_fingerprint()
+        baseline_match = matching.match_fingerprint(matching.match_manifest(64, 10000))
         before = evidence.parse_evidence(source, path)
         assert before.result.complete
-        assert before.result.parse_fingerprint == baseline
+        assert before.result.parse_fingerprint == baseline_parse
 
-        copied_model = tmp_path / "model.py"
-        copied_model.write_text(model_source, encoding="utf-8", newline=newline)
-        assert copied_model.read_bytes() == model_path.read_bytes()
-        monkeypatch.setattr(model, "__file__", str(copied_model))
-        assert evidence.parse_fingerprint() == baseline
-        assert evidence.parse_evidence(source, path) == before
+        for module in (model, evidence, matching, builder):
+            original = Path(module.__file__)
+            copied = tmp_path / original.name
+            copied.write_bytes(original.read_bytes() + b"\n# non-semantic comment\n")
+            monkeypatch.setattr(module, "__file__", str(copied))
 
-        copied_model.write_text(model_source.replace(old, new), encoding="utf-8", newline=newline)
+        assert evidence.parse_fingerprint() == baseline_parse
+        assert matching.match_fingerprint(matching.match_manifest(64, 10000)) == baseline_match
         after = evidence.parse_evidence(source, path)
-        assert after.result.complete
-        assert evidence.parse_fingerprint() == baseline
-        assert after.result.parse_fingerprint == baseline
-        assert after.result.id == before.result.id
-        assert tuple(definition.id for definition in after.result.definitions) == tuple(
-            definition.id for definition in before.result.definitions
-        )
-        assert tuple(version.id for version in after.versions) == tuple(
-            version.id for version in before.versions
-        )
+        assert after == before
 
-    @pytest.mark.parametrize("old, new", (
-        pytest.param(
-            '"expected uint64, excluding bool"',
-            '"expected unsigned 64-bit integer, excluding bool"',
-            id="transitive-parsing-helper",
-        ),
-        pytest.param(
-            '_text(self.kind)\n        _digest(self.source_digest)',
-            '_text(self.kind, nonempty=False)\n        _digest(self.source_digest)',
-            id="entity-version-validator",
-        ),
+    @pytest.mark.parametrize("constant", (
+        "ADAPTER_VERSION",
+        "PARSE_CONTRACT_VERSION",
+        "EXTRACTOR_RULES_VERSION",
     ))
-    def test_parsing_model_changes_invalidate_parse_fingerprint(
-        self, tmp_path, monkeypatch, old, new,
+    def test_semantic_parse_version_bumps_invalidate_only_parse_fingerprint(
+        self, monkeypatch, constant,
     ):
-        from gita.index import evidence, model
+        from gita.index import evidence, matching
 
-        model_path = Path(model.__file__)
-        model_source = model_path.read_text(encoding="utf-8")
-        newline = "\r\n" if b"\r\n" in model_path.read_bytes() else "\n"
-        assert model_source.count(old) == 1
-        baseline = evidence.parse_fingerprint()
+        baseline_parse = evidence.parse_fingerprint()
+        baseline_match = matching.match_fingerprint(matching.match_manifest(64, 10000))
+        with monkeypatch.context() as scoped:
+            scoped.setattr(evidence, constant, getattr(evidence, constant) + 1)
+            changed = evidence.parse_fingerprint()
+            assert type(changed) is bytes and len(changed) == 32
+            assert changed != baseline_parse
+            assert matching.match_fingerprint(matching.match_manifest(64, 10000)) == baseline_match
+        assert evidence.parse_fingerprint() == baseline_parse
 
-        copied_model = tmp_path / "model.py"
-        copied_model.write_text(model_source, encoding="utf-8", newline=newline)
-        assert copied_model.read_bytes() == model_path.read_bytes()
-        monkeypatch.setattr(model, "__file__", str(copied_model))
-        assert evidence.parse_fingerprint() == baseline
+    @pytest.mark.parametrize("constant, new_value", (
+        ("MATCH_POLICY_VERSION", "strict-v2"),
+        ("MATCH_RULES_VERSION", 2),
+        ("MIN_BODY_TOKENS", 4),
+        ("SHINGLE_WIDTH", 4),
+        ("SIMILARITY_THRESHOLD", (2, 3)),
+    ))
+    def test_semantic_match_version_bumps_invalidate_only_match_fingerprint(
+        self, monkeypatch, constant, new_value,
+    ):
+        from gita.index import evidence, matching
 
-        copied_model.write_text(model_source.replace(old, new), encoding="utf-8", newline=newline)
-        changed = evidence.parse_fingerprint()
-        assert type(changed) is bytes and len(changed) == 32
-        assert changed != baseline
-        assert evidence.parse_fingerprint() == changed
+        baseline_parse = evidence.parse_fingerprint()
+        baseline_match = matching.match_fingerprint(matching.match_manifest(64, 10000))
+        with monkeypatch.context() as scoped:
+            scoped.setattr(matching, constant, new_value)
+            changed = matching.match_fingerprint(matching.match_manifest(64, 10000))
+            assert type(changed) is bytes and len(changed) == 32
+            assert changed != baseline_match
+            assert evidence.parse_fingerprint() == baseline_parse
+        assert matching.match_fingerprint(matching.match_manifest(64, 10000)) == baseline_match
 
-    def test_malformed_model_source_fails_closed(self, tmp_path, monkeypatch):
-        from gita.index import evidence, model
+    def test_missing_parser_metadata_fails_closed(self, monkeypatch):
+        from importlib.metadata import PackageNotFoundError
+
+        from gita.index import evidence
         from gita.index.model import IndexContractError
 
-        model_path = Path(model.__file__)
-        model_source = model_path.read_text(encoding="utf-8")
-        newline = "\r\n" if b"\r\n" in model_path.read_bytes() else "\n"
-        baseline = evidence.parse_fingerprint()
+        def missing(name):
+            raise PackageNotFoundError(name)
 
-        copied_model = tmp_path / "model.py"
-        copied_model.write_text(model_source, encoding="utf-8", newline=newline)
-        assert copied_model.read_bytes() == model_path.read_bytes()
-        monkeypatch.setattr(model, "__file__", str(copied_model))
-        assert evidence.parse_fingerprint() == baseline
-
-        copied_model.write_text(
-            model_source + "\ndef malformed_model(:\n", encoding="utf-8", newline=newline,
-        )
+        monkeypatch.setattr(evidence, "distribution", missing)
         with pytest.raises(IndexContractError) as unavailable:
             evidence.parse_fingerprint()
         assert unavailable.value.code == "parser_unavailable"
@@ -2174,13 +2150,13 @@ class TestLineageBuilder:
         from gita.index.model import EntityOccurrence, GitOid
 
         member = store.connection.execute(
-            "SELECT commit_format, commit_digest FROM membership WHERE generation_id = ? AND sequence = ?",
+            "SELECT commit_format, commit_digest FROM effective_membership WHERE generation_id = ? AND sequence = ?",
             (result.generation, sequence),
         ).fetchone()
         assert member is not None
         commit = GitOid(*member)
         rows = store.connection.execute(
-            "SELECT state.*, binding.definition_id, binding.eid FROM file_state AS state "
+            "SELECT state.*, binding.definition_id, binding.eid FROM effective_file_state AS state "
             "JOIN binding ON binding.binding_set_id = state.binding_set_id "
             "WHERE state.generation_id = ? AND state.from_seq <= ? "
             "AND (state.to_seq IS NULL OR ? < state.to_seq) "
@@ -2214,7 +2190,7 @@ class TestLineageBuilder:
     @staticmethod
     def _events(store, result, eid):
         return tuple(store._event(row[0]) for row in store.connection.execute(
-            "SELECT event.id FROM generation_event AS attached "
+            "SELECT event.id FROM effective_generation_event AS attached "
             "JOIN event ON event.id = attached.event_id "
             "WHERE attached.generation_id = ? AND event.eid = ? ORDER BY attached.sequence, event.id",
             (result.generation, eid),
@@ -2223,14 +2199,14 @@ class TestLineageBuilder:
     @staticmethod
     def _links(store, result):
         return tuple(store._link(row[0]) for row in store.connection.execute(
-            "SELECT link_id FROM generation_link WHERE generation_id = ? ORDER BY link_id",
+            "SELECT link_id FROM effective_generation_link WHERE generation_id = ? ORDER BY link_id",
             (result.generation,),
         ))
 
     @staticmethod
     def _coverage(store, result, *, sequence=None, path=None):
         rows = store.connection.execute(
-            "SELECT * FROM coverage WHERE generation_id = ? ORDER BY sequence, path, category, reason",
+            "SELECT * FROM effective_coverage WHERE generation_id = ? ORDER BY sequence, path, category, reason",
             (result.generation,),
         ).fetchall()
         return [row for row in rows if (sequence is None or row["sequence"] == sequence)
@@ -2239,7 +2215,7 @@ class TestLineageBuilder:
     @staticmethod
     def _departure(store, result, eid):
         row = store.connection.execute(
-            "SELECT * FROM departure WHERE generation_id = ? AND eid = ?", (result.generation, eid),
+            "SELECT * FROM effective_departure WHERE generation_id = ? AND eid = ?", (result.generation, eid),
         ).fetchone()
         assert row is not None
         assert row["reason"]
@@ -2255,15 +2231,14 @@ class TestLineageBuilder:
 
     @staticmethod
     def _assert_endpoint(store, repository, identifier, *, commit, path, names, source):
-        from gita.index.model import EntityOccurrence, GitOid, canonical_encode
-        from gita.index.store import _load
+        from gita.index.model import EntityOccurrence, GitOid, canonical_encode, decode_stored_fields
 
         row = store.connection.execute("SELECT * FROM occurrence WHERE id = ?", (identifier,)).fetchone()
         assert row is not None
-        fields = _load(row["fields_json"])
+        raw, fields = decode_stored_fields(row["canonical_payload"], "occ1")
         occurrence = EntityOccurrence(GitOid(*fields[0]), fields[1], GitOid(*fields[2]), *fields[3:])
         assert occurrence.id == identifier
-        assert canonical_encode("occ1", occurrence.fields()) == row["canonical_payload"]
+        assert canonical_encode("occ1", occurrence.fields()) == raw
         assert occurrence.commit == commit
         assert occurrence.path == path
         assert occurrence.object_type == "blob" and occurrence.mode == 0o100644
@@ -2332,15 +2307,18 @@ class TestLineageBuilder:
         assert limits.max_pairs == 10000
         assert limits.page_size == 1000
         assert limits.max_storage_bytes == 10 * 1024 ** 3
+        assert limits.strict_parse is False
+        assert limits.checkpoint_every == 100
         parameters = signature(builder.build).parameters
-        assert tuple(parameters) == ("repository", "store", "scope", "ref", "since", "rebuild", "limits")
-        for name in ("scope", "ref", "since", "rebuild", "limits"):
+        assert tuple(parameters) == ("repository", "store", "scope", "ref", "since", "rebuild", "limits", "progress")
+        for name in ("scope", "ref", "since", "rebuild", "limits", "progress"):
             assert parameters[name].kind is Parameter.KEYWORD_ONLY
         assert parameters["scope"].default == "default"
         assert parameters["ref"].default == "HEAD"
         assert parameters["since"].default is None
         assert parameters["rebuild"].default is False
         assert parameters["limits"].default == limits
+        assert parameters["progress"].default is None
         assert issubclass(builder.BuildError, RuntimeError)
         assert builder.BuildError("boundary_unavailable", "test").code == "boundary_unavailable"
         fixture = _build_repo({b"auth.py": self._TOKEN})
@@ -2823,7 +2801,7 @@ class TestLineageBuilder:
             seed = _builder_store.connection.execute(
                 "SELECT reason FROM lineage WHERE id = ?", (introduced["eid"],),
             ).fetchone()
-            assert seed[0] == "side_parent_origin_unresolved"
+            assert seed[0] == "merged_from_side_parent"
             events = self._events(_builder_store, result, introduced["eid"])
             assert len(events) == 1
             assert events[0].commit == tip and events[0].parent == parent
@@ -3035,8 +3013,7 @@ class TestLineageBuilder:
         from dataclasses import replace
 
         from gita.index.builder import BuildLimits
-        from gita.index.model import canonical_encode
-        from gita.index.store import _load
+        from gita.index.model import canonical_encode, decode_stored_fields
 
         fixture = _build_repo({b"auth.py": self._TOKEN})
         default = BuildLimits()
@@ -3066,9 +3043,9 @@ class TestLineageBuilder:
                     "SELECT * FROM interpretation WHERE category = ? AND fingerprint = ?", (category, fingerprint),
                 ).fetchone()
                 assert row is not None
-                fields = _load(row["fields_json"])
+                raw, fields = decode_stored_fields(row["canonical_payload"], "evd1")
                 assert fields[:2] == (category, fingerprint) and fields[2]
-                assert canonical_encode("evd1", fields) == row["canonical_payload"]
+                assert canonical_encode("evd1", fields) == raw
 
     @pytest.mark.parametrize("outcome", ("oversized", "parse_error", "missing_object"))
     def test_unknown_file_outcomes_never_publish_children_or_negative_object_cache(
@@ -3165,8 +3142,9 @@ class TestLineageBuilder:
 
         monkeypatch.setattr(builder.EvidenceWorker, "parse", fail_last)
         monkeypatch.setattr(_builder_store, "put_parse", put_parse)
+        build_limits = builder.BuildLimits(strict_parse=(code == "resource_limit"))
         with pytest.raises((builder.BuildError, EvidenceWorkerError)) as failed:
-            self._build(fixture, _builder_store, rebuild=published)
+            self._build(fixture, _builder_store, rebuild=published, limits=build_limits)
         assert failed.value.code == code
         assert b"a-good.py" in persisted, "exercise rollback after earlier successful evidence writes"
         assert successful and not _builder_store.connection.in_transaction
@@ -3488,8 +3466,9 @@ class TestIncrementalBuilder:
             table: tuple(sorted((tuple(row) for row in store.connection.execute(
                 f"SELECT * FROM {table} WHERE generation_id = ?", (result.generation,),
             )), key=repr))
-            for table in ("membership", "file_state", "frontier", "generation_event",
-                          "generation_link", "departure", "coverage")
+            for table in ("effective_membership", "effective_file_state", "effective_frontier",
+                          "effective_generation_event", "effective_generation_link",
+                          "effective_departure", "effective_coverage")
         }
 
     def _semantic_export(self, store, result):
@@ -3504,14 +3483,14 @@ class TestIncrementalBuilder:
         ) for sequence in range(result.commits))
         events = tuple((row["sequence"], store._event(row["event_id"]))
                        for row in store.connection.execute(
-                           "SELECT sequence, event_id FROM generation_event "
+                           "SELECT sequence, event_id FROM effective_generation_event "
                            "WHERE generation_id = ? ORDER BY sequence, event_id", (result.generation,),
                        ))
         coverage = tuple(tuple(row[name] for name in (
             "sequence", "path", "category", "reason", "omitted", "count_known",
         )) for row in self._coverage(store, result))
         departures = tuple(tuple(row) for row in store.connection.execute(
-            "SELECT sequence, eid, occurrence_id, status, reason FROM departure "
+            "SELECT sequence, eid, occurrence_id, status, reason FROM effective_departure "
             "WHERE generation_id = ? ORDER BY sequence, eid", (result.generation,),
         ))
         return (result.context, result.status, store.members(result.generation), states,
@@ -3625,7 +3604,7 @@ class TestIncrementalBuilder:
             assert inventories == list(suffix)
             assert advances == list(enumerate(suffix, start=3))
             assert set(calls["commit"]) == set(suffix)
-            assert calls["iter_tree"] == list(suffix)
+            assert calls["iter_tree"] == []
             assert parsed_sources == [(relocated, b"new.py")]
             assert (extended.commits, extended.parsed_files, extended.cached_files) == (5, 1, 2)
             assert self._generation_rows(store, original) == frozen
@@ -4009,7 +3988,7 @@ class TestIncrementalBuilder:
                 assert interrupted.value is primary
             else:
                 with pytest.raises((builder.BuildError, EvidenceWorkerError)) as timed_out:
-                    self._build(fixture, _builder_store)
+                    self._build(fixture, _builder_store, limits=builder.BuildLimits(strict_parse=True))
                 assert timed_out.value.code == "resource_limit"
                 assert persisted == [b"a-good.py"]
         assert successful
@@ -4123,3 +4102,111 @@ class TestIncrementalBuilder:
                 assert span.start_byte == len(prefix) and span.start_line == 3
                 assert repository.source(occurrence.commit, occurrence.path, occurrence.blob, occurrence.mode,
                                          span.start_byte, span.end_byte) == self._TOKEN[:-1]
+
+    def test_delta_ingestion_skips_full_tree_walks_and_keeps_unknowns_sparse(
+        self, _build_repo, tmp_path, monkeypatch,
+    ):
+        from gita.index.store import IndexStore
+        from gita.vcs.git import CommittedRepo
+
+        edited = self._TOKEN.replace(b"== 3", b">= 3")
+        fixture = _build_repo(
+            {b"auth.py": self._TOKEN, b"other.py": self._OTHER, b"LICENSE": b"MIT\n", b"broken.py": b"def bad(:\n"},
+            {b"auth.py": edited, b"other.py": self._OTHER, b"LICENSE": b"MIT\n", b"broken.py": b"def bad(:\n"},
+            {b"auth.py": edited, b"other.py": self._OTHER, b"LICENSE": b"MIT\n", b"broken.py": b"def bad(:\n"},
+            {b"other.py": self._OTHER, b"LICENSE": b"MIT\n", b"broken.py": b"def bad(:\n"},
+            {b"auth.py": self._TOKEN, b"other.py": self._OTHER, b"LICENSE": b"MIT\n", b"broken.py": b"def bad(:\n"},
+        )
+        iter_tree_calls = []
+        original_iter_tree = CommittedRepo.iter_tree
+
+        def observe_iter_tree(repository, oid, *args, **kwargs):
+            iter_tree_calls.append(oid)
+            return original_iter_tree(repository, oid, *args, **kwargs)
+
+        monkeypatch.setattr(CommittedRepo, "iter_tree", observe_iter_tree)
+        with IndexStore.create(tmp_path / "full.sqlite") as full_store:
+            full = self._build(fixture, full_store)
+            # Full-tree walk runs only on commit 0; commits 1..4 use delta tree diffs.
+            assert iter_tree_calls == [fixture["commits"][0]]
+            # Unchanged deterministic unknown files remain sparse (one open interval, not one per commit).
+            for path in (b"LICENSE", b"broken.py"):
+                rows = full_store.connection.execute(
+                    "SELECT from_seq, to_seq, status FROM file_state WHERE generation_id = ? AND path = ?",
+                    (full.generation, path),
+                ).fetchall()
+                assert len(rows) == 1 and tuple(rows[0]) == (0, None, "unknown")
+            # Re-added file after deletion gets a new identity (never revives deleted EID).
+            first_eid = self._one(full_store, full, 0, path=b"auth.py", synthetic=False)["eid"]
+            readded_eid = self._one(full_store, full, 4, path=b"auth.py", synthetic=False)["eid"]
+            assert readded_eid != first_eid
+            full_export = self._semantic_export(full_store, full)
+            assert full_store.check_integrity() == ()
+
+        iter_tree_calls.clear()
+        with IndexStore.create(tmp_path / "inc.sqlite") as inc_store:
+            self._build(fixture, inc_store, ref=fixture["commits"][1].digest.hex())
+            assert iter_tree_calls == [fixture["commits"][0]]
+            extended = self._build(fixture, inc_store)
+            assert iter_tree_calls == [fixture["commits"][0]]
+            assert self._semantic_export(inc_store, extended) == full_export
+            assert inc_store.check_integrity() == ()
+
+    def test_batch_tree_changes_matches_single_changes_with_spaces_and_repeated_pairs(self, _build_repo):
+        from gita.vcs.git import CommittedRepo
+
+        fixture = _build_repo(
+            {b"dir with spaces/a b.py": self._TOKEN, b"keep.py": self._OTHER},
+            {b"dir with spaces/a b.py": self._TOKEN.replace(b"== 3", b">= 3"), b"keep.py": self._OTHER},
+            {b"dir with spaces/a b.py": self._TOKEN, b"keep.py": self._OTHER},
+        )
+        with CommittedRepo(fixture["root"]) as repo:
+            trees = [repo.commit(oid).tree for oid in fixture["commits"]]
+            pairs = [(trees[0], trees[1]), (trees[1], trees[1]), (trees[1], trees[2]), (trees[0], trees[1])]
+            batched = repo.batch_tree_changes(pairs)
+            assert batched[(trees[1], trees[1])] == ()
+            for old_tree, new_tree in ((trees[0], trees[1]), (trees[1], trees[2])):
+                single = tuple(
+                    item for page in repo.changes(None, fixture["commits"][1],
+                                                  parent_tree=old_tree, commit_tree=new_tree)
+                    for item in page
+                )
+                assert batched[(old_tree, new_tree)] == single
+                assert len(single) == 1 and single[0].path == b"dir with spaces/a b.py"
+
+    def test_wi13_lazy_frontier_skips_untouched_languages_with_exact_parity(
+        self, tmp_path, _build_repo, monkeypatch,
+    ):
+        from gita.index import builder
+        from gita.index.store import IndexStore
+        from gita.vcs.git import CommittedRepo
+
+        ts_source = b"export function compute(x: number): number {\n  return x + 1;\n}\n"
+        fixture = _build_repo(
+            {b"app.py": self._TOKEN, b"web.ts": ts_source},
+            {b"app.py": self._TOKEN.replace(b"== 3", b">= 3"), b"web.ts": ts_source},
+        )
+        c0, c1 = fixture["commits"]
+        inc_db = tmp_path / "inc.sqlite"
+        full_db = tmp_path / "full.sqlite"
+
+        hydrated_paths: list[bytes] = []
+        original_hydrate = builder._Builder._hydrate_frontier_rows
+
+        def spy_hydrate(self_builder, rows, *args, **kwargs):
+            hydrated_paths.extend(row["path"] for row in rows)
+            return original_hydrate(self_builder, rows, *args, **kwargs)
+
+        with IndexStore.create(inc_db) as inc_store, CommittedRepo(fixture["root"]) as repo:
+            builder.build(repo, inc_store, ref=c0.digest.hex())
+            monkeypatch.setattr(builder._Builder, "_hydrate_frontier_rows", spy_hydrate)
+            inc_res = builder.build(repo, inc_store, ref=c1.digest.hex())
+            inc_export = self._semantic_export(inc_store, inc_res)
+
+        assert hydrated_paths == [b"app.py"]
+        assert b"web.ts" not in hydrated_paths
+        with IndexStore.create(full_db) as full_store, CommittedRepo(fixture["root"]) as repo:
+            full_res = builder.build(repo, full_store, ref=c1.digest.hex())
+            full_export = self._semantic_export(full_store, full_res)
+        assert inc_export == full_export
+

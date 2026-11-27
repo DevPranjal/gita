@@ -11,7 +11,8 @@ import pytest
 from gita.index.model import (
     CanonicalValue, ChangeEvent, EntityDefinition, EntityOccurrence, EntityVersion,
     GitOid, IdentityContext, IndexContractError, LifeCycle, LineageLink, LineageSeed,
-    LinkStatus, ParseStatus, SourceSpan, canonical_encode, content_id, require_same_payload,
+    LinkStatus, ParseStatus, SourceSpan, canonical_encode, compress_payload, content_id,
+    decode_stored_fields, decompress_payload, require_same_payload,
 )
 
 
@@ -669,7 +670,8 @@ def test_complete_seed_payload_excludes_optional_evidence(records, reason):
 
 
 @pytest.mark.parametrize("reason", ("bounded", "shallow", "missing_parent", "parse_gap", "ambiguous",
-                                  "unmatched", "kind_changed", "side_parent_origin_unresolved"))
+                                  "unmatched", "kind_changed", "side_parent_origin_unresolved",
+                                  "merged_from_side_parent"))
 def test_observed_seed_requires_evidence_and_never_aliases_genesis(records, reason):
     seed = replace(records["oeid1"], reason=reason)
     assert seed.id == content_id("oeid1", (CONTEXT_ID, seed.commit.fields(), DESTINATION_ID, reason, EVIDENCE_DIGEST))
@@ -801,13 +803,13 @@ def writable_index(tmp_path, store_api):
 
 def test_f1_create_initializes_minimum_schema_and_connection_pragmas(writable_index, store_api):
     connection = writable_index.connection
-    assert store_api.SCHEMA_VERSION == 2
+    assert store_api.SCHEMA_VERSION == 3
     assert connection.isolation_level is None
     assert not connection.in_transaction
     assert connection.execute("PRAGMA user_version").fetchone()[0] == store_api.SCHEMA_VERSION
     metadata = dict(connection.execute("SELECT key, value FROM metadata"))
     assert metadata["schema_version"] == str(store_api.SCHEMA_VERSION)
-    assert metadata["cache_format"] == "generation-cache-v2"
+    assert metadata["cache_format"] == "generation-cache-v3"
     assert connection.execute("PRAGMA application_id").fetchone()[0] == 0x47495441
     assert connection.execute("PRAGMA foreign_keys").fetchone()[0] == 1
     assert connection.execute("PRAGMA journal_mode").fetchone()[0].lower() == "wal"
@@ -995,6 +997,32 @@ def test_f1_foreign_sqlite_is_schema_mismatch_and_preserved(tmp_path, store_api)
         store_api.IndexStore.open(path, read_only=False)
     assert caught.value.code == "schema_mismatch"
     assert path.read_bytes() == before
+    # Even rebuild=True must never overwrite a foreign SQLite database.
+    with pytest.raises(store_api.IndexStoreError) as rebuild_caught:
+        store_api.IndexStore.open_for_build(path, rebuild=True)
+    assert rebuild_caught.value.code == "schema_mismatch"
+    assert path.read_bytes() == before
+
+
+def test_f1_open_for_build_upgrades_legacy_schema_only_when_rebuilding(tmp_path, store_api):
+    import sqlite3
+    from contextlib import closing
+
+    path = tmp_path / "legacy.sqlite"
+    with store_api.IndexStore.create(path):
+        pass
+    with closing(sqlite3.connect(path, isolation_level=None)) as connection:
+        connection.execute("PRAGMA user_version = 2")
+    assert store_api.IndexStore.is_legacy_schema(path) is True
+    # Without rebuild=True, legacy schema is preserved and raises schema_mismatch.
+    with pytest.raises(store_api.IndexStoreError) as caught:
+        store_api.IndexStore.open_for_build(path, rebuild=False)
+    assert caught.value.code == "schema_mismatch"
+    # With rebuild=True, recognized legacy schema is replaced with current SCHEMA_VERSION.
+    with store_api.IndexStore.open_for_build(path, rebuild=True) as upgraded:
+        version = upgraded.connection.execute("PRAGMA user_version").fetchone()[0]
+        assert version == store_api.SCHEMA_VERSION
+    assert store_api.IndexStore.is_legacy_schema(path) is False
 
 
 def test_f1_non_database_bytes_report_corrupt_without_replacement(tmp_path, store_api):
@@ -1321,21 +1349,13 @@ def test_f1_parse_language_mismatch_leaks_no_rows_when_caller_commits(
 def test_f1_read_rejects_parse_language_mismatch_with_consistent_payload(
     writable_index, store_api, persistence_bundle,
 ):
-    import json
-
     result, versions = persistence_bundle
     changed = replace(result, language="typescript")
     with writable_index.transaction():
         writable_index.put_parse(result, versions)
-        document = json.loads(writable_index.connection.execute(
-            "SELECT fields_json FROM parse_result WHERE id = ?", (result.id,),
-        ).fetchone()[0])
-        assert document[0] == "tuple"
-        assert document[1][3] == result.language == "python"
-        document[1][3] = changed.language
         writable_index.connection.execute(
-            "UPDATE parse_result SET fields_json = ?, canonical_payload = ? WHERE id = ?",
-            (json.dumps(document), canonical_encode("par1", changed.fields()), result.id),
+            "UPDATE parse_result SET language = ?, canonical_payload = ? WHERE id = ?",
+            (changed.language, compress_payload(canonical_encode("par1", changed.fields())), result.id),
         )
     assert tuple(writable_index.get_version(version.id) for version in versions) == versions
     with pytest.raises(store_api.IndexStoreError) as caught:
@@ -1343,15 +1363,15 @@ def test_f1_read_rejects_parse_language_mismatch_with_consistent_payload(
     assert caught.value.code == "corrupt"
 
 
-@pytest.mark.parametrize("document", ('["tuple",', '["unknown", []]'))
-def test_f1_read_version_classifies_invalid_persisted_json_as_corrupt(
+@pytest.mark.parametrize("document", (b"GZ1\x00not-zlib", b"\x00\x00\x00\x04ver1\x00\x00"))
+def test_f1_read_version_classifies_invalid_persisted_payload_as_corrupt(
     writable_index, store_api, records, document,
 ):
     version = records["ver1"]
     with writable_index.transaction():
         writable_index.put_version(version)
         writable_index.connection.execute(
-            "UPDATE version SET fields_json = ? WHERE id = ?", (document, version.id),
+            "UPDATE version SET canonical_payload = ? WHERE id = ?", (document, version.id),
         )
     with pytest.raises(store_api.IndexStoreError) as caught:
         writable_index.get_version(version.id)
@@ -2196,7 +2216,8 @@ class TestGenerationStore:
                         payload = reader.connection.execute(
                             f'SELECT canonical_payload FROM "{table}" WHERE id = ?', (item.id,),
                         ).fetchone()[0]
-                        assert payload == canonical_encode(item.id.split("_")[0], item.fields())
+                        assert payload[:4] == b"GZ1\x00"
+                        assert decompress_payload(payload) == canonical_encode(item.id.split("_")[0], item.fields())
                 assert reader.check_integrity() == ()
 
     def test_interpretations_and_contexts_are_registered_and_collision_checked(
@@ -2305,7 +2326,7 @@ class TestGenerationStore:
             payload = store.connection.execute(
                 "SELECT canonical_payload FROM binding_set WHERE id = ?", (expected,),
             ).fetchone()[0]
-            assert payload == canonical_encode("bnd1", (parse_id, tuple(sorted(pairs))))
+            assert decompress_payload(payload) == canonical_encode("bnd1", (parse_id, tuple(sorted(pairs))))
             for invalid in (
                 (), pairs[:1], pairs + pairs[:1],
                 ((pairs[0][0], pairs[0][1]), (pairs[1][0], pairs[0][1])),
@@ -2556,7 +2577,7 @@ class TestGenerationStore:
                     assert successor != predecessor
                     assert store.generation(successor)["predecessor"] == predecessor
                     inherited = store.file_states(successor, 0)[0]
-                    assert inherited["id"] != original[0]["id"]
+                    assert inherited["id"] == original[0]["id"]
                     assert inherited["to_seq"] == 1
                     assert store.file_states(predecessor, 0) == original
                     assert store.published_generation("main") == predecessor
@@ -2571,7 +2592,7 @@ class TestGenerationStore:
                 assert reader.members(successor) == graph["commits"]
                 assert reader.file_states(predecessor, 0) == original
                 assert reader.connection.execute(
-                    "SELECT count(*) FROM generation_event WHERE generation_id = ?", (successor,),
+                    "SELECT count(*) FROM effective_generation_event WHERE generation_id = ?", (successor,),
                 ).fetchone()[0] == 4
         with store.transaction():
             changed_context = replace(graph["context"], limits=(("max_bytes", 8192),))
@@ -2633,7 +2654,12 @@ class TestGenerationStore:
                     assert re.search(r"\bselect\b", statement, re.IGNORECASE), statement
                     assert 0 <= after - before <= 1000, (statement, after - before)
                     copied.add(match.group(1).lower())
-            assert copied == {"membership", "file_state", "frontier"}
+            assert copied == set()
+            ancestors = store.connection.execute(
+                "SELECT ancestor_id, depth FROM generation_ancestor WHERE generation_id = ? ORDER BY depth",
+                (successor,),
+            ).fetchall()
+            assert [(r["ancestor_id"], r["depth"]) for r in ancestors] == [(successor, 0), (generation, 1)]
             assert store.members(successor, limit=1000) == commits[:1000]
             assert store.members(successor, offset=1000, limit=1000) == (commits[1000],)
             assert len(store.file_states(successor, 1000, limit=1000)) == 1000
@@ -3743,7 +3769,8 @@ class TestLineageCheckpointHarness:
             assert parent["parse_id"] == definition["parse_id"] and definition["synthetic_root"] == 0
             assert (definition["start_byte"], definition["end_byte"]) == (0, len(source) - 1)
             assert (definition["start_line"], definition["end_line"]) == (1, source.count(b"\n"))
-            assert unpack(version["fields_json"])[3] == blake2b(source[:-1], digest_size=32).digest()
+            _, version_fields = decode_stored_fields(bytes.fromhex(version["canonical_payload"]), "ver1")
+            assert version_fields[3] == blake2b(source[:-1], digest_size=32).digest()
 
         events = events_for(snapshot, normal[2].generation, eid)
         assert len(events) == 5
@@ -3940,3 +3967,98 @@ class TestLineageCheckpointHarness:
         assert calls
         captured = capsys.readouterr()
         assert "FAIL" in captured.out + captured.err
+
+
+def test_wi13_canonical_codec_round_trip_and_corruption_detection():
+    from gita.index.model import canonical_decode
+
+    fields = (None, b"\x00\x01\xff", "hello \u2603", 0, (1 << 64) - 1, ("nested", (b"raw", None, 42)))
+    raw = canonical_encode("ver1", fields)
+    assert raw[:1] == b"\x00"
+    compressed = compress_payload(raw)
+    assert compressed[:4] == b"GZ1\x00"
+    assert decompress_payload(compressed) == raw
+    assert decompress_payload(raw) == raw
+    assert canonical_decode(raw) == ("ver1", fields)
+    decoded_raw, decoded_fields = decode_stored_fields(compressed, "ver1")
+    assert decoded_raw == raw and decoded_fields == fields
+
+    with pytest.raises(ValueError, match="domain"):
+        decode_stored_fields(compressed, "par1")
+    with pytest.raises(ValueError, match="trailing"):
+        canonical_decode(raw + b"\x00")
+    with pytest.raises(ValueError, match="decompress"):
+        decompress_payload(b"GZ1\x00corrupt-stream")
+    with pytest.raises(ValueError, match="bytes"):
+        decompress_payload("not-bytes")  # type: ignore[arg-type]
+
+
+def test_wi13_delta_generation_ancestor_chain_and_gc_protection(tmp_path):
+    from gita.index import builder, verify
+    from gita.index.store import IndexStore, IndexStoreError
+    from gita.vcs.git import CommittedRepo
+    import os
+    import subprocess
+
+    repo = tmp_path / "delta-chain"
+    repo.mkdir()
+    env = {
+        **os.environ,
+        "GIT_AUTHOR_NAME": "Dev", "GIT_AUTHOR_EMAIL": "dev@example.com",
+        "GIT_COMMITTER_NAME": "Dev", "GIT_COMMITTER_EMAIL": "dev@example.com",
+    }
+
+    def git(*args):
+        return subprocess.run(
+            ["git", *args], cwd=repo, check=True, capture_output=True, text=True, env=env,
+        ).stdout.strip()
+
+    git("init", "-q", "-b", "main")
+    (repo / "a.py").write_text("def alpha():\n    return 1\n", encoding="utf-8")
+    (repo / "b.py").write_text("def beta():\n    return 2\n", encoding="utf-8")
+    git("add", ".")
+    git("commit", "-q", "-m", "c0")
+    c0 = git("rev-parse", "HEAD")
+
+    (repo / "a.py").write_text("def alpha():\n    return 10\n", encoding="utf-8")
+    git("add", "a.py")
+    git("commit", "-q", "-m", "c1")
+    c1 = git("rev-parse", "HEAD")
+
+    (repo / "b.py").write_text("def beta():\n    return 20\n", encoding="utf-8")
+    git("add", "b.py")
+    git("commit", "-q", "-m", "c2")
+    c2 = git("rev-parse", "HEAD")
+
+    db_path = repo / ".git" / "gita" / "index.sqlite"
+    with CommittedRepo(repo) as committed, IndexStore.create(db_path) as store:
+        g0 = builder.build(committed, store, ref=c0).generation
+        g1 = builder.build(committed, store, ref=c1).generation
+        g2 = builder.build(committed, store, ref=c2).generation
+
+        assert store.connection.execute(
+            "SELECT count(*) FROM membership WHERE generation_id = ?", (g1,),
+        ).fetchone()[0] == 1
+        assert store.connection.execute(
+            "SELECT count(*) FROM membership WHERE generation_id = ?", (g2,),
+        ).fetchone()[0] == 1
+        assert store.connection.execute(
+            "SELECT count(*) FROM file_state_close WHERE generation_id = ?", (g1,),
+        ).fetchone()[0] == 1
+        assert store.connection.execute(
+            "SELECT count(*) FROM file_state_close WHERE generation_id = ?", (g2,),
+        ).fetchone()[0] == 1
+
+        assert all(s["to_seq"] is None for s in store.file_states(g0, 0))
+        assert len(store.members(g2)) == 3
+        assert len(store.file_states(g2, 2)) == 2
+
+        for anc in (g0, g1):
+            with store.transaction():
+                with pytest.raises(IndexStoreError) as caught:
+                    store.collect_generation(anc)
+                assert caught.value.code == "generation_in_use"
+
+    with CommittedRepo(repo) as committed:
+        report, _, _, _ = verify.verify_generation(committed, source_check=True)
+        assert report.ok, report.to_dict()

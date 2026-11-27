@@ -13,7 +13,12 @@ import subprocess
 
 import pytest
 
-from gita.context.resolve import Ambiguous, resolve_entity
+from gita.context.resolve import (
+    Ambiguous,
+    normalize_entity_query,
+    resolve_entity,
+    suggest_entities,
+)
 from gita.history import entity_history
 from gita.vcs.git import Repo
 
@@ -54,6 +59,28 @@ class TestResolve:
 
     def test_substring_when_nothing_better(self):
         assert resolve_entity(IDS, "test_han") == "tests/test_app.py::test_handle"
+
+    @pytest.mark.parametrize("raw,expected", [
+        ("body_changed src/app.py::handle", "src/app.py::handle"),
+        ("signature_changed `src/app.py::Store::get` L10-20", "src/app.py::Store::get"),
+        ("M src/app.py::handle L1-5", "src/app.py::handle"),
+        ("A src/app.py::Store::get", "src/app.py::Store::get"),
+        ("src\\app.py::Store.get", "src/app.py::Store.get"),
+        ("./src/app.py::<module>", "src/app.py"),
+        ("added src/app.py::handle:12-30", "src/app.py::handle"),
+    ])
+    def test_normalize_entity_query_strips_agent_decorations(self, raw, expected):
+        assert normalize_entity_query(raw) == expected
+
+    def test_resolve_accepts_status_prefix_backticks_windows_path_and_dot_notation(self):
+        assert resolve_entity(IDS, "body_changed `src\\app.py::Store.get` L12-20") == "src/app.py::Store::get"
+        assert resolve_entity(IDS, "Store.put") == "src/app.py::Store::put"
+
+    def test_suggest_entities_returns_ranked_candidates_for_near_miss(self):
+        suggestions = suggest_entities(IDS, "src/app.py::Store::delete")
+        assert suggestions
+        assert suggestions[0].startswith("src/app.py::Store::")
+        assert len(suggestions) <= 5
 
 
 @pytest.fixture

@@ -7,13 +7,10 @@ for indentation). SQL has no byte adapter here; no grammar downloads are allowed
 
 from __future__ import annotations
 
-import ast
 from collections.abc import Iterator
 from dataclasses import dataclass
-from functools import lru_cache
-from hashlib import blake2b, file_digest, new as new_hash
+from hashlib import blake2b, new as new_hash
 from importlib.metadata import distribution
-from pathlib import Path
 
 from tree_sitter import Node
 import tree_sitter_language_pack as language_pack
@@ -30,7 +27,8 @@ from .model import (
 
 
 ADAPTER_VERSION = 1
-_NATIVE_SUFFIXES = frozenset({".so", ".pyd", ".dll", ".dylib"})
+PARSE_CONTRACT_VERSION = 1
+EXTRACTOR_RULES_VERSION = 2
 _STRING_NODES = frozenset({
     "string", "string_literal", "raw_string_literal", "char_literal",
     "interpreted_string_literal", "raw_string", "template_string",
@@ -67,94 +65,19 @@ def _validate_limits(limits: EvidenceLimits) -> None:
         raise IndexContractError("invalid_limits", "expected EvidenceLimits")
 
 
-@lru_cache(maxsize=2048)
-def _cached_digest(path: Path, size: int, mtime_ns: int) -> bytes:
-    with path.open("rb") as stream:
-        return file_digest(stream, "sha256").digest()
-
-
-def _artifact_digest(path: Path) -> bytes:
-    stat = path.stat()
-    return _cached_digest(path, stat.st_size, stat.st_mtime_ns)
-
-
-def _parse_contract_digest() -> bytes:
-    return _cached_parse_contract_digest(Path(model.__file__).read_bytes())
-
-
-@lru_cache(maxsize=1)
-def _cached_parse_contract_digest(source: bytes) -> bytes:
-    syntax = ast.parse(source)
-    definitions: dict[str, ast.stmt] = {}
-    imports = []
-    for statement in syntax.body:
-        if isinstance(statement, (ast.FunctionDef, ast.ClassDef)):
-            definitions[statement.name] = statement
-        elif isinstance(statement, (ast.Assign, ast.AnnAssign)):
-            targets = statement.targets if isinstance(statement, ast.Assign) else [statement.target]
-            for target in targets:
-                if isinstance(target, ast.Name):
-                    definitions[target.id] = statement
-        elif isinstance(statement, (ast.Import, ast.ImportFrom)):
-            imports.append(statement)
-    pending = ["ParseResult", "EntityDefinition", "EntityVersion", "GitOid", "SourceSpan",
-               "CanonicalValue"]
-    selected: dict[str, ast.stmt] = {}
-    while pending:
-        name = pending.pop()
-        if name in selected:
-            continue
-        statement = definitions[name]
-        selected[name] = statement
-        pending.extend(
-            node.id for node in ast.walk(statement)
-            if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load)
-            and node.id in definitions and node.id not in selected
-        )
-    manifest = tuple(ast.dump(statement, include_attributes=False)
-                     for statement in (*imports, *(selected[name] for name in sorted(selected))))
-    return blake2b(canonical_encode("parse-contract", manifest), digest_size=32).digest()
-
-
-def _artifacts() -> tuple:
-    """Hash installed binding code and cached grammars, never their absolute paths."""
-    artifacts = []
+def _parser_versions() -> tuple[tuple[str, str], ...]:
+    """Return semantic package versions for installed parser bindings."""
     try:
-        for package_name in ("tree-sitter", "tree-sitter-language-pack"):
-            package = distribution(package_name)
-            files = package.files
-            if files is None:
-                raise IndexContractError("parser_unavailable", "parser artifact inventory unavailable")
-            binaries = []
-            for relative in sorted(files, key=str):
-                if relative.suffix.lower() in _NATIVE_SUFFIXES | {".py"}:
-                    binaries.append((relative.as_posix(),
-                                     _artifact_digest(Path(package.locate_file(relative)))))
-            if not any(Path(name).suffix.lower() in _NATIVE_SUFFIXES for name, _ in binaries):
-                raise IndexContractError("parser_unavailable", "native parser artifacts unavailable")
-            artifacts.append((package_name, package.version, tuple(binaries)))
-        cache_dir = getattr(language_pack, "cache_dir", None)
-        if cache_dir is not None:
-            cache = Path(cache_dir())
-            cached = tuple(
-                (path.relative_to(cache).as_posix(), _artifact_digest(path))
-                for path in sorted(cache.rglob("*"))
-                if path.is_file() and path.suffix.lower() in _NATIVE_SUFFIXES
-            )
-            artifacts.append(("grammar-cache", cached))
-        for name, filename in (("adapter", __file__), ("extractor", extractor.__file__),
-                       ("languages", languages.__file__)):
-            artifacts.append((name, _artifact_digest(Path(filename))))
-        artifacts.append(("parse-contract", _parse_contract_digest()))
-    except IndexContractError:
-        raise
+        return tuple(
+            (package_name, distribution(package_name).version)
+            for package_name in ("tree-sitter", "tree-sitter-language-pack")
+        )
     except Exception as error:
-        raise IndexContractError("parser_unavailable", "parse policy artifacts unavailable") from error
-    return tuple(artifacts)
+        raise IndexContractError("parser_unavailable", "parser policy metadata unavailable") from error
 
 
 def parse_fingerprint(limits: EvidenceLimits = EvidenceLimits()) -> bytes:
-    """Fingerprint effective rules, source code, native artifacts, and all limits."""
+    """Fingerprint semantic parse versions, extraction rules, parser packages, and limits."""
     _validate_limits(limits)
     registry = tuple(
         (extension, spec.name, spec.extensions,
@@ -165,14 +88,30 @@ def parse_fingerprint(limits: EvidenceLimits = EvidenceLimits()) -> bytes:
     )
     fields = (
         ADAPTER_VERSION,
+        PARSE_CONTRACT_VERSION,
+        EXTRACTOR_RULES_VERSION,
         (limits.max_blob_bytes, limits.max_definitions, limits.max_representation_bytes),
         registry, tuple(sorted(extractor._TRANSPARENT)), extractor._NAME_FIELDS,
-        tuple(sorted(extractor._IDENTIFIER_NODES)), _artifacts(),
+        tuple(sorted(extractor._IDENTIFIER_NODES)),
+        tuple(sorted(languages.EXCLUDED_FILENAMES)), languages.EXCLUDED_SUFFIXES,
+        (extractor._JSON_MAX_PAIR_DEPTH, extractor._YAML_MAX_PAIR_DEPTH),
+        _parser_versions(),
     )
     return blake2b(canonical_encode("parse-policy", fields), digest_size=32).digest()
 
 
+def _is_excluded_path(path: bytes) -> bool:
+    filename = path.rsplit(b"/", 1)[-1]
+    try:
+        decoded = filename.decode("utf-8")
+    except UnicodeDecodeError:
+        return False
+    return languages.is_excluded_path(decoded)
+
+
 def _spec_for_path(path: bytes) -> LanguageSpec | None:
+    if _is_excluded_path(path):
+        return None
     filename = path.rsplit(b"/", 1)[-1]
     if b"." not in filename:
         return None
@@ -208,13 +147,18 @@ def _binding_name(node: Node, source: bytes) -> str:
         if kind == "pair":
             return _label(_text(parent.child_by_field_name("key"), source))
         if kind == "call_expression":
-            callee = _text(parent.child_by_field_name("function"), source) or "call"
+            callee = extractor._format_callee(
+                parent.child_by_field_name("function"),
+                lambda child: _text(child, source),
+            )
             arguments = parent.child_by_field_name("arguments")
             if arguments is not None:
                 for argument in arguments.children:
                     if argument.type in ("string", "template_string"):
-                        return f"{callee}({_text(argument, source)})"
-            return f"{callee}(fn)"
+                        arg = extractor._sanitize_name(_text(argument, source))
+                        if arg:
+                            return extractor._sanitize_name(f"{callee}({arg})")
+            return extractor._sanitize_name(f"{callee}(fn)")
         if kind not in extractor._TRANSPARENT:
             break
         parent = parent.parent
@@ -441,7 +385,12 @@ def _parse_evidence(source: bytes, path: bytes, object_format: str,
     if len(source) > limits.max_blob_bytes:
         return unknown(ParseStatus.OVERSIZED, "source exceeds max_blob_bytes")
     if spec is None:
-        return unknown(ParseStatus.UNSUPPORTED_LANGUAGE, "no registered byte adapter for extension")
+        reason = (
+            "excluded by code-first policy (lockfile or generated artifact)"
+            if _is_excluded_path(path)
+            else "no registered byte adapter for extension"
+        )
+        return unknown(ParseStatus.UNSUPPORTED_LANGUAGE, reason)
     try:
         source.decode("utf-8", errors="strict")
     except UnicodeDecodeError:

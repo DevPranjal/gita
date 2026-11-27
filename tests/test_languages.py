@@ -437,3 +437,111 @@ class TestValuesInsideDataFiles:
         spaced = before.replace(b" = ", b"  =  ").replace(b": ", b":  ")
         changes = diff_trees(extract(before, path), extract(spaced, path))
         assert not [c for c in changes if not c.is_noise]
+
+
+class TestCodeFirstDataAndNaming:
+    """WI-12: lockfile exclusions, bounded JSON/YAML extraction, array & TSX naming."""
+
+    @pytest.mark.parametrize("path", (
+        "package-lock.json",
+        "ClientApp/package-lock.json",
+        "pnpm-lock.yaml",
+        "web/lucide.min.js",
+        "publish/App.deps.json",
+    ))
+    def test_lockfiles_and_generated_artifacts_are_explicitly_excluded(self, path):
+        from gita.entities.extractor import extract_plain
+        from gita.entities.languages import for_path, is_excluded_path, is_supported
+        from gita.index.evidence import parse_evidence
+        from gita.index.model import ParseStatus
+
+        assert is_excluded_path(path)
+        assert for_path(path) is None
+        assert not is_supported(path)
+        source = b'{"name": "app", "packages": {"a": {"version": "1.0"}}}\n'
+        bundle = parse_evidence(source, path.encode("ascii"))
+        assert bundle.result.status is ParseStatus.UNSUPPORTED_LANGUAGE
+        assert any("code-first" in d for d in bundle.result.diagnostics)
+        assert bundle.result.definitions == ()
+        # Non-indexed diff pipeline falls back to extract_plain (1 file-level entity)
+        tree = extract_plain(source, path)
+        assert len(list(tree.walk())) == 1
+
+    def test_json_object_depth_is_bounded_without_losing_deep_edits(self):
+        from gita.index.evidence import parse_evidence
+
+        before = (
+            b'{\n'
+            b'  "parameters": {\n'
+            b'    "env": {"defaultValue": "dev", "nested": {"deep": 1}}\n'
+            b'  },\n'
+            b'  "resources": [\n'
+            b'    {"name": "r1", "properties": {"timeout": 30}},\n'
+            b'    {"name": "r2", "properties": {"timeout": 60}}\n'
+            b'  ]\n'
+            b'}\n'
+        )
+        after = before.replace(b'"timeout": 30', b'"timeout": 90').replace(b'"deep": 1', b'"deep": 2')
+        bundle = parse_evidence(before, b"template.json")
+        names = [d.names for d in bundle.result.definitions if not d.synthetic_root]
+        assert ("parameters",) in names
+        assert ("parameters", "env") in names
+        assert ("resources",) in names
+        # Depth 3+ and array inner pairs are NOT exploded into separate entities
+        assert ("parameters", "env", "defaultValue") not in names
+        assert not any("timeout" in n for n in names)
+
+        # Deep edits are still captured as material changes on enclosing entities
+        changed = {c.id for c in diff_trees(extract(before, "template.json"), extract(after, "template.json"))
+                   if not c.is_noise}
+        assert "template.json::parameters::env" in changed
+        assert "template.json::resources" in changed
+
+    def test_top_level_json_array_names_each_object_without_leaf_collisions(self):
+        from gita.index.evidence import parse_evidence
+
+        before = (
+            b'[\n'
+            b'  {"name": "mi-prod-01", "location": "eastus"},\n'
+            b'  {"name": "mi-prod-02", "location": "westus"},\n'
+            b'  {"location": "centralus"}\n'
+            b']\n'
+        )
+        after = before.replace(b'"westus"', b'"eastus2"')
+        bundle = parse_evidence(before, b"identity-user-assigned.json")
+        names = [d.names for d in bundle.result.definitions if not d.synthetic_root]
+        assert names == [("mi-prod-01",), ("mi-prod-02",), ("[2]",)]
+
+        material = [c for c in diff_trees(extract(before, "id.json"), extract(after, "id.json"))
+                    if not c.is_noise]
+        assert [c.id for c in material] == ["id.json::mi-prod-02"]
+        assert material[0].kind is ChangeKind.BODY_CHANGED
+
+    def test_multiline_tsx_callbacks_produce_single_line_compact_names(self):
+        from gita.index.evidence import parse_evidence
+
+        source = (
+            b"export function buildRows(trail: any[]) {\n"
+            b"  const a = trail\n"
+            b"    .filter((entry) => entry.event === 'Created')\n"
+            b"    .map((entry) => entry.id);\n"
+            b"  const b = [\n"
+            b"    { key: 'x' },\n"
+            b"    { key: 'y' },\n"
+            b"  ].map((item) => item.key);\n"
+            b"  return [a, b];\n"
+            b"}\n"
+        )
+        bundle = parse_evidence(source, b"MyApprovals.tsx")
+        assert bundle.result.complete
+        ev_names = [d.names[-1] for d in bundle.result.definitions if not d.synthetic_root]
+        assert all("\n" not in name and "\r" not in name for name in ev_names)
+        assert "trail...map(fn)" in ev_names
+        assert ".map(fn)" in ev_names
+
+        tree = extract(source, "MyApprovals.tsx")
+        ext_names = [e.name for e in tree.walk() if not e.synthetic]
+        assert all("\n" not in name and "\r" not in name for name in ext_names)
+        assert "trail...map(fn)" in ext_names
+        assert ".map(fn)" in ext_names
+

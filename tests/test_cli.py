@@ -256,12 +256,30 @@ class TestExpand:
         assert run(repo, "vistaar", "app.py::Store")[1] == \
                run(repo, "expand", "app.py::Store")[1]
 
+    def test_entity_text_normalizes_crlf_source_without_double_spacing(self, tmp_path):
+        import subprocess
+        from gita.vcs.git import Repo
+
+        subprocess.run(["git", "-C", str(tmp_path), "init", "-qb", "main"], check=True)
+        subprocess.run(["git", "-C", str(tmp_path), "config", "user.name", "t"], check=True)
+        subprocess.run(["git", "-C", str(tmp_path), "config", "user.email", "t@t"], check=True)
+        subprocess.run(["git", "-C", str(tmp_path), "config", "core.autocrlf", "false"], check=True)
+        (tmp_path / "win.py").write_bytes(b"def greet(name):\r\n    return f'hi {name}'\r\n")
+        subprocess.run(["git", "-C", str(tmp_path), "add", "win.py"], check=True)
+        subprocess.run(["git", "-C", str(tmp_path), "commit", "-qm", "crlf"], check=True)
+        r = Repo(tmp_path)
+        assert run(r, "index")[0] == 0
+        code, text_out = run(r, "entity", "greet")
+        assert code == 0
+        assert "\r" not in text_out
+        assert "def greet(name):\n    return f'hi {name}'" in text_out
+
 
 class TestErrors:
     def test_no_command_prints_short_usage(self, repo):
         code, output = run(repo)
         assert code != 0
-        assert "gita index" in output
+        assert "gita diff" in output
         # orientation should be cheap: an agent reading this pays for every line
         assert len(output.splitlines()) <= 14
 
@@ -273,8 +291,7 @@ class TestErrors:
         assert code != 0
         assert "nope123" in output or "revision" in output.lower()
 
-    def test_non_repo_path_is_reported(self, tmp_path, monkeypatch):
-        monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(tmp_path.parent))
+    def test_non_repo_path_is_reported(self, tmp_path):
         out = io.StringIO()
         code = main(["-C", str(tmp_path), "diff"], out=out)
         assert code != 0
@@ -290,32 +307,32 @@ class TestHistoryTakesRevisionsLikeEveryOtherCommand:
     """
 
     def test_positional_revisions_are_accepted(self, repo):
-        code, output = run(repo, "history", "--legacy", "handle", "HEAD^", "HEAD")
+        code, output = run(repo, "history", "handle", "HEAD^", "HEAD")
         assert code == 0
         assert "handle" in output
 
     def test_a_single_positional_revision_means_since(self, repo):
-        positional = run(repo, "history", "--legacy", "handle", "HEAD^")
-        flagged = run(repo, "history", "--legacy", "handle", "--since", "HEAD^")
+        positional = run(repo, "history", "handle", "HEAD^")
+        flagged = run(repo, "history", "handle", "--since", "HEAD^")
         assert positional == flagged
 
     def test_the_flag_form_still_works(self, repo):
-        code, _ = run(repo, "history", "--legacy", "handle", "--since", "HEAD^", "--until", "HEAD")
+        code, _ = run(repo, "history", "handle", "--since", "HEAD^", "--until", "HEAD")
         assert code == 0
 
     def test_flags_win_over_positionals(self, repo):
-        explicit = run(repo, "history", "--legacy", "handle", "HEAD~1", "--since", "HEAD^")
+        explicit = run(repo, "history", "handle", "HEAD~1", "--since", "HEAD^")
         assert explicit[0] == 0
 
     @pytest.mark.parametrize("command", ["history", "katha"])
     def test_two_commits_select_repository_history(self, repo, command):
-        positional = run(repo, command, "--legacy", "HEAD^", "HEAD", "--json")
-        flagged = run(repo, "history", "--legacy", "--since", "HEAD^", "--until", "HEAD", "--json")
+        positional = run(repo, command, "HEAD^", "HEAD", "--json")
+        flagged = run(repo, "history", "--since", "HEAD^", "--until", "HEAD", "--json")
         assert positional == flagged
 
     def test_one_token_remains_an_entity_even_when_a_ref_matches(self, repo):
         repo._run("branch", "handle")
-        code, output = run(repo, "history", "--legacy", "handle", "--json")
+        code, output = run(repo, "history", "handle", "--json")
         assert code == 0
         assert json.loads(output)["entity"] == "handle"
 
@@ -346,7 +363,7 @@ class TestSpeaksGitsDialect:
                run(repo, "diff", "HEAD^", "HEAD", "--brief")
 
     def test_history_accepts_them_too(self, repo):
-        code, _ = run(repo, "history", "--legacy", "handle", "--oneline")
+        code, _ = run(repo, "history", "handle", "--oneline")
         assert code == 0
 
 
@@ -792,9 +809,15 @@ class TestIndexedCli:
         invoke("id", eid, "--scope", "audit", "--cursor", "not-a-cursor", expected=2, error="invalid_cursor")
         status = invoke("index", "--status", "--scope", "audit")
         assert status["generation"] == generation
-        unavailable = invoke("index", "--verify", "--scope", "audit", "--generation", generation,
-                             "--source-check", expected=3, error="verification_unavailable")
-        assert unavailable["status"] == "unverified"
+        verified = invoke("index", "--verify", "--scope", "audit", "--generation", generation,
+                          "--source-check", expected=0)
+        assert verified["status"] == "verified"
+        assert verified["results"][0]["checks"] == {
+            "sqlite_integrity": "pass",
+            "canonical_records": "pass",
+            "relational_invariants": "pass",
+            "source_check": "pass",
+        }
         rebuilt = invoke("index", "--scope", "audit", "--rebuild")
         assert rebuilt["generation"] != generation
         invoke("index", "--gc", "--scope", "audit", "--generation", generation)
@@ -835,6 +858,8 @@ class TestIndexedCli:
             ("history", "handle", "--indexed", "HEAD^", "HEAD"),
             ("history", "handle", "--indexed", "--since", "HEAD^"),
             ("history", "handle", "--indexed", "--until", "HEAD"),
+            ("history", "handle", "--scope", "default"),
+            ("history", "handle", "--at", "HEAD"),
         ]
         invalid += [(*command, "--limit", limit)
                     for command in (("id", "handle"), ("history", "handle", "--indexed"))
@@ -1209,16 +1234,23 @@ class TestIndexedCli:
                 assert "check_token" in output and "security.py" in output
             assert capsys.readouterr().err == ""
 
-    def test_verification_and_source_check_are_explicitly_unavailable_not_fake_success(self, indexed5, monkeypatch):
+    def test_verification_and_source_check_succeed_read_only(self, indexed5, monkeypatch):
         from gita.index import builder
         from gita.index.store import IndexStore
 
         monkeypatch.setattr(builder, "EvidenceWorker", _forbid_index_work)
         monkeypatch.setattr(IndexStore, "transaction", _forbid_index_work)
-        for flags in ((), ("--source-check",)):
-            payload = _indexed_json(indexed5["repo"], "index", "--verify", *flags,
-                                    expected=3, error="verification_unavailable")
-            assert payload["status"] == "unverified"
+        for flags, expected_source in (((), "skipped"), (("--source-check",), "pass")):
+            payload = _indexed_json(indexed5["repo"], "index", "--verify", *flags, expected=0)
+            assert payload["status"] == "verified"
+            report = payload["results"][0]
+            assert report["checks"] == {
+                "sqlite_integrity": "pass",
+                "canonical_records": "pass",
+                "relational_invariants": "pass",
+                "source_check": expected_source,
+            }
+            assert report["findings"] == []
 
     def test_scope_tip_is_not_head_or_dirty_state_and_status_does_not_repin(self, refactor_repo):
         from gita.index.store import IndexStore
@@ -1317,3 +1349,21 @@ class TestIndexedCli:
         assert repo._run("show-ref", "--head") == refs_before
         assert not path.exists()
         assert not path.parent.exists()
+
+    def test_diff_json_reports_omitted_and_miss_commands_suggest_candidates(self, repo):
+        code, diff_out = run(repo, "diff", "HEAD^", "HEAD", "--json", "--budget", "95")
+        assert code == 0
+        payload = json.loads(diff_out)
+        assert payload["truncated"] is True
+        assert payload["omitted"]
+        assert "capped_by_raw" in payload
+
+        show_code, show_out = run(repo, "show", "app.py::Store::nope", "HEAD^", "HEAD", "--json")
+        assert show_code == 4
+        show_payload = json.loads(show_out)
+        assert show_payload["suggestions"]
+
+        expand_code, expand_out = run(repo, "expand", "app.py::Nope", "HEAD^", "HEAD", "--json")
+        assert expand_code == 4
+        expand_payload = json.loads(expand_out)
+        assert expand_payload["suggestions"]

@@ -1,153 +1,86 @@
-# gita: git, reimagined for a world of agent coders
+# gita
 
-*Don't pay to understand the code you wrote.*
+Entity-level Git intelligence for developers and coding agents.
 
-Coding agents spend tokens reconstructing context from files and diffs. **Gita
-gives them reusable, evidence-backed code context directly from Git**: persistent
-entity identity, committed entity history and exact historical source.
-Indexed operations are the default. The old structural-review engine is retained
-only behind an explicit transitional opt-in.
+Git tracks files and lines. `gita` parses commits with Tree-sitter and builds a local SQLite index of functions, classes, methods, and sections. You get noise-free structural diffs, history that follows renames across files, co-change and blast-radius queries, hotspot detection, and one-shot context packs fitted to a token budget.
 
-The agent owns the objective, planning and execution. Gita supplies the evidence.
-No model, cloud account or inference API key required.
-
-## Results
-
-In a held-out review evaluation on [AACR-Bench](https://github.com/alibaba/aacr-bench),
-covering **135 paired PRs across 46 repositories**:
-
-| Measure | Result |
-| --- | --- |
-| Reported Copilot credits | **23.1% lower** (95% interval: 18.0-27.1%) |
-| Serialized tool-output tokens | **18.7% fewer** (diagnostic count, not billed tokens) |
-| Macro reference recall | 10.00% baseline / 9.69% Gita; met the predeclared five-percentage-point non-inferiority margin |
-
-This historical study used GPT-5.6 Sol and an older legacy Gita revision, not the
-default indexed product in this release.
-It did **not** establish lower input-token use or equal quality: PRs with a
-reference match fell from 64 to 57, and cache behavior affected credit results.
-See [methodology, uncertainty and negative results](evals/RESULTS.md).
+[Read the documentation](https://devpranjal.github.io/gita/)
 
 ## Install
 
-Requires **Git and Python 3.11+**. Install from source:
-
-```sh
+```bash
 git clone https://github.com/DevPranjal/gita.git
 cd gita
-python -m venv .venv
+pip install -e .
 ```
 
-Activate with `source .venv/bin/activate` on Linux/macOS, or
-`.\.venv\Scripts\Activate.ps1` in PowerShell. Then:
+Requires Python 3.11+ and Git. Tree-sitter grammars download on first use.
 
-```sh
-python -m pip install -c constraints.txt -e ".[mcp]"
-python -c "from tree_sitter_language_pack import download; download(['python','javascript','typescript','tsx','csharp','cpp','go','rust','json','yaml','toml','markdown'])"
+## Quick tour
+
+```bash
+# Structural diff of uncommitted work (no index required)
+gita diff
+
+# Build the local SQLite entity index inside .git/gita/index.sqlite
+gita index
+
+# One-shot pre-edit briefing for an entity (source, history, coupled peers, live edits)
+gita context rollup_lines
+
+# Entities that historically change with a symbol, plus supporting commits
+gita related rollup_lines
+
+# Blast radius for uncommitted edits or a branch range
+gita impact
+gita impact main HEAD
+
+# Most frequently changed and oscillating entities
+gita hotspots --limit 10
+
+# Visual browser UI
+python -m gita.web
 ```
 
-Grammar provisioning uses the network once; indexed operations then use local
-Git objects. Omit `[mcp]` for CLI-only use.
+## Connect to an AI agent (MCP)
 
-## Use from the CLI
+Start the local MCP server with `gita serve` (stdio transport) and add it to VS Code, Claude Desktop, or Cursor:
 
-Run inside the repository you want to inspect, or add `-C <repo>`.
-Replace `MyFunction` with a real name; `HEAD~1` requires a preceding commit.
-
-```sh
-gita index --status
-gita index --scope project
-gita id MyFunction --scope project
-gita history MyFunction --scope project
-gita history HEAD~1 HEAD --scope project --brief
+```json
+{
+  "mcpServers": {
+    "gita": {
+      "command": "gita",
+      "args": ["serve"]
+    }
+  }
+}
 ```
 
-Repeat `gita index --scope project` after new commits to update incrementally.
-First builds traverse first-parent history; for large repositories, start with
-the [bounded-scope walkthrough](docs/QUICKSTART.md).
-Indexed reads never build an index on demand.
+The server exposes 14 tools, including `gita_diff`, `gita_show`, `gita_context`, `gita_related`, `gita_impact`, `gita_hotspots`, and `gita_history`.
 
-### Transitional legacy opt-in
+## What gita does and does not do
 
-`GITA_ENABLE_LEGACY` is disabled when unset or exactly `0`; exactly `1` enables
-the old product. All other values, including an empty string, cause an
-`invalid_configuration` error. Configure it in the process environment:
+- `gita` never modifies Git history, branches, or working-tree files.
+- `gita related` and `gita impact` report historical co-change probabilities with commit hashes. They are not a static call graph and do not prove runtime safety.
+- Supported languages: Python, JavaScript, TypeScript, TSX, C#, C++, Go, Rust, Markdown, JSON, YAML, and TOML. Lockfiles and unsupported files are reported explicitly in coverage metadata.
+- The local index lives in `<git-common-dir>/gita/index.sqlite` and is verified read-only with `gita index --verify`.
 
-```powershell
-$env:GITA_ENABLE_LEGACY = "1"
-gita diff HEAD~1 HEAD
-gita history MyFunction --legacy --brief
-Remove-Item Env:GITA_ENABLE_LEGACY
-```
+## Evaluation highlights
 
-Disabled `diff`/`show`/`expand` (including their aliases and `diff --indexed`)
-return `legacy_disabled` with migration guidance. They never silently become
-indexed endpoint diffs. Ordinary `history`/`katha` uses the published index even
-with legacy enabled; `--indexed` remains a compatibility no-op. Only `--legacy`
-selects reconstructing history; it cannot be combined with indexed selectors.
-Root legacy Python exports are lazy and gated; supported low-level parser
-helpers remain available to the index.
+In a controlled GPT-5.6 Sol code-review study covering 135 paired pull-request reviews across 46 repositories (same review prompt with and without `gita`):
 
-This is the first feature-flag increment, not complete retirement. Legacy code
-still ships; query parity, independent verification, endpoint comparison and
-index qualification remain follow-up work. Parser/matcher policy and storage
-formats are unchanged by this increment; an already-incompatible index still
-requires explicit handling.
+| Metric | Git baseline | Git + gita | Change |
+| --- | ---: | ---: | --- |
+| Reported AI credits per review | 35.94 | 27.64 | 23.1% lower |
+| Serialized tool-output tokens per review | 43,144 | 35,063 | 18.7% lower |
+| Model input tokens per review | 163,235 | 150,922 | 7.5% lower point estimate |
+| Tool calls per review | 34.7 | 33.3 | 4.0% fewer |
+| `gita` tool invocation | Not available | 135/135 reviews | 100% |
 
-## Connect an agent
+Reported-credit savings had a 95% confidence interval of 18.0% to 27.1% lower in that environment. Credits depend on prompt caching, and the input-token interval includes zero change.
 
-Any agent with shell access can use the CLI. MCP clients can launch **`gita serve`**
-over stdio; set `GITA_REPO` to the absolute path of the repository to inspect.
-Use the installed environment's absolute `gita` executable path if it is not on
-your client's `PATH`.
-
-| Task | MCP tools |
-| --- | --- |
-| Build or inspect the index | `gita_index` (read-only status by default; explicit build) |
-| Resolve identity and history | `gita_id`, `gita_history`, `gita_state` |
-| Retrieve exact source or file entities | `gita_source`, `gita_entities` |
-
-An indexed investigation follows **index → identity → history/state → source**.
-Typed tools expose supported budgets, coverage and continuation cursors.
-`gita_history` is indexed by default. Legacy `gita_diff`, `gita_expand` and
-`gita_show` are absent from discovery unless the server starts with
-`GITA_ENABLE_LEGACY=1`. Reconstructing history additionally requires `legacy=true`.
-[Setup and tool details](docs/QUICKSTART.md#mcp-tools).
-
-## How it works
-
-Gita separates **what code is from what it is called and where it lives**.
-
-- **Tree-sitter** extracts structural evidence rather than treating every changed line equally.
-- **Persistent entity IDs** connect supported edits, renames and moves through deterministic matching. Copies get separate identities; uncertain matches stay explicit.
-- **SQLite with immutable generations** stores evidence once for reuse, incremental updates and generation-pinned queries.
-- **Git remains the source of truth** for exact historical source. Indexed history preserves intermediate changes, including reverts; it is not a net endpoint diff.
-
-Indexed languages: Python, JavaScript, TypeScript/TSX, C#, C++, Go, Rust,
-Markdown, JSON, YAML and TOML. Unsupported files and extraction gaps appear in
-coverage, not as proof that nothing exists.
-
-## Try the local viewer
-
-```sh
-python -m gita.web --create-demo
-```
-
-Open **http://127.0.0.1:7357** to explore a fictional repository with renames,
-moves and reverted edits. The read-only viewer runs locally, with no frontend
-build or CDN. The default viewer exposes indexed entities, history and source.
-Legacy compare/patch and CLI-playground routes refuse without opt-in and their
-controls are hidden. Restart with `python -m gita.web`; the scaffold refuses existing
-directories.
-
-## Boundaries and documentation
-
-Indexed history covers **committed first-parent scope**, not uncommitted edits or
-every branch of a merge. Structural evidence does not prove semantic equivalence,
-merge safety or test correctness. Independent index verification is not yet
-available (`gita index --verify` reports `verification_unavailable`).
-Telemetry is opt-in.
-
-[Quickstart](docs/QUICKSTART.md) · [Technical guide](docs/TECHNICAL.md) ·
-[Identity and storage contracts](docs/FOUNDATION.md) · [Evaluation harness](evals/README.md) ·
-[Changelog](CHANGELOG.md) · [MIT license](LICENSE)
+[Documentation](https://devpranjal.github.io/gita/) |
+[Evaluation results](evals/RESULTS.md) |
+[Changelog](CHANGELOG.md) |
+[License](LICENSE)

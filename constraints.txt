@@ -1,4 +1,4 @@
-# Direct versions used for validation; install with pip -c constraints.txt.
+# Direct versions used for this preview; install with pip -c constraints.txt.
 tree-sitter==0.26.0
 tree-sitter-language-pack==1.14.3
 tiktoken==0.13.0
