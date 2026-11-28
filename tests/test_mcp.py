@@ -5,10 +5,13 @@ from __future__ import annotations
 
 import pytest
 
+from gita.mcp import format as mcp_fmt
 from gita.mcp.tools import (
+    SERVER_TOOLS,
     TOOLS,
     diff_tool,
     entities_tool,
+    entity_tool,
     expand_tool,
     history_tool,
     id_tool,
@@ -97,30 +100,49 @@ class TestServer:
         import asyncio
 
         names = {t.name for t in asyncio.run(server.list_tools())}
-        assert names == set(TOOLS)
+        assert names == set(SERVER_TOOLS)
 
     def test_every_tool_is_described(self, server):
         import asyncio
 
         assert all(t.description for t in asyncio.run(server.list_tools()))
 
-    def test_exposes_the_complete_query_surface_and_diff_options(self, server):
+    def test_exposes_the_six_data_backed_tools_with_compact_text_output(self, server):
         import asyncio
 
         registered = {tool.name: tool for tool in asyncio.run(server.list_tools())}
-        assert set(registered) == {"gita_diff", "gita_expand", "gita_show", "gita_history",
-                                   "gita_id", "gita_entity", "gita_context", "gita_hotspots",
-                                   "gita_related", "gita_impact",
-                                   "gita_index", "gita_state", "gita_source", "gita_entities"}
+        assert set(registered) == {
+            "gita_diff", "gita_show", "gita_context",
+            "gita_impact", "gita_related", "gita_entity",
+        }
         result = asyncio.run(server.call_tool("gita_diff", {"brief": True, "intent": "handle"}))
         assert "handle" in str(result)
         assert "@@" not in str(result)
 
-    def test_history_executes_through_the_server(self, server):
+    def test_diff_and_show_include_explicit_head_line_numbers(self, server):
         import asyncio
+        import re
 
-        result = asyncio.run(server.call_tool("gita_history", {"entity": "handle", "brief": True}))
-        assert "signature_changed" in str(result)
+        diff_res = str(asyncio.run(server.call_tool("gita_diff", {})))
+        assert re.search(r"\d+:[+ ]", diff_res)
+        show_res = str(asyncio.run(server.call_tool("gita_show", {"entity": "app.py::Store::get"})))
+        assert "self.data[key]" in show_res
+        assert re.search(r"\d+:[+ ]", show_res)
+
+    def test_entity_tool_supports_file_outline_and_numbered_source(self, repo):
+        import re
+
+        index_tool(str(repo.root), action="build", workers=1, budget=20000)
+        outline = entity_tool(str(repo.root), path="app.py")
+        assert outline["error"] is None
+        text_outline = mcp_fmt.format_entity(outline, path="app.py")
+        assert "file: app.py" in text_outline
+        assert "Store" in text_outline
+
+        single = entity_tool(str(repo.root), entity="app.py::Store::get")
+        text_single = mcp_fmt.format_entity(single)
+        assert "entity: app.py::Store::get" in text_single
+        assert re.search(r"(?m)^\d+: ", text_single)
 
     def test_instructions_point_at_the_cheap_layer_first(self):
         from gita.mcp.server import SERVER_INSTRUCTIONS
@@ -206,15 +228,20 @@ class TestIndexedTools:
         assert result["results"]
         assert all("patch" not in event for event in result["results"])
 
-    def test_server_returns_indexed_patches_and_supports_brief(self, repo, built):
+    def test_server_context_returns_compact_history_with_numbered_source(self, repo, built):
         import asyncio
         from gita.mcp.server import build_server
 
         server = build_server(str(repo.root))
-        full = asyncio.run(server.call_tool("gita_history", {"entity": "handle", "indexed": True}))
-        brief = asyncio.run(server.call_tool("gita_history", {"entity": "handle", "indexed": True, "brief": True}))
-        assert "@@" in str(full)
-        assert "@@" not in str(brief)
+        ctx = asyncio.run(server.call_tool("gita_context", {"entity": "handle"}))
+        text = str(ctx)
+        assert "handle" in text
+        assert "--- source (" in text
+        assert "--- recent commits (" in text
+        assert "def handle(request, context):" in text
+        # Verify compact text format, not raw JSON envelope
+        assert '"provenance"' not in text
+        assert '"boundary"' not in text
 
     def test_entities_pages_are_pinned_and_reject_wrong_paths(self, repo, built):
         first = entities_tool(str(repo.root), "app.py", limit=1)
@@ -468,3 +495,49 @@ class TestFrictionFreeMcpNavigation:
         assert "gita diff" not in cut["answer"]
         assert cut["next"]
         assert all(step["entity"] in cut["omitted"] for step in cut["next"])
+
+    def test_rev_to_rev_diff_and_show_reuse_cached_changeset(self, repo, monkeypatch):
+        from gita.mcp import tools as mcp_tools
+
+        mcp_tools.clear_caches()
+        calls = 0
+        orig = mcp_tools.diff_revisions
+
+        def counting_diff(*args, **kwargs):
+            nonlocal calls
+            calls += 1
+            return orig(*args, **kwargs)
+
+        monkeypatch.setattr(mcp_tools, "diff_revisions", counting_diff)
+
+        first = diff_tool(str(repo.root), base="HEAD^", head="HEAD")
+        assert "error" not in first
+        assert calls == 1
+
+        # Second diff with a filter and a bare-name show both reuse the cached ChangeSet.
+        second = diff_tool(str(repo.root), base="HEAD^", head="HEAD", filter="app.py")
+        assert "error" not in second
+        shown = show_tool(str(repo.root), "handle", base="HEAD^", head="HEAD")
+        assert "error" not in shown
+        assert shown["entity"] == "app.py::handle"
+        assert calls == 1
+
+        mcp_tools.clear_caches()
+        diff_tool(str(repo.root), base="HEAD^", head="HEAD")
+        assert calls == 2
+
+    def test_working_tree_diff_is_never_cached(self, repo):
+        from gita.mcp import tools as mcp_tools
+
+        mcp_tools.clear_caches()
+        app = repo.root / "app.py"
+        original = app.read_text(encoding="utf-8")
+
+        app.write_text(original + "\ndef draft_one():\n    return 1\n", encoding="utf-8")
+        first = diff_tool(str(repo.root), base="HEAD", head=None)
+        assert "draft_one" in first["answer"]
+
+        app.write_text(original + "\ndef draft_two():\n    return 2\n", encoding="utf-8")
+        second = diff_tool(str(repo.root), base="HEAD", head=None)
+        assert "draft_two" in second["answer"]
+        assert "draft_one" not in second["answer"]

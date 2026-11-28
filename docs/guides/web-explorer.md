@@ -1,39 +1,43 @@
-# Web Explorer
+# Local web explorer
 
-`gita` includes a read-only local web viewer for browsing entities, inspecting lineage timelines, and viewing structural diffs in your browser.
+`gita` includes a read-only local web viewer for browsing an indexed repository, inspecting entity lineages, comparing revisions, exploring co-change neighborhoods, and checking hotspots visually.
 
-## Launch it
+## Starting the web server
 
-Run the server from any Git repository:
+Run the module against any repository that has a built entity index:
 
 ```bash
-python -m gita.web
+python -m gita.web --repo . --scope default --port 7357
 ```
 
-Then open `http://127.0.0.1:7357`.
+Pass `--build-index` on startup if you want the server to build or refresh the named scope before listening.
 
-### Common options
+If you want to explore the interface without indexing your own repository first, scaffold the built-in sample repository (a small retail backend with 18 commits, three release tags, and 64 named entities at `HEAD`):
 
 ```bash
-# Point at another repository and custom port
-python -m gita.web --repo /path/to/repo --port 8080
-
-# Open a specific named index scope
-python -m gita.web --scope main
-
-# Build the index automatically if it does not exist yet
-python -m gita.web --build-index
-
-# Spin up a self-contained demo repository to try the UI immediately
 python -m gita.web --create-demo
 ```
 
+Open `http://127.0.0.1:7357` in your browser. By default, the server binds strictly to loopback (`127.0.0.1`), does not expose your repository to the local network, and never mutates Git objects.
+
 ## What you can inspect
 
-- **Repository catalog:** Browse tracked files and jump directly to functions, classes, and methods backed by indexed SQL queries (no full-repo scan on page load).
-- **Entity lineage timeline:** Click any entity to walk through every commit that created, modified, renamed, or moved it, with inline unified diffs.
-- **Structural diff view:** Compare any two revisions or inspect working-tree edits with noise filtered out.
-- **Co-change and hotspots panels:** See coupled peers and high-churn symbols alongside each entity.
-- **Coverage disclosure:** Inspect which files are indexed, which lockfiles or data files were skipped by policy, and whether any files had parse errors.
+### Repository catalog
 
-The server binds to `127.0.0.1` by default and never writes to Git history or working-tree files.
+Lists all live files and indexed entities at the published generation tip using direct SQL views over the Schema v4 frontier. Catalog loads complete in under 30 ms even on multi-hundred-file repositories.
+
+### Entity inspector
+
+Select any function, class, method, or config section to inspect its persistent `eid`, verified committed source code, rename-aware event timeline, and per-commit unified patches.
+
+### Co-change and hotspots
+
+Inspect historically coupled siblings and tests alongside churn and oscillation metrics for any selected entity, or browse the repository-wide hotspot leaderboard.
+
+### Structural diff view
+
+Select any two commits or release tags to compare entities side by side with cosmetic noise removed.
+
+## Architecture note on concurrency
+
+Inside `src/gita/web/__main__.py`, each pinned generation is served through a dedicated read-only `_PinnedReader` thread owning one SQLite `IndexSession` and one `CommittedRepo`. HTTP requests run on `ThreadingHTTPServer`, while SQLite reads serialize cleanly on the pinned reader thread with zero write locks.

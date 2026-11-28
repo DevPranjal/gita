@@ -26,9 +26,9 @@ if TYPE_CHECKING:
     from ..vcs.git import Repo
 
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 _APPLICATION_ID = 0x47495441
-_METADATA = {"schema_version": "3", "cache_format": "generation-cache-v3"}
+_METADATA = {"schema_version": "4", "cache_format": "generation-cache-v4"}
 _ENTITY_VERSION_ID_PROP = EntityVersion.id
 _PERFORMANCE_INDEXES = {
     "parse_result_metadata": "CREATE INDEX parse_result_metadata ON parse_result "
@@ -42,7 +42,7 @@ _COLUMNS = {
     "metadata": "key value",
     "version": "id canonical_payload parse_fp kind repr_meta",
     "parse_result": (
-        "id canonical_payload parse_fp blob_format blob_digest path status byte_length language"
+        "id parse_fp blob_format blob_digest path status byte_length language diagnostics_json"
     ),
     "definition": (
         "id parse_id version_id parent_id start_byte end_byte start_line end_line "
@@ -63,7 +63,6 @@ _SCHEMA = (
     )""",
     """CREATE TABLE parse_result (
         id TEXT PRIMARY KEY NOT NULL,
-        canonical_payload BLOB NOT NULL CHECK(typeof(canonical_payload) = 'blob'),
         parse_fp BLOB NOT NULL CHECK(typeof(parse_fp) = 'blob' AND length(parse_fp) = 32),
         blob_format TEXT NOT NULL CHECK(blob_format IN ('sha1', 'sha256')),
         blob_digest BLOB NOT NULL CHECK(typeof(blob_digest) = 'blob' AND
@@ -73,7 +72,8 @@ _SCHEMA = (
             'unsupported_encoding', 'parse_error', 'oversized', 'definition_limit',
             'representation_limit')),
         byte_length INTEGER NOT NULL CHECK(typeof(byte_length) = 'integer' AND byte_length >= 0),
-        language TEXT CHECK(language IS NULL OR typeof(language) = 'text')
+        language TEXT CHECK(language IS NULL OR typeof(language) = 'text'),
+        diagnostics_json TEXT NOT NULL CHECK(typeof(diagnostics_json) = 'text')
     )""",
     """CREATE TABLE definition (
         id TEXT PRIMARY KEY NOT NULL,
@@ -282,8 +282,11 @@ class IndexStore:
         return sqlite3.SQLITE_OK
 
     @staticmethod
-    def locate(repo: Repo) -> Path:
+    def locate(repo: Repo | Any) -> Path:
         """Resolve the common Git directory relative to this Repo's invocation."""
+        common_dir = getattr(repo, "common_dir", None)
+        if common_dir is not None:
+            return (Path(common_dir) / "gita" / "index.sqlite").resolve()
         from ..vcs.git import GitError
 
         try:
@@ -605,8 +608,6 @@ class IndexStore:
         ordered = _parent_first(result)
         for definition in result.definitions:
             _sqlite_bounds(*definition.span.fields())
-        payload = canonical_encode("par1", result.fields())
-        compressed = compress_payload(payload)
         parse_id = result.id
         with self._bundle():
             fast_ver_id = EntityVersion.id is _ENTITY_VERSION_ID_PROP
@@ -633,23 +634,29 @@ class IndexStore:
                         "invalid_record", "definition version kind, fingerprint or language disagrees",
                     )
             row = self.connection.execute(
-                "SELECT canonical_payload FROM parse_result WHERE id = ?", (parse_id,),
+                "SELECT id FROM parse_result WHERE id = ?", (parse_id,),
             ).fetchone()
             if row is not None:
-                _check_stored_payload(row[0], payload, compressed)
+                existing = self.get_parse(parse_id)
+                assert existing is not None
+                if existing.fields() != result.fields():
+                    require_same_payload(
+                        canonical_encode("par1", existing.fields()),
+                        canonical_encode("par1", result.fields()),
+                    )
                 for identifier, (version, vpayload, _vmeta) in supplied.items():
                     previous = self.get_version(identifier)
                     if previous is not None:
                         require_same_payload(canonical_encode("ver1", previous.fields()), vpayload)
-                self.get_parse(parse_id)
                 return parse_id
             for identifier, (version, vpayload, vmeta) in supplied.items():
                 self._put_version_encoded(version, identifier, vpayload, vmeta)
             self.connection.execute(
                 "INSERT INTO parse_result VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (parse_id, compressed, result.parse_fingerprint,
+                (parse_id, result.parse_fingerprint,
                  result.blob.object_format, result.blob.digest, result.path,
-                 result.status.value, result.byte_length, result.language),
+                 result.status.value, result.byte_length, result.language,
+                 _dump(result.diagnostics)),
             )
             self.connection.executemany(
                 "INSERT INTO definition VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -669,8 +676,6 @@ class IndexStore:
             row = self.connection.execute("SELECT * FROM parse_result WHERE id = ?", (identifier,)).fetchone()
             if row is None:
                 return None
-            raw_payload, fields = decode_stored_fields(row["canonical_payload"], "par1")
-            _valid(len(fields) == 8, "invalid parse field count")
             fast_version = "get_version" not in self.__dict__ and type(self).get_version is IndexStore.get_version
             definitions = []
             for ordinal, definition_row in enumerate(self.connection.execute(
@@ -710,7 +715,7 @@ class IndexStore:
                                "version columns disagree with payload")
                         _valid(v_kind == definition.kind
                                and v_parse_fp == row["parse_fp"]
-                               and v_language == fields[3],
+                               and v_language == row["language"],
                                "definition version kind, fingerprint or language disagrees")
                 else:
                     version = self.get_version(definition.version_id)
@@ -718,22 +723,16 @@ class IndexStore:
                     if version is not None:
                         _valid(version.kind == definition.kind
                                and version.parse_fingerprint == row["parse_fp"]
-                               and version.language == fields[3],
+                               and version.language == row["language"],
                                "definition version kind, fingerprint or language disagrees")
                 definitions.append(definition)
+            diagnostics = _load(row["diagnostics_json"])
             result = ParseResult(
-                fields[0], GitOid(*fields[1]), fields[2], fields[3], ParseStatus(fields[4]),
-                fields[5], tuple(definitions), fields[7],
+                row["parse_fp"], GitOid(row["blob_format"], row["blob_digest"]),
+                row["path"], row["language"], ParseStatus(row["status"]),
+                row["byte_length"], tuple(definitions), diagnostics,
             )
-            _valid(result.id == identifier, "parse identifier disagrees with payload")
-            _valid(result.fields() == fields, "parse payload disagrees with relational definitions")
-            _valid(canonical_encode("par1", result.fields()) == raw_payload,
-                   "parse canonical payload disagrees with reconstructed record")
-            _valid((result.parse_fingerprint, result.blob.object_format, result.blob.digest,
-                    result.path, result.status.value, result.byte_length, result.language) ==
-                   (row["parse_fp"], row["blob_format"], row["blob_digest"],
-                    row["path"], row["status"], row["byte_length"], row["language"]),
-                   "parse columns disagree with payload")
+            _valid(result.id == identifier, "parse identifier disagrees with columns")
             return result
 
     @contextmanager
@@ -744,15 +743,6 @@ class IndexStore:
                 yield
             except sqlite3.IntegrityError as error:
                 raise IndexContractError("invalid_record", str(error)) from error
-
-    def _saved(self, table: str, identifier: str, payload: bytes, compressed: bytes | None = None) -> bool:
-        row = self.connection.execute(
-            f"SELECT canonical_payload FROM {table} WHERE id = ?", (identifier,),
-        ).fetchone()
-        if row is None:
-            return False
-        _check_stored_payload(row[0], payload, compressed)
-        return True
 
     def _required(self, table: str, identifier: str) -> sqlite3.Row:
         _text(identifier)
@@ -792,12 +782,19 @@ class IndexStore:
                 return cached
         row = self._required("context", identifier)
         with _record_errors():
-            raw_payload, fields = decode_stored_fields(row["canonical_payload"], "ctx1")
-            context = IdentityContext(GitOid(*fields[0]), fields[1],
-                                      tuple(GitOid(*parent) for parent in fields[2]), *fields[3:])
-            _valid(context.id == identifier, "context identifier disagrees with payload")
-            _valid(canonical_encode("ctx1", context.fields()) == raw_payload,
-                   "context canonical payload disagrees with decoded fields")
+            parse_row = self._required("interpretation", row["parse_id"])
+            match_row = self._required("interpretation", row["match_id"])
+            parents = tuple(GitOid(*parent) for parent in _load(row["parents_json"]))
+            limits = _load(row["limits_json"])
+            context = IdentityContext(
+                GitOid(row["anchor_format"], row["anchor_digest"]),
+                row["boundary"],
+                parents,
+                parse_row["fingerprint"],
+                match_row["fingerprint"],
+                limits,
+            )
+            _valid(context.id == identifier, "context identifier disagrees with columns")
             if self._scope_active:
                 self._context_cache[identifier] = context
             return context
@@ -821,12 +818,22 @@ class IndexStore:
             _digest(fingerprint)
             _named_pairs(manifest)
             identifier = category + "_" + fingerprint.hex()
-            fields = (category, fingerprint, manifest)
-            payload = canonical_encode("evd1", fields)
-            compressed = compress_payload(payload)
-            if not self._saved("interpretation", identifier, payload, compressed):
-                self.connection.execute("INSERT INTO interpretation VALUES (?, ?, ?, ?)",
-                                        (identifier, category, fingerprint, compressed))
+            manifest_json = _dump(manifest)
+            row = self.connection.execute(
+                "SELECT category, fingerprint, manifest_json FROM interpretation WHERE id = ?",
+                (identifier,),
+            ).fetchone()
+            if row is not None:
+                if (row["category"], row["fingerprint"], row["manifest_json"]) != (
+                    category, fingerprint, manifest_json,
+                ):
+                    require_same_payload(
+                        canonical_encode("evd1", (row["category"], row["fingerprint"], _load(row["manifest_json"]))),
+                        canonical_encode("evd1", (category, fingerprint, manifest)),
+                    )
+                return identifier
+            self.connection.execute("INSERT INTO interpretation VALUES (?, ?, ?, ?)",
+                                    (identifier, category, fingerprint, manifest_json))
             return identifier
 
     def put_commit(
@@ -841,25 +848,39 @@ class IndexStore:
             _require(type(message) is bytes, "commit message must be bytes")
             _require(commit not in parents, "commit cannot parent itself")
             parent_fields = tuple(parent.fields() for parent in parents)
-            payload = canonical_encode("evd1", (commit.fields(), tree.fields(), parent_fields, message))
-            compressed = compress_payload(payload)
+            parents_json = _dump(parent_fields)
             row = self.connection.execute(
-                "SELECT canonical_payload FROM commit_object WHERE object_format = ? AND digest = ?",
+                "SELECT tree_format, tree_digest, parents_json, message "
+                "FROM commit_object WHERE object_format = ? AND digest = ?",
                 commit.fields(),
             ).fetchone()
             if row is not None:
-                _check_stored_payload(row[0], payload, compressed)
+                if (row["tree_format"], row["tree_digest"], row["parents_json"], row["message"]) != (
+                    *tree.fields(), parents_json, message,
+                ):
+                    require_same_payload(
+                        canonical_encode("evd1", (commit.fields(), (row["tree_format"], row["tree_digest"]),
+                                                  _load(row["parents_json"]), row["message"])),
+                        canonical_encode("evd1", (commit.fields(), tree.fields(), parent_fields, message)),
+                    )
                 return
-            self.connection.execute("INSERT INTO commit_object VALUES (?, ?, ?, ?, ?, ?, ?)",
-                                    (*commit.fields(), *tree.fields(), _dump(parent_fields), message, compressed))
+            self.connection.execute("INSERT INTO commit_object VALUES (?, ?, ?, ?, ?, ?)",
+                                    (*commit.fields(), *tree.fields(), parents_json, message))
 
     def put_context(self, context: IdentityContext) -> str:
         with self._write_bundle():
             _require(type(context) is IdentityContext, "expected IdentityContext")
             context.__post_init__()
-            payload = canonical_encode("ctx1", context.fields())
-            compressed = compress_payload(payload)
-            if self._saved("context", context.id, payload, compressed):
+            row = self.connection.execute(
+                "SELECT id FROM context WHERE id = ?", (context.id,),
+            ).fetchone()
+            if row is not None:
+                existing = self._context(context.id)
+                if existing.fields() != context.fields():
+                    require_same_payload(
+                        canonical_encode("ctx1", existing.fields()),
+                        canonical_encode("ctx1", context.fields()),
+                    )
                 return context.id
             _require(self._parents(context.anchor) == context.parents, "context anchor parents disagree")
             _require(context.boundary != "root" or not context.parents, "root context has parents")
@@ -869,9 +890,12 @@ class IndexStore:
             match_id = "match_" + context.match_fingerprint.hex()
             self._required("interpretation", parse_id)
             self._required("interpretation", match_id)
-            self.connection.execute("INSERT INTO context VALUES (?, ?, ?, ?, ?, ?, ?)",
-                                    (context.id, compressed, *context.anchor.fields(),
-                                     context.boundary, parse_id, match_id))
+            self.connection.execute(
+                "INSERT INTO context VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (context.id, *context.anchor.fields(), context.boundary,
+                 _dump(tuple(parent.fields() for parent in context.parents)),
+                 parse_id, match_id, _dump(context.limits)),
+            )
             return context.id
 
     def generation(self, identifier: str) -> dict[str, Any]:
@@ -1018,11 +1042,24 @@ class IndexStore:
         with self._write_bundle():
             _require(type(occurrence) is EntityOccurrence, "expected EntityOccurrence")
             occurrence.__post_init__()
-            fields = occurrence.fields()
-            payload = canonical_encode("occ1", fields)
-            compressed = compress_payload(payload)
             occ_id = occurrence.id
-            if self._saved("occurrence", occ_id, payload, compressed):
+            row = self.connection.execute(
+                "SELECT commit_format, commit_digest, path, blob_format, blob_digest, "
+                "object_type, mode, definition_id FROM occurrence WHERE id = ?", (occ_id,),
+            ).fetchone()
+            if row is not None:
+                expected = (*occurrence.commit.fields(), occurrence.path, *occurrence.blob.fields(),
+                            occurrence.object_type, occurrence.mode, occurrence.definition_id)
+                if tuple(row) != expected:
+                    stored = EntityOccurrence(
+                        GitOid(row["commit_format"], row["commit_digest"]), row["path"],
+                        GitOid(row["blob_format"], row["blob_digest"]),
+                        row["object_type"], row["mode"], row["definition_id"],
+                    )
+                    require_same_payload(
+                        canonical_encode("occ1", stored.fields()),
+                        canonical_encode("occ1", occurrence.fields()),
+                    )
                 return occ_id
             self._commit(occurrence.commit)
             definition = self._definition(occurrence.definition_id)
@@ -1030,8 +1067,8 @@ class IndexStore:
                      and self._row_oid(definition, "blob") == occurrence.blob
                      and occurrence.object_type == "blob" and occurrence.mode in (0o100644, 0o100755),
                      "occurrence must identify its exact regular parsed blob entry")
-            self.connection.execute("INSERT INTO occurrence VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                                    (occ_id, compressed, *occurrence.commit.fields(),
+            self.connection.execute("INSERT INTO occurrence VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                                    (occ_id, *occurrence.commit.fields(),
                                      occurrence.path, *occurrence.blob.fields(), occurrence.object_type,
                                      occurrence.mode, occurrence.definition_id))
             return occ_id
@@ -1040,12 +1077,24 @@ class IndexStore:
         with self._write_bundle():
             _require(type(seed) is LineageSeed, "expected LineageSeed")
             seed.__post_init__()
-            fields = seed.fields()
             seed_id = seed.id
             domain = "eid1" if seed_id.startswith("eid1_") else "oeid1"
-            payload = canonical_encode(domain, fields)
-            compressed = compress_payload(payload)
-            if self._saved("lineage", seed_id, payload, compressed):
+            row = self.connection.execute(
+                "SELECT context_id, commit_format, commit_digest, occurrence_id, reason, evidence_digest "
+                "FROM lineage WHERE id = ?", (seed_id,),
+            ).fetchone()
+            if row is not None:
+                expected = (seed.context_id, *seed.commit.fields(), seed.occurrence_id,
+                            seed.reason, seed.evidence_digest)
+                if tuple(row) != expected:
+                    stored = LineageSeed(
+                        row["context_id"], GitOid(row["commit_format"], row["commit_digest"]),
+                        row["occurrence_id"], row["reason"], row["evidence_digest"],
+                    )
+                    require_same_payload(
+                        canonical_encode(domain, stored.fields()),
+                        canonical_encode(domain, seed.fields()),
+                    )
                 return seed_id
             context = self._context(seed.context_id)
             occurrence = self._required("occurrence", seed.occurrence_id)
@@ -1062,8 +1111,8 @@ class IndexStore:
                 _require(seed.reason == context.boundary and seed.commit == context.anchor,
                          "boundary seed must agree with context")
             self.connection.execute("INSERT INTO lineage VALUES (?, ?, ?, ?, ?, ?, ?)",
-                                    (seed_id, compressed, seed.context_id,
-                                     *seed.commit.fields(), seed.occurrence_id, seed.reason))
+                                    (seed_id, seed.context_id, *seed.commit.fields(),
+                                     seed.occurrence_id, seed.reason, seed.evidence_digest))
             return seed_id
 
     def put_binding_set(self, parse_id: str, members: tuple[tuple[str, str], ...]) -> str:
@@ -1078,9 +1127,21 @@ class IndexStore:
             pairs = tuple(sorted(members))
             fields = (parse_id, pairs)
             payload = canonical_encode("bnd1", fields)
-            compressed = compress_payload(payload)
             identifier = content_id_from_payload("bnd1", payload)
-            if self._saved("binding_set", identifier, payload, compressed):
+            row = self.connection.execute(
+                "SELECT parse_id FROM binding_set WHERE id = ?", (identifier,),
+            ).fetchone()
+            if row is not None:
+                stored_pairs = tuple(
+                    (b["definition_id"], b["eid"]) for b in self.connection.execute(
+                        "SELECT definition_id, eid FROM binding WHERE binding_set_id = ? "
+                        "ORDER BY definition_id, eid", (identifier,),
+                    )
+                )
+                if row["parse_id"] != parse_id or stored_pairs != pairs:
+                    require_same_payload(
+                        canonical_encode("bnd1", (row["parse_id"], stored_pairs)), payload,
+                    )
                 return identifier
             result = self._parse_metadata(parse_id)
             _require(result["status"] == "complete", "bindings require a complete parse")
@@ -1110,7 +1171,7 @@ class IndexStore:
                 context = self._context(ctx_id)
                 _require(context.parse_fingerprint == result["parse_fp"], "binding parse interpretation disagrees")
             _require(len(contexts) <= 1, "binding set mixes identity contexts")
-            self.connection.execute("INSERT INTO binding_set VALUES (?, ?, ?)", (identifier, compressed, parse_id))
+            self.connection.execute("INSERT INTO binding_set VALUES (?, ?)", (identifier, parse_id))
             self.connection.executemany("INSERT INTO binding VALUES (?, ?, ?)",
                                         ((identifier, definition_id, eid) for definition_id, eid in pairs))
             return identifier
@@ -1279,33 +1340,49 @@ class IndexStore:
         with self._write_bundle():
             _require(type(link) is LineageLink, "expected LineageLink")
             link.__post_init__()
-            fields = link.fields()
-            payload = canonical_encode("lnk1", fields)
-            compressed = compress_payload(payload)
             link_id = link.id
-            if self._saved("lineage_link", link_id, payload, compressed):
+            evidence_json = _dump(link.evidence)
+            row = self.connection.execute(
+                "SELECT context_id, parent_format, parent_digest, commit_format, commit_digest, "
+                "source, destination, status, method, reason, evidence_json "
+                "FROM lineage_link WHERE id = ?", (link_id,),
+            ).fetchone()
+            if row is not None:
+                expected = (link.context_id, *link.parent.fields(), *link.commit.fields(),
+                            link.source, link.destination, link.status.value, link.method,
+                            link.reason, evidence_json)
+                if tuple(row) != expected:
+                    stored = LineageLink(
+                        row["context_id"], GitOid(row["parent_format"], row["parent_digest"]),
+                        GitOid(row["commit_format"], row["commit_digest"]),
+                        row["source"], row["destination"], LinkStatus(row["status"]),
+                        row["method"], row["reason"], _load(row["evidence_json"]),
+                    )
+                    require_same_payload(
+                        canonical_encode("lnk1", stored.fields()),
+                        canonical_encode("lnk1", link.fields()),
+                    )
                 return link_id
             self._validate_link(link)
             self.connection.execute(
                 "INSERT INTO lineage_link VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (link_id, compressed, link.context_id, *link.parent.fields(),
-                 *link.commit.fields(), link.source, link.destination, link.status.value, link.method, link.reason),
+                (link_id, link.context_id, *link.parent.fields(),
+                 *link.commit.fields(), link.source, link.destination, link.status.value,
+                 link.method, link.reason, evidence_json),
             )
             return link_id
 
     def _link(self, identifier: str) -> LineageLink:
         row = self._required("lineage_link", identifier)
         with _record_errors():
-            raw_payload, fields = decode_stored_fields(row["canonical_payload"], "lnk1")
-            link = LineageLink(fields[0], GitOid(*fields[1]), GitOid(*fields[2]),
-                               fields[3], fields[4], LinkStatus(fields[5]), *fields[6:])
-            _valid(link.id == identifier and canonical_encode("lnk1", link.fields()) == raw_payload,
-                   "link canonical payload disagrees with identifier or decoded fields")
-            _valid((link.context_id, link.parent, link.commit, link.source, link.destination,
-                    link.status.value, link.method, link.reason) ==
-                   (row["context_id"], self._row_oid(row, "parent"), self._row_oid(row, "commit"),
-                    row["source"], row["destination"], row["status"], row["method"], row["reason"]),
-                   "link columns disagree with canonical payload")
+            link = LineageLink(
+                row["context_id"],
+                GitOid(row["parent_format"], row["parent_digest"]),
+                GitOid(row["commit_format"], row["commit_digest"]),
+                row["source"], row["destination"], LinkStatus(row["status"]),
+                row["method"], row["reason"], _load(row["evidence_json"]),
+            )
+            _valid(link.id == identifier, "link identifier disagrees with columns")
             return link
 
     def _bound_occurrence(self, generation: str, sequence: int, occurrence_id: str, eid: str | None = None) -> str:
@@ -1393,18 +1470,33 @@ class IndexStore:
         with self._write_bundle():
             _require(type(event) is ChangeEvent, "expected ChangeEvent")
             event.__post_init__()
-            fields = event.fields()
-            payload = canonical_encode("evt1", fields)
-            compressed = compress_payload(payload)
             event_id = event.id
-            if self._saved("event", event_id, payload, compressed):
+            flags_json = _dump(tuple(sorted(event.flags)))
+            parent_fields = (None, None) if event.parent is None else event.parent.fields()
+            row = self.connection.execute(
+                "SELECT context_id, eid, parent_format, parent_digest, commit_format, commit_digest, "
+                "source, destination, flags_json, material, decision_id FROM event WHERE id = ?",
+                (event_id,),
+            ).fetchone()
+            if row is not None:
+                expected = (event.context_id, event.eid, *parent_fields, *event.commit.fields(),
+                            event.source, event.destination, flags_json, int(event.material), event.decision_id)
+                if tuple(row) != expected:
+                    stored = ChangeEvent(
+                        row["context_id"], row["eid"], self._row_oid(row, "parent"),
+                        GitOid(row["commit_format"], row["commit_digest"]),
+                        row["source"], row["destination"], _load(row["flags_json"]), row["decision_id"],
+                    )
+                    require_same_payload(
+                        canonical_encode("evt1", stored.fields()),
+                        canonical_encode("evt1", event.fields()),
+                    )
                 return event_id
             self._validate_event(event)
             self.connection.execute(
-                "INSERT INTO event VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (event_id, compressed, event.context_id, event.eid,
-                 *((None, None) if event.parent is None else event.parent.fields()), *event.commit.fields(),
-                 event.source, event.destination, _dump(tuple(sorted(event.flags))), int(event.material), event.decision_id),
+                "INSERT INTO event VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (event_id, event.context_id, event.eid, *parent_fields, *event.commit.fields(),
+                 event.source, event.destination, flags_json, int(event.material), event.decision_id),
             )
             if self._scope_active:
                 self._tx_events[event_id] = event
@@ -1412,17 +1504,13 @@ class IndexStore:
 
     def _event_from_row(self, identifier: str, row: sqlite3.Row) -> ChangeEvent:
         with _record_errors():
-            raw_payload, fields = decode_stored_fields(row["canonical_payload"], "evt1")
-            event = ChangeEvent(fields[0], fields[1], None if fields[2] is None else GitOid(*fields[2]),
-                                GitOid(*fields[3]), *fields[4:])
-            payload = canonical_encode("evt1", event.fields())
-            _valid(content_id_from_payload("evt1", payload) == identifier and payload == raw_payload,
-                   "event canonical payload disagrees with identifier or decoded fields")
-            _valid((event.context_id, event.eid, event.parent, event.commit, event.source, event.destination,
-                    tuple(sorted(event.flags)), int(event.material), event.decision_id) ==
-                   (row["context_id"], row["eid"], self._row_oid(row, "parent"), self._row_oid(row, "commit"),
-                    row["source"], row["destination"], _load(row["flags_json"]), row["material"], row["decision_id"]),
-                   "event columns disagree with canonical payload")
+            event = ChangeEvent(
+                row["context_id"], row["eid"], self._row_oid(row, "parent"),
+                GitOid(row["commit_format"], row["commit_digest"]),
+                row["source"], row["destination"], _load(row["flags_json"]), row["decision_id"],
+            )
+            _valid(event.id == identifier and int(event.material) == row["material"],
+                   "event columns disagree with identifier or materiality")
             return event
 
     def _event(self, identifier: str) -> ChangeEvent:

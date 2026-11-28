@@ -81,7 +81,7 @@ class IndexSession:
 				if generation is not None and (type(generation) is not str or not generation):
 					raise QueryError("generation_gone", "Select an existing generation")
 				self._store = self._stack.enter_context(
-					IndexStore.open(IndexStore.locate(Repo(repository.root)), read_only=True),
+					IndexStore.open(IndexStore.locate(repository), read_only=True),
 				)
 				self._stack.enter_context(self._store.snapshot())
 				selected = generation if generation is not None else self._store.published_generation(scope)
@@ -164,28 +164,18 @@ class IndexSession:
 		finally:
 			cursor.close()
 
-	@staticmethod
-	def _decode(stored: bytes, domain: str) -> tuple[bytes, tuple]:
-		try:
-			return decode_stored_fields(stored, domain)
-		except ValueError as error:
-			raise QueryError("corrupt", f"Corrupt stored {domain} payload: {error}") from error
-
-	def _parse_meta(self, parse_id: str) -> tuple[int, str, tuple]:
+	def _parse_meta(self, parse_id: str) -> tuple[int, str]:
 		cached = self._parse_cache.get(parse_id)
 		if cached is not None:
 			self._parse_cache.move_to_end(parse_id)
 			return cached
 		row = self._one(
-			"SELECT byte_length, language, canonical_payload FROM parse_result WHERE id = ?",
+			"SELECT byte_length, language FROM parse_result WHERE id = ?",
 			(parse_id,),
 		)
-		_check(row is not None, "Missing definition parse")
+		_check(row is not None and row["language"] is not None, "Missing definition parse")
 		assert row is not None
-		_, fields = self._decode(row["canonical_payload"], "par1")
-		_check(fields[3] == row["language"] and fields[5] == row["byte_length"],
-			   "Parse metadata disagrees with canonical payload")
-		entry = (row["byte_length"], row["language"], fields[6])
+		entry = (row["byte_length"], row["language"])
 		self._parse_cache[parse_id] = entry
 		if len(self._parse_cache) > 256:
 			self._parse_cache.popitem(last=False)
@@ -230,13 +220,14 @@ class IndexSession:
 		)
 		if row is None:
 			raise QueryError("identity_outside_scope", "Identity is not in this generation's population")
-		domain = eid.split("_")[0]
-		raw, fields = self._decode(row["canonical_payload"], domain)
-		seed = LineageSeed(fields[0], GitOid(*fields[1]), *fields[2:])
-		_check(seed.id == eid and canonical_encode(domain, seed.fields()) == raw
-			   and (seed.context_id, seed.commit, seed.occurrence_id, seed.reason)
-			   == (row["context_id"], self._store._row_oid(row, "commit"), row["occurrence_id"], row["reason"]),
-			   "Lineage payload disagrees with its stored identity")
+		seed = LineageSeed(
+			row["context_id"],
+			self._store._row_oid(row, "commit"),
+			row["occurrence_id"],
+			row["reason"],
+			row["evidence_digest"],
+		)
+		_check(seed.id == eid, "Lineage columns disagree with stored identity")
 		return seed
 
 	def _definition(self, identifier: str) -> tuple[EntityDefinition, EntityVersion]:
@@ -254,15 +245,9 @@ class IndexSession:
 		blob = GitOid(row["blob_format"], row["blob_digest"])
 		_check(definition.parse_id == content_id("par1", (row["parse_fp"], blob.fields(), row["path"])),
 			   "Definition parse key disagrees with its blob and path")
-		byte_length, language, parsed_defs = self._parse_meta(definition.parse_id)
-		ordinal = row["ordinal"]
-		_check(0 <= ordinal < len(parsed_defs), "Definition ordinal out of range")
-		saved = parsed_defs[ordinal]
-		_check(saved == (definition.parse_id, definition.version_id, definition.span.fields(),
-						 definition.kind, definition.names, definition.parent_id,
-						 definition.discriminator, int(definition.synthetic_root))
-			   and definition.span.end_byte <= byte_length,
-			   "Definition bounds or fields disagree with saved parse evidence")
+		byte_length, language = self._parse_meta(definition.parse_id)
+		_check(definition.span.end_byte <= byte_length,
+			   "Definition bounds exceed saved parse byte length")
 		version = self._store.get_version(definition.version_id)
 		_check(version is not None, "Missing definition version")
 		assert version is not None
@@ -317,14 +302,12 @@ class IndexSession:
 
 	def _stored_occurrence_with_eid(self, identifier: str, eid: str | None = None) -> tuple[dict[str, Any], str]:
 		row = self._store._required("occurrence", identifier)
-		raw, fields = self._decode(row["canonical_payload"], "occ1")
-		occurrence = EntityOccurrence(GitOid(*fields[0]), fields[1], GitOid(*fields[2]), *fields[3:])
-		_check(occurrence.id == identifier and canonical_encode("occ1", occurrence.fields()) == raw
-			   and (occurrence.commit, occurrence.path, occurrence.blob, occurrence.object_type,
-					occurrence.mode, occurrence.definition_id)
-			   == (self._store._row_oid(row, "commit"), row["path"], self._store._row_oid(row, "blob"),
-				   row["object_type"], row["mode"], row["definition_id"]),
-			   "Stored occurrence disagrees with its canonical payload")
+		occurrence = EntityOccurrence(
+			self._store._row_oid(row, "commit"), row["path"],
+			self._store._row_oid(row, "blob"), row["object_type"],
+			row["mode"], row["definition_id"],
+		)
+		_check(occurrence.id == identifier, "Stored occurrence columns disagree with its identity")
 		state = self._bound_state(occurrence.commit, occurrence.path, occurrence.definition_id)
 		_check(eid is None or state["eid"] == eid, "Occurrence belongs to another identity")
 		result = self._occurrence(state, occurrence.definition_id, occurrence.commit)

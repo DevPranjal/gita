@@ -218,8 +218,8 @@ def test_merge_attribution_is_deterministic_across_rebuilds(tmp_path):
             r1 = builder.build(repository, s1)
             r2 = builder.build(repository, s2)
             assert r1.context == r2.context
-            rows1 = s1.connection.execute("SELECT id, reason, canonical_payload FROM lineage ORDER BY id").fetchall()
-            rows2 = s2.connection.execute("SELECT id, reason, canonical_payload FROM lineage ORDER BY id").fetchall()
+            rows1 = s1.connection.execute("SELECT id, reason, evidence_digest FROM lineage ORDER BY id").fetchall()
+            rows2 = s2.connection.execute("SELECT id, reason, evidence_digest FROM lineage ORDER BY id").fetchall()
             assert [tuple(r) for r in rows1] == [tuple(r) for r in rows2]
             assert any(r[1] == "merged_from_side_parent" for r in rows1)
 
@@ -317,11 +317,10 @@ def test_verify_rejects_merged_from_side_parent_on_non_merge_commit(tmp_path):
             conn.execute(f"DROP TRIGGER {name}")
         conn.execute(
             "INSERT INTO lineage (id, context_id, commit_format, commit_digest, occurrence_id, reason, "
-            "canonical_payload) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            "evidence_digest) VALUES (?, ?, ?, ?, ?, ?, ?)",
             (
                 forged.id, forged.context_id, forged.commit.object_format, forged.commit.digest,
-                forged.occurrence_id, forged.reason,
-                compress_payload(canonical_encode("oeid1", forged.fields())),
+                forged.occurrence_id, forged.reason, forged.evidence_digest,
             ),
         )
         conn.execute("UPDATE binding SET eid = ? WHERE eid = ?", (forged.id, row["id"]))

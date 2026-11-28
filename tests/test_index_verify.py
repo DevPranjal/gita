@@ -294,13 +294,11 @@ class TestFaultInjection:
         _, db_path = _build_index(repo)
 
         conn = sqlite3.connect(db_path)
-        row = conn.execute("SELECT id, canonical_payload FROM parse_result LIMIT 1").fetchone()
+        row = conn.execute("SELECT id, path FROM parse_result LIMIT 1").fetchone()
         conn.close()
         assert row is not None
-        parse_id, payload_bytes = row
-        flipped = bytearray(payload_bytes)
-        flipped[0] ^= 0xFF
-        _tamper_db(db_path, "UPDATE parse_result SET canonical_payload = ? WHERE id = ?", (bytes(flipped), parse_id))
+        parse_id, path_bytes = row
+        _tamper_db(db_path, "UPDATE parse_result SET path = ? WHERE id = ?", (path_bytes + b".tampered", parse_id))
 
         result = _cli_json(repo, "index", "--verify", expected=5)
         assert result["error"]["code"] == "verification_failed"
@@ -309,21 +307,15 @@ class TestFaultInjection:
                    for f in result["results"][0]["findings"])
 
     def test_detects_tampered_event_canonical_payload(self, tmp_path):
-        from gita.index.model import canonical_encode, compress_payload, decode_stored_fields
-
         repo, _ = _init_repo(tmp_path)
         _, db_path = _build_index(repo)
 
         conn = sqlite3.connect(db_path)
-        row = conn.execute("SELECT id, canonical_payload FROM event LIMIT 1").fetchone()
+        row = conn.execute("SELECT id, material FROM event LIMIT 1").fetchone()
         conn.close()
         assert row is not None
-        event_id, payload = row
-        _, fields = decode_stored_fields(payload, "evt1")
-        tampered = list(fields)
-        tampered[7] = 0 if tampered[7] else 1
-        tampered_blob = compress_payload(canonical_encode("evt1", tuple(tampered)))
-        _tamper_db(db_path, "UPDATE event SET canonical_payload = ? WHERE id = ?", (tampered_blob, event_id))
+        event_id, material = row
+        _tamper_db(db_path, "UPDATE event SET material = ? WHERE id = ?", (0 if material else 1, event_id))
 
         result = _cli_json(repo, "index", "--verify", expected=5)
         assert result["error"]["code"] == "verification_failed"

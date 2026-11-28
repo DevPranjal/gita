@@ -94,14 +94,16 @@ def classify_transition(
 			"par1", (version.parse_fingerprint, occurrence.blob.fields(), occurrence.path),
 		), "definition parse context mismatch")
 		_require(definition.kind == version.kind, "definition and version kinds must agree")
-		_require(definition.synthetic_root == (definition.kind == "module"),
-				 "only synthetic roots have module kind")
+		_require(not definition.synthetic_root or definition.kind == "module",
+				 "synthetic roots must have module kind")
 		if parent_identity is None:
 			_require(definition.synthetic_root, "non-module parents require accepted identities")
 		else:
 			_require(not definition.synthetic_root, "synthetic modules cannot have parents")
 			_identifier(parent_identity, ("eid1", "oeid1"))
 	_oids(source.commit, destination.commit)
+	_require(source_definition.synthetic_root == destination_definition.synthetic_root,
+			 "transition synthetic_root must agree")
 	for field_name in ("parse_fingerprint", "language", "kind"):
 		_require(getattr(source_version, field_name) == getattr(destination_version, field_name),
 				 f"transition {field_name} must agree")

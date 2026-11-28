@@ -88,7 +88,8 @@ def _format_callee(callee_node, read) -> str:
                 else:
                     break
             return f".{prop}"
-    return _sanitize_name(raw)
+    first_line = next((line.strip() for line in raw.splitlines() if line.strip()), raw)
+    return _sanitize_name(first_line)
 
 
 def _text(node) -> str:

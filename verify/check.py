@@ -627,8 +627,8 @@ def check_f1_foundation() -> list[Result]:
             )
 
         with IndexStore.create(database) as writer:
-            if writer.connection.execute("PRAGMA user_version").fetchone()[0] != 3:
-                raise ValueError("foundation fixture requires schema 3")
+            if writer.connection.execute("PRAGMA user_version").fetchone()[0] != 4:
+                raise ValueError("foundation fixture requires schema 4")
             with writer.transaction():
                 writer.put_interpretation("parse", context.parse_fingerprint, (("manual_fixture", 1),))
                 writer.put_interpretation("match", context.match_fingerprint, (("manual_fixture", 1),))

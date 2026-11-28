@@ -1,84 +1,89 @@
 # gita
 
-Entity-level Git intelligence for developers and coding agents.
+`gita` reads Git repositories as named code entities instead of raw text lines. It parses source files with tree-sitter, tracks functions, classes, methods, and config sections across commits, and answers questions about changes, history, churn, and co-change within a fixed token budget.
 
-Git tracks files and lines. When you rename a function, move a class to another file, or ask which tests usually change alongside a handler, line diffs lose the thread. `gita` parses commits with Tree-sitter and stores functions, classes, methods, and sections in a local SQLite index inside `.git/gita/index.sqlite`.
+## What gita does
 
-It never modifies your Git history, branches, or working tree.
+Git stores snapshots of bytes and renders differences as line hunks. When a commit reformats a file, moves a function to another module, or touches 200 lines of generated JSON, `git diff` sends all of those lines to the reader or to a coding agent.
 
-```{mermaid}
+`gita` sits beside Git as a read-only analysis layer with two engines. The structural diff engine parses two revisions on demand, separates formatting edits from code edits, rolls up large containers and test files, and fits the result inside a strict token cap (default 2,000 tokens). The committed entity index walks repository history once, assigns each entity a content-addressed identifier (`eid1_...`), and stores events in a local SQLite database under `.git/gita/`. Queries over that database answer lineage, historical co-change, change impact, churn hotspots, and one-shot pre-edit briefings without reading Git history again.
+
+```mermaid
 flowchart LR
-    Git["Git commits & working tree"] --> TS["Tree-sitter parser"]
-    TS --> Diff["Structural diffs<br/>gita diff / show / expand"]
-    TS --> Index["Local SQLite index<br/>.git/gita/index.sqlite"]
-    Index --> Queries["History, co-change, impact,<br/>hotspots & context packs"]
-    Diff --> Surfaces["CLI · MCP server · Web Explorer"]
-    Queries --> Surfaces
+    Git[(Git object store)] --> Diff[Structural diff engine<br/>stateless, on demand]
+    Git --> Indexer[Entity indexer<br/>tree-sitter + strict matcher]
+    Indexer --> DB[(Local SQLite index<br/>.git/gita/index.sqlite)]
+    Diff --> Interfaces[CLI, MCP server, Python API, Web UI]
+    DB --> Interfaces
 ```
 
-## Try it in 30 seconds
+## Measured results on real repositories
 
-```bash
-pip install -e .
-gita diff                    # structural diff of uncommitted work
-gita index                   # build local entity index
-gita context my_function     # pre-edit briefing fitted to a token budget
-gita impact                  # historical blast radius of current edits
-```
+We benchmarked `gita` against raw `git` tools in two suites: 35 live AI coding tasks (20 SWE-bench localization tasks and 15 ReviewBench pull-request reviews on Copilot SDK / `gpt-6.1-sol`) and six public open-source repositories across Python, TypeScript, Rust, Go, and C# (834 commits, 109,124 symbols, and 151,672 changes). Full tables, figures, and real commit examples live on the [Benchmarks](benchmarks.md) page.
 
-## Why teams and agents use gita
+| What we measured | Measured result (`gita` vs raw `git`) |
+| --- | --- |
+| ReviewBench PR bug detection (15 PRs, blinded judge) | 34 vs 29 real bugs caught (+17.2%), false alarms cut 17 to 13 (-23.5%), precision 70.5% vs 59.5% |
+| Live agent cache-adjusted token cost (all 35 tasks) | -12.7% overall (-21.8% on SWE-bench, -4.8% on ReviewBench), with -21.4% tool output tokens |
+| Index byte-match integrity check | 6 of 6 public repositories pass with 0 errors across 109,124 symbols |
+| Related files found in top 5 suggestions | `gita + grep` beats `git grep` on all 6 repositories (29.9% vs 20.1% average; 94 grep-blind catches in top 10) |
+| One-shot pre-edit context (`gita context` vs 4 calls) | 97.1% fewer tokens (median 235 to 516 tokens), 75% fewer calls |
+| Structural diff compression (`gita diff` vs `git diff`) | 88.7% fewer total tokens across 120 commits |
+| Cross-file move survival (`gita` vs `git log -L`) | 76 of 76 moves preserved (100%) vs 1 of 76 (1.3%) |
+| Never-guessing safety checks | 180 of 180 ambiguous short names refused; 0 of 150 unrelated pairs falsely linked |
 
-| Question | Plain Git | With `gita` |
-| --- | --- | --- |
-| What changed in this branch? | Line hunks mixed with imports and formatting | Named functions and classes, noise filtered out |
-| How did this function evolve? | Breaks when the function moves or gets renamed | Stable entity IDs tracked across renames and file moves |
-| What else usually changes with it? | Manual grep or tribal memory | `gita related` and `gita impact` with commit hashes |
-| What should an agent read before editing? | 5 to 10 separate file and git calls | One `gita context` call fitted to a token budget |
+## How this documentation is organized
 
-## Measured review impact
-
-In a controlled GPT-5.6 Sol study covering 135 paired pull-request reviews across 46 repositories (identical prompt with and without `gita`):
-
-| Metric | Git baseline | Git + gita | Change |
-| --- | ---: | ---: | --- |
-| Reported AI credits per review | 35.94 | 27.64 | 23.1% lower |
-| Serialized tool-output tokens per review | 43,144 | 35,063 | 18.7% lower |
-| Tool calls per review | 34.7 | 33.3 | 4.0% fewer |
-| `gita` invocation rate | Not available | 135/135 reviews | 100% |
-
-Credits depend on prompt caching, and the model input-token interval (-7.5% point estimate) includes zero change. Full methodology is in `evals/RESULTS.md` in the repository.
-
-## Documentation map
+- [Getting started](getting-started/installation.md) covers installation, a five-minute walkthrough on your own repository, and connecting the 6 MCP tools to VS Code, Claude Code, or Codex.
+- [Guides](guides/structural-diffs.md) walk through everyday tasks: reading structural diffs, tracing entity history across renames, checking historical co-change and impact, building one-shot context packs for agents, and browsing a repository in the local web interface.
+- [Engineering internals](engineering/why-gita.md) explain the design and source code of `gita`, including the indexing loop, the strict matching cascade, Schema v4 delta storage, cryptographic verification, and the co-change and token-trimming algorithms.
+- [Benchmarks](benchmarks.md) report the live 35-task AI agent benchmark and the six-repository deterministic benchmark, including speed, related-file replay, token compression, move survival, and remaining bottlenecks.
+- [Reference](reference/cli.md) lists every CLI command and flag, all 6 MCP tools, the Python API, and the response and error contracts.
 
 ```{toctree}
 :maxdepth: 2
-:caption: Start here
+:caption: Getting started
 
-quickstart
-mcp
+getting-started/installation
+getting-started/quickstart
+getting-started/mcp-setup
 ```
 
 ```{toctree}
 :maxdepth: 2
 :caption: Guides
 
-guides/diffs-and-history
-guides/impact-and-context
+guides/structural-diffs
+guides/indexed-history
+guides/co-change-and-impact
+guides/agent-context-packs
 guides/web-explorer
 ```
 
 ```{toctree}
 :maxdepth: 2
-:caption: How it works
+:caption: Engineering internals
 
+engineering/why-gita
 engineering/architecture
 engineering/indexing-and-matching
-engineering/storage-and-intelligence
+engineering/storage-and-verification
+engineering/co-change-and-context-engine
+```
+
+```{toctree}
+:maxdepth: 2
+:caption: Evaluation
+
+benchmarks
 ```
 
 ```{toctree}
 :maxdepth: 2
 :caption: Reference
 
-reference
+reference/cli
+reference/mcp-tools
+reference/python-api
+reference/contracts-and-errors
 ```

@@ -50,10 +50,10 @@ docs = [
 gita = "gita.cli:main"
 
 [project.urls]
-Homepage = "https://github.com/DevPranjal/gita"
-Source = "https://github.com/DevPranjal/gita"
-Issues = "https://github.com/DevPranjal/gita/issues"
-Changelog = "https://github.com/DevPranjal/gita/blob/main/CHANGELOG.md"
+Homepage = "https://github.com/prgulati_microsoft/gita"
+Source = "https://github.com/prgulati_microsoft/gita"
+Issues = "https://github.com/prgulati_microsoft/gita/issues"
+Changelog = "https://github.com/prgulati_microsoft/gita/blob/main/CHANGELOG.md"
 
 [tool.hatch.version]
 path = "src/gita/__init__.py"

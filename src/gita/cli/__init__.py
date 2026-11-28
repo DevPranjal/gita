@@ -42,8 +42,7 @@ gita - context diffs for agent coders
   gita diff <base> <head>     what changed: summary, files, functions and code
   gita diff <base> <head> --interface-only   only changes that can break a caller
   gita diff <base> <head> --patch            plain unified diff, noise removed
-  gita history <entity>       how one function changed over time
-    gita history <base> <head>  entity changes throughout a commit range
+  gita history <entity|base head>  how one function or range changed over time
   gita related <entity>       historically co-changed entities and tests
   gita impact [base] [head]   coupled entities not yet edited in a change
   gita hotspots               highest-churn, oscillatory, and risky entities

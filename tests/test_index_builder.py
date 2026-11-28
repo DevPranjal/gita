@@ -2231,14 +2231,16 @@ class TestLineageBuilder:
 
     @staticmethod
     def _assert_endpoint(store, repository, identifier, *, commit, path, names, source):
-        from gita.index.model import EntityOccurrence, GitOid, canonical_encode, decode_stored_fields
+        from gita.index.model import EntityOccurrence, GitOid
 
         row = store.connection.execute("SELECT * FROM occurrence WHERE id = ?", (identifier,)).fetchone()
         assert row is not None
-        raw, fields = decode_stored_fields(row["canonical_payload"], "occ1")
-        occurrence = EntityOccurrence(GitOid(*fields[0]), fields[1], GitOid(*fields[2]), *fields[3:])
+        occurrence = EntityOccurrence(
+            GitOid(row["commit_format"], row["commit_digest"]), row["path"],
+            GitOid(row["blob_format"], row["blob_digest"]), row["object_type"],
+            row["mode"], row["definition_id"],
+        )
         assert occurrence.id == identifier
-        assert canonical_encode("occ1", occurrence.fields()) == raw
         assert occurrence.commit == commit
         assert occurrence.path == path
         assert occurrence.object_type == "blob" and occurrence.mode == 0o100644
@@ -3043,9 +3045,9 @@ class TestLineageBuilder:
                     "SELECT * FROM interpretation WHERE category = ? AND fingerprint = ?", (category, fingerprint),
                 ).fetchone()
                 assert row is not None
-                raw, fields = decode_stored_fields(row["canonical_payload"], "evd1")
-                assert fields[:2] == (category, fingerprint) and fields[2]
-                assert canonical_encode("evd1", fields) == raw
+                from gita.index.store import _load
+                assert (row["category"], row["fingerprint"]) == (category, fingerprint)
+                assert _load(row["manifest_json"])
 
     @pytest.mark.parametrize("outcome", ("oversized", "parse_error", "missing_object"))
     def test_unknown_file_outcomes_never_publish_children_or_negative_object_cache(
@@ -4209,4 +4211,33 @@ class TestIncrementalBuilder:
             full_res = builder.build(repo, full_store, ref=c1.digest.hex())
             full_export = self._semantic_export(full_store, full_res)
         assert inc_export == full_export
+
+    def test_rust_non_synthetic_module_transition_succeeds(self, _build_repo, _builder_store):
+        from gita.index.verify import verify_store_generation
+
+        v1 = (
+            b"mod helpers {\n"
+            b"    pub fn add(a: i32, b: i32) -> i32 {\n"
+            b"        a + b\n"
+            b"    }\n"
+            b"}\n"
+        )
+        v2 = (
+            b"mod helpers {\n"
+            b"    pub fn add(a: i32, b: i32) -> i32 {\n"
+            b"        a + b + 1\n"
+            b"    }\n"
+            b"}\n"
+        )
+        fixture = _build_repo({b"src/lib.rs": v1}, {b"src/lib.rs": v2})
+        result = self._build(fixture, _builder_store)
+        mod_before = self._one(_builder_store, result, 0, path=b"src/lib.rs",
+                               names=("helpers",), synthetic=False)
+        mod_after = self._one(_builder_store, result, 1, path=b"src/lib.rs",
+                              names=("helpers",), synthetic=False)
+        assert mod_before["definition"].kind == "module"
+        assert mod_before["eid"] == mod_after["eid"]
+        report = verify_store_generation(_builder_store, result.generation)
+        assert report.ok
+
 

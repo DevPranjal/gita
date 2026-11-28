@@ -460,14 +460,24 @@ class CommittedRepo:
         })
         try:
             self.root = Path(root).resolve()
-            output = self._run("rev-parse", "--show-object-format").stdout.strip()
-            if output not in (b"sha1", b"sha256"):
-                raise GitObjectError("unsupported_object_format", "Expected SHA-1 or SHA-256 storage")
-            self.object_format = output.decode("ascii")
-            common = self._run("rev-parse", "--path-format=absolute", "--git-common-dir", check=False)
-            if common.returncode or common.stdout.startswith(b"--path-format="):
-                common = self._run("rev-parse", "--git-common-dir")
-            raw_path = common.stdout.removesuffix(b"\n")
+            batched = self._run(
+                "rev-parse", "--show-object-format", "--path-format=absolute", "--git-common-dir",
+                check=False,
+            )
+            lines = batched.stdout.splitlines() if batched.returncode == 0 else []
+            if (len(lines) == 2 and lines[0] in (b"sha1", b"sha256")
+                    and lines[1] and not lines[1].startswith(b"--path-format=")):
+                self.object_format = lines[0].decode("ascii")
+                raw_path = lines[1]
+            else:
+                output = self._run("rev-parse", "--show-object-format").stdout.strip()
+                if output not in (b"sha1", b"sha256"):
+                    raise GitObjectError("unsupported_object_format", "Expected SHA-1 or SHA-256 storage")
+                self.object_format = output.decode("ascii")
+                common = self._run("rev-parse", "--path-format=absolute", "--git-common-dir", check=False)
+                if common.returncode or common.stdout.startswith(b"--path-format="):
+                    common = self._run("rev-parse", "--git-common-dir")
+                raw_path = common.stdout.removesuffix(b"\n")
             if not raw_path or b"\0" in raw_path:
                 raise GitObjectError("invalid_repository", "Missing Git common directory")
             common_path = Path(os.fsdecode(raw_path))

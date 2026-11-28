@@ -6,7 +6,9 @@ a transport. Delegates directly to ``gita.api`` without CLI arg-parsing.
 
 from __future__ import annotations
 
+from collections import OrderedDict
 import json
+import threading
 from typing import Any, Callable
 
 from .. import api
@@ -28,13 +30,42 @@ from ..index.query import QueryError
 from ..index.store import IndexStoreError
 from ..revisions import diff_revisions
 from ..telemetry import record, timed
-from ..vcs.git import GitError, GitObjectError, Repo
+from ..vcs.git import GitError, GitObjectError, Repo, is_pseudo_rev
 
 DEFAULT_BASE = "HEAD^"
 DEFAULT_HEAD = "HEAD"
 DEFAULT_BUDGET = ANSWER_BUDGET
 
 _MAX_SUGGESTIONS = 5
+_CHANGESET_CACHE_MAX = 32
+_PATCH_CACHE_MAX = 128
+
+_CACHE_LOCK = threading.RLock()
+_CHANGESET_CACHE: OrderedDict[tuple[str, str, str, bool], Any] = OrderedDict()
+_PATCH_CACHE: OrderedDict[tuple[str, str, str, str], str] = OrderedDict()
+
+
+def clear_caches() -> None:
+    """Clear in-process immutable diff and patch caches."""
+    with _CACHE_LOCK:
+        _CHANGESET_CACHE.clear()
+        _PATCH_CACHE.clear()
+
+
+def _cache_get(cache: OrderedDict, key: tuple) -> Any:
+    with _CACHE_LOCK:
+        value = cache.get(key)
+        if value is not None:
+            cache.move_to_end(key)
+        return value
+
+
+def _cache_put(cache: OrderedDict, key: tuple, value: Any, maxsize: int) -> None:
+    with _CACHE_LOCK:
+        cache[key] = value
+        cache.move_to_end(key)
+        while len(cache) > maxsize:
+            cache.popitem(last=False)
 
 
 def _guard(fn: Callable[..., dict]) -> Callable[..., dict]:
@@ -68,14 +99,75 @@ def _guard(fn: Callable[..., dict]) -> Callable[..., dict]:
     return wrapper
 
 
-def _open(repo_path: str, *revs: str | None) -> Repo:
+def _open(repo_path: str, *revs: str | None) -> tuple[Repo, list[str | None]]:
     repo = Repo(repo_path)
-    for rev in revs:
+    resolved: list[str | None] = [None] * len(revs)
+    to_resolve: list[tuple[int, str]] = []
+    for idx, rev in enumerate(revs):
         if rev is None or rev == "":
             continue
-        if not repo.resolve(rev):
+        if is_pseudo_rev(rev):
+            resolved[idx] = rev
+            continue
+        to_resolve.append((idx, rev))
+
+    if len(to_resolve) > 1:
+        args = ["rev-parse"]
+        for _, rev in to_resolve:
+            args.extend(["--verify", f"{rev}^{{commit}}"])
+        raw = repo.text(*args, check=False).strip()
+        lines = raw.splitlines() if raw else []
+        if len(lines) == len(to_resolve) and all(lines):
+            for (idx, _), sha in zip(to_resolve, lines):
+                resolved[idx] = sha
+            return repo, resolved
+
+    for idx, rev in to_resolve:
+        sha = repo.resolve(rev)
+        if not sha:
             raise GitError(f"unknown revision '{rev}' in {repo_path}")
-    return repo
+        resolved[idx] = sha
+    return repo, resolved
+
+
+def _cached_diff_revisions(
+    repository: Repo,
+    base: str,
+    head: str | None,
+    base_sha: str | None,
+    head_sha: str | None,
+    *,
+    collapse_files: bool = True,
+):
+    if base_sha and head_sha and not is_pseudo_rev(head):
+        key = (str(repository.root), base_sha, head_sha, collapse_files)
+        cached = _cache_get(_CHANGESET_CACHE, key)
+        if cached is not None:
+            return cached
+        changeset = diff_revisions(repository, base_sha, head_sha, collapse_files=collapse_files)
+        _cache_put(_CHANGESET_CACHE, key, changeset, _CHANGESET_CACHE_MAX)
+        return changeset
+    return diff_revisions(repository, base, head, collapse_files=collapse_files)
+
+
+def _cached_entity_diff(
+    repository: Repo,
+    base: str,
+    head: str | None,
+    base_sha: str | None,
+    head_sha: str | None,
+    target: str,
+) -> str:
+    if base_sha and head_sha and not is_pseudo_rev(head):
+        key = (str(repository.root), base_sha, head_sha, target)
+        cached = _cache_get(_PATCH_CACHE, key)
+        if cached is not None:
+            return cached
+        patch = entity_diff(repository, base_sha, head_sha, target)
+        if patch:
+            _cache_put(_PATCH_CACHE, key, patch, _PATCH_CACHE_MAX)
+        return patch
+    return entity_diff(repository, base, head, target)
 
 
 def _suggestions(changeset, omitted: list[str] | None = None) -> list[dict[str, str]]:
@@ -129,8 +221,8 @@ def diff_tool(repo: str, base: str = DEFAULT_BASE, head: str | None = DEFAULT_HE
                 if payload.get("truncated") else []
             )
         return payload
-    repository = _open(repo, base, head)
-    changeset = diff_revisions(repository, base, head)
+    repository, (base_sha, head_sha) = _open(repo, base, head)
+    changeset = _cached_diff_revisions(repository, base, head, base_sha, head_sha)
     selected = focus(changeset, filter, interface_only)
     parsed = Intent.parse(intent)
     all_material = changeset.material()
@@ -196,8 +288,10 @@ def expand_tool(repo: str, entity: str, base: str = DEFAULT_BASE,
                 budget: int = DEFAULT_BUDGET,
                 intent: str = "") -> dict[str, Any]:
     """Descendants of a rolled-up container or changed entities in a file."""
-    repository = _open(repo, base, head)
-    changeset = diff_revisions(repository, base, head, collapse_files=False)
+    repository, (base_sha, head_sha) = _open(repo, base, head)
+    changeset = _cached_diff_revisions(
+        repository, base, head, base_sha, head_sha, collapse_files=False,
+    )
     target = normalize_entity_query(entity) or entity
     matched = expand_matches(changeset, target)
     if not matched:
@@ -236,11 +330,27 @@ def expand_tool(repo: str, entity: str, base: str = DEFAULT_BASE,
 def show_tool(repo: str, entity: str, base: str = DEFAULT_BASE,
               head: str | None = DEFAULT_HEAD) -> dict[str, Any]:
     """L2: the exact hunks for one entity (or file path). The expensive layer."""
-    repository = _open(repo, base, head)
+    repository, (base_sha, head_sha) = _open(repo, base, head)
     target = normalize_entity_query(entity) or entity
-    patch = entity_diff(repository, base, head, target)
+    # Bare symbol names (no path separator or ::) resolve immediately from a
+    # cached ChangeSet without failing a wasted entity_diff first.
+    if ("::" not in target and "/" not in target and "\\" not in target
+            and base_sha and head_sha and not is_pseudo_rev(head)):
+        cached_cs = _cache_get(
+            _CHANGESET_CACHE, (str(repository.root), base_sha, head_sha, True),
+        )
+        if cached_cs is not None:
+            ids = [c.entity.id for c in cached_cs.material()]
+            try:
+                resolved = resolve_entity(ids, entity)
+            except Ambiguous as error:
+                return {"error": "ambiguous", "entity": entity, "matches": error.matches}
+            if resolved:
+                target = resolved
+
+    patch = _cached_entity_diff(repository, base, head, base_sha, head_sha, target)
     if not patch:
-        changeset = diff_revisions(repository, base, head)
+        changeset = _cached_diff_revisions(repository, base, head, base_sha, head_sha)
         material = changeset.material()
         ids = [c.entity.id for c in material]
         try:
@@ -249,7 +359,7 @@ def show_tool(repo: str, entity: str, base: str = DEFAULT_BASE,
             return {"error": "ambiguous", "entity": entity, "matches": error.matches}
         if resolved:
             target = resolved
-            patch = entity_diff(repository, base, head, target)
+            patch = _cached_entity_diff(repository, base, head, base_sha, head_sha, target)
         if not patch:
             changed_files = sorted({c.entity.path for c in material})
             return {
@@ -298,16 +408,26 @@ def id_tool(repo: str, entity: str, scope: str | None = None,
 
 
 @_guard
-def entity_tool(repo: str, entity: str, scope: str | None = None,
-                generation: str | None = None, at: str | None = None,
-                historical: bool = False, include_source: bool = True,
-                limit: int = 20, budget: int = DEFAULT_BUDGET,
+def entity_tool(repo: str, entity: str | None = None, *, path: str | None = None,
+                scope: str | None = None, generation: str | None = None,
+                at: str | None = None, historical: bool = False,
+                include_source: bool = True, limit: int = 20,
+                cursor: str | None = None, budget: int = DEFAULT_BUDGET,
                 provenance: bool = False) -> dict[str, Any]:
-    """One-shot lookup: identity, lifecycle state, occurrence, and exact committed source.
+    """One-shot entity lookup (identity, state, location, source) or file outline.
 
-    Accepts a bare name, ``path::name`` locator, ``eid1_``/``oeid1_`` prefix, or
-    short ``occ1_`` occurrence prefix. Ambiguity returns candidates without guessing.
+    Pass ``entity`` (bare name, ``path::name`` locator, ``eid1_``/``oeid1_``
+    prefix, or short ``occ1_`` prefix) to inspect one entity, or pass ``path``
+    to list all indexed entities in a repository-relative file.
     """
+    if bool(entity) == bool(path):
+        raise ValueError("pass either entity or path, not both")
+    if path is not None:
+        return api.entities(
+            repo, path, at=at, scope=scope or "default", generation=generation,
+            limit=limit, cursor=cursor, budget=budget, provenance=provenance,
+        )
+    assert entity is not None
     return api.entity(
         repo, entity, scope=scope, generation=generation, at=at,
         historical=historical, include_source=include_source, limit=limit,
@@ -458,17 +578,21 @@ def context_tool(repo: str, entity: str, scope: str | None = None,
     )
 
 
-TOOLS = {
+SERVER_TOOLS = {
     "gita_diff": diff_tool,
-    "gita_expand": expand_tool,
     "gita_show": show_tool,
+    "gita_context": context_tool,
+    "gita_impact": impact_tool,
+    "gita_related": related_tool,
+    "gita_entity": entity_tool,
+}
+
+TOOLS = {
+    **SERVER_TOOLS,
+    "gita_expand": expand_tool,
     "gita_history": history_tool,
     "gita_id": id_tool,
-    "gita_entity": entity_tool,
-    "gita_context": context_tool,
     "gita_hotspots": hotspots_tool,
-    "gita_related": related_tool,
-    "gita_impact": impact_tool,
     "gita_index": index_tool,
     "gita_state": state_tool,
     "gita_source": source_tool,

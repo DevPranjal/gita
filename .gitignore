@@ -20,6 +20,12 @@ node_modules/
 *.jsonl
 spikes/*/corpus/
 evals/runs/
+evals/phase_a/figures/
+evals/phase_a/dashboard.html
+evals/phase_a/results.json
+evals/phase_a_smart_slim/
+evals/phase_b/
+evals/phase_b_smart_slim/
 .DS_Store
 Thumbs.db
 .vscode/

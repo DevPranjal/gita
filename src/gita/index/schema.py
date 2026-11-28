@@ -4,23 +4,23 @@ from __future__ import annotations
 
 
 COLUMNS = {
-    "interpretation": "id category fingerprint canonical_payload",
-    "commit_object": "object_format digest tree_format tree_digest parents_json message canonical_payload",
-    "context": "id canonical_payload anchor_format anchor_digest boundary parse_id match_id",
+    "interpretation": "id category fingerprint manifest_json",
+    "commit_object": "object_format digest tree_format tree_digest parents_json message",
+    "context": "id anchor_format anchor_digest boundary parents_json parse_id match_id limits_json",
     "scope": "id name published_generation_id",
     "generation": "id scope_id context_id tip_format tip_digest predecessor state",
     "generation_ancestor": "generation_id ancestor_id depth",
     "membership": "generation_id sequence commit_format commit_digest parent_format parent_digest",
-    "lineage": "id canonical_payload context_id commit_format commit_digest occurrence_id reason",
-    "binding_set": "id canonical_payload parse_id",
+    "lineage": "id context_id commit_format commit_digest occurrence_id reason evidence_digest",
+    "binding_set": "id parse_id",
     "binding": "binding_set_id definition_id eid",
     "file_state": "id generation_id path from_seq to_seq status blob_format blob_digest object_type mode parse_id binding_set_id",
     "file_state_close": "generation_id file_state_id to_seq",
     "frontier": "generation_id path file_state_id",
-    "occurrence": "id canonical_payload commit_format commit_digest path blob_format blob_digest object_type mode definition_id",
-    "lineage_link": "id canonical_payload context_id parent_format parent_digest commit_format commit_digest source destination status method reason",
+    "occurrence": "id commit_format commit_digest path blob_format blob_digest object_type mode definition_id",
+    "lineage_link": "id context_id parent_format parent_digest commit_format commit_digest source destination status method reason evidence_json",
     "generation_link": "generation_id link_id",
-    "event": "id canonical_payload context_id eid parent_format parent_digest commit_format commit_digest source destination flags_json material decision_id",
+    "event": "id context_id eid parent_format parent_digest commit_format commit_digest source destination flags_json material decision_id",
     "generation_event": "generation_id sequence event_id",
     "departure": "generation_id sequence eid occurrence_id status reason",
     "coverage": "id generation_id sequence path category reason omitted count_known",
@@ -38,7 +38,6 @@ def _oid(prefix: str, *, optional: bool = False) -> str:
                 AND length({prefix}_digest) = CASE {prefix}_format WHEN 'sha1' THEN 20 ELSE 32 END))"""
 
 
-_PAYLOAD = "canonical_payload BLOB NOT NULL CHECK(typeof(canonical_payload) = 'blob')"
 _PATH = "path BLOB NOT NULL CHECK(typeof(path) = 'blob' AND length(path) > 0 AND instr(path, x'00') = 0)"
 
 SCHEMA = (
@@ -46,7 +45,7 @@ SCHEMA = (
         id TEXT PRIMARY KEY NOT NULL,
         category TEXT NOT NULL CHECK(category IN ('parse', 'match')),
         fingerprint BLOB NOT NULL CHECK(typeof(fingerprint) = 'blob' AND length(fingerprint) = 32),
-        canonical_payload BLOB NOT NULL CHECK(typeof(canonical_payload) = 'blob'),
+        manifest_json TEXT NOT NULL CHECK(typeof(manifest_json) = 'text'),
         UNIQUE(category, fingerprint)
     )""",
     """CREATE TABLE commit_object (
@@ -57,15 +56,16 @@ SCHEMA = (
         tree_digest BLOB NOT NULL CHECK(typeof(tree_digest) = 'blob' AND length(tree_digest) = length(digest)),
         parents_json TEXT NOT NULL,
         message BLOB NOT NULL CHECK(typeof(message) = 'blob'),
-        canonical_payload BLOB NOT NULL CHECK(typeof(canonical_payload) = 'blob'),
         PRIMARY KEY(object_format, digest)
     )""",
-    f"""CREATE TABLE context (
-        id TEXT PRIMARY KEY NOT NULL, {_PAYLOAD},
+    """CREATE TABLE context (
+        id TEXT PRIMARY KEY NOT NULL,
         anchor_format TEXT NOT NULL, anchor_digest BLOB NOT NULL,
         boundary TEXT NOT NULL CHECK(boundary IN ('root', 'bounded', 'shallow', 'missing_parent')),
+        parents_json TEXT NOT NULL CHECK(typeof(parents_json) = 'text'),
         parse_id TEXT NOT NULL REFERENCES interpretation(id),
         match_id TEXT NOT NULL REFERENCES interpretation(id),
+        limits_json TEXT NOT NULL CHECK(typeof(limits_json) = 'text'),
         FOREIGN KEY(anchor_format, anchor_digest) REFERENCES commit_object(object_format, digest)
     )""",
     """CREATE TABLE scope (
@@ -100,7 +100,7 @@ SCHEMA = (
         CHECK(parent_format IS NULL OR parent_format = commit_format)
     )""",
     f"""CREATE TABLE occurrence (
-        id TEXT PRIMARY KEY NOT NULL, {_PAYLOAD},
+        id TEXT PRIMARY KEY NOT NULL,
         commit_format TEXT NOT NULL, commit_digest BLOB NOT NULL,
         {_PATH},
         blob_format TEXT NOT NULL, blob_digest BLOB NOT NULL,
@@ -110,16 +110,16 @@ SCHEMA = (
         FOREIGN KEY(commit_format, commit_digest) REFERENCES commit_object(object_format, digest),
         CHECK(blob_format = commit_format AND typeof(blob_digest) = 'blob' AND length(blob_digest) = length(commit_digest))
     )""",
-    f"""CREATE TABLE lineage (
-        id TEXT PRIMARY KEY NOT NULL, {_PAYLOAD},
+    """CREATE TABLE lineage (
+        id TEXT PRIMARY KEY NOT NULL,
         context_id TEXT NOT NULL REFERENCES context(id),
         commit_format TEXT NOT NULL, commit_digest BLOB NOT NULL,
         occurrence_id TEXT NOT NULL REFERENCES occurrence(id), reason TEXT NOT NULL,
+        evidence_digest BLOB CHECK(evidence_digest IS NULL OR (typeof(evidence_digest) = 'blob' AND length(evidence_digest) = 32)),
         FOREIGN KEY(commit_format, commit_digest) REFERENCES commit_object(object_format, digest)
     )""",
     """CREATE TABLE binding_set (
         id TEXT PRIMARY KEY NOT NULL,
-        canonical_payload BLOB NOT NULL CHECK(typeof(canonical_payload) = 'blob'),
         parse_id TEXT NOT NULL REFERENCES parse_result(id)
     )""",
     """CREATE TABLE binding (
@@ -164,14 +164,15 @@ SCHEMA = (
         PRIMARY KEY(generation_id, path),
         FOREIGN KEY(generation_id, path, file_state_id) REFERENCES file_state(generation_id, path, id)
     )""",
-    f"""CREATE TABLE lineage_link (
-        id TEXT PRIMARY KEY NOT NULL, {_PAYLOAD},
+    """CREATE TABLE lineage_link (
+        id TEXT PRIMARY KEY NOT NULL,
         context_id TEXT NOT NULL REFERENCES context(id),
         parent_format TEXT NOT NULL, parent_digest BLOB NOT NULL,
         commit_format TEXT NOT NULL, commit_digest BLOB NOT NULL,
         source TEXT NOT NULL REFERENCES occurrence(id), destination TEXT NOT NULL REFERENCES occurrence(id),
         status TEXT NOT NULL CHECK(status IN ('accepted', 'candidate', 'rejected', 'ambiguous')),
         method TEXT NOT NULL, reason TEXT NOT NULL,
+        evidence_json TEXT NOT NULL CHECK(typeof(evidence_json) = 'text'),
         FOREIGN KEY(parent_format, parent_digest) REFERENCES commit_object(object_format, digest),
         FOREIGN KEY(commit_format, commit_digest) REFERENCES commit_object(object_format, digest),
         CHECK(parent_format = commit_format), CHECK(status != 'accepted' OR method != 'similarity')
@@ -180,8 +181,8 @@ SCHEMA = (
         generation_id TEXT NOT NULL REFERENCES generation(id), link_id TEXT NOT NULL REFERENCES lineage_link(id),
         PRIMARY KEY(generation_id, link_id)
     )""",
-    f"""CREATE TABLE event (
-        id TEXT PRIMARY KEY NOT NULL, {_PAYLOAD},
+    """CREATE TABLE event (
+        id TEXT PRIMARY KEY NOT NULL,
         context_id TEXT NOT NULL REFERENCES context(id), eid TEXT NOT NULL REFERENCES lineage(id),
         parent_format TEXT, parent_digest BLOB,
         commit_format TEXT NOT NULL, commit_digest BLOB NOT NULL,

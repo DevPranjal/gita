@@ -1,86 +1,114 @@
 # gita
 
-Entity-level Git intelligence for developers and coding agents.
+`gita` reads Git repositories as named code entities instead of raw text lines. It parses source files with tree-sitter, tracks functions, classes, methods, and config sections across commits, and answers questions about changes, lineage, churn, and co-change within a fixed token budget. Git remains the source of truth; `gita` never mutates branches, commits, or working-tree files.
 
-Git tracks files and lines. `gita` parses commits with Tree-sitter and builds a local SQLite index of functions, classes, methods, and sections. You get noise-free structural diffs, history that follows renames across files, co-change and blast-radius queries, hotspot detection, and one-shot context packs fitted to a token budget.
+## What gita does
 
-[Read the documentation](https://devpranjal.github.io/gita/)
+`gita` provides two complementary engines from one CLI, 6 compact plain-text MCP tools, a Python SDK, and a local loopback web viewer:
 
-## Install
+- Structural diffs on demand (`gita diff`, `gita show`, `gita expand`) compare two revisions or your working tree, filter out formatting and comment noise, roll up large containers and test files, and cap output with exact `tiktoken` counts (default 2,000 tokens).
+- A local committed entity index (`gita index`, stored in `.git/gita/index.sqlite` under Schema v4) tracks entities under content-addressed identities (`eid1_...`) across renames and file moves. Queries over that index power rename-aware history (`gita history --indexed`), cross-language co-change (`gita related`), missed-edit detection (`gita impact`), churn and oscillation leaderboards (`gita hotspots`), and one-shot pre-edit briefings (`gita context`).
+
+## Install and quickstart
+
+Requires Python 3.11+ and `git` on `PATH`. No LLM, cloud service, or API key is required.
 
 ```bash
-git clone https://github.com/DevPranjal/gita.git
-cd gita
-pip install -e .
+pip install -e ".[mcp]"
 ```
 
-Requires Python 3.11+ and Git. Tree-sitter grammars download on first use.
-
-## Quick tour
+Run inside any Git repository:
 
 ```bash
-# Structural diff of uncommitted work (no index required)
+# 1. Inspect uncommitted work or a PR branch as named entities
 gita diff
+gita diff main...HEAD --interface-only
+gita show MyFunction
 
-# Build the local SQLite entity index inside .git/gita/index.sqlite
+# 2. Build the local entity index (optional Git hooks keep it updated automatically)
 gita index
+gita index --install-hook
 
-# One-shot pre-edit briefing for an entity (source, history, coupled peers, live edits)
-gita context rollup_lines
-
-# Entities that historically change with a symbol, plus supporting commits
-gita related rollup_lines
-
-# Blast radius for uncommitted edits or a branch range
-gita impact
-gita impact main HEAD
-
-# Most frequently changed and oscillating entities
+# 3. Orientation, risk, and co-change queries
 gita hotspots --limit 10
-
-# Visual browser UI
-python -m gita.web
+gita context MyFunction
+gita related MyFunction
+gita impact
+gita history MyFunction --indexed
 ```
 
-## Connect to an AI agent (MCP)
+## Questions and tools
 
-Start the local MCP server with `gita serve` (stdio transport) and add it to VS Code, Claude Desktop, or Cursor:
+| Question | CLI | MCP tool |
+| --- | --- | --- |
+| What changed between two revisions or in the working tree? | `gita diff [A] [B]` | `gita_diff` |
+| What exact code hunks changed in one entity or file? | `gita show <name> A B` | `gita_show` |
+| Give me a complete pre-edit briefing in one call | `gita context <name>` | `gita_context` |
+| Did my uncommitted edits or PR miss a historically coupled entity? | `gita impact [A] [B]` | `gita_impact` |
+| Which other entities and tests historically change alongside this one? | `gita related <name>` | `gita_related` |
+| Look up one entity's numbered source or list all symbols in a file | `gita entity <name>` | `gita_entity` |
+| Which children changed inside a rolled-up class or file? | `gita expand <name> A B` | `gita_show` |
+| Which entities have the highest churn, signature breaks, or oscillations? | `gita hotspots` | CLI / `gita.api` |
+| How did this entity evolve across edits, renames, and moves? | `gita history <name> --indexed` | CLI / `gita.api` |
+| Inspect status, verify integrity, build/update, or garbage-collect | `gita index [--status\|--verify\|--gc]` | CLI / `gita.api` |
 
-```json
-{
-  "mcpServers": {
-    "gita": {
-      "command": "gita",
-      "args": ["serve"]
-    }
-  }
-}
+## MCP server for coding agents
+
+Start the `stdio` MCP server with `gita serve` (or point VS Code `.vscode/mcp.json`, Claude Code `.mcp.json`, or Codex to `gita serve`). All 6 MCP tools are strictly read-only, format output as compact plain text with 1-based head line numbers, reuse an in-memory cache for immutable commit-to-commit diff ranges, and refuse to guess on ambiguous names. Note that MCP `gita_diff` defaults to `HEAD^..HEAD`; pass `base="HEAD", head=null` to inspect uncommitted working-tree changes.
+
+## Local web explorer
+
+Browse an indexed repository in a read-only loopback web viewer (`http://127.0.0.1:7357`):
+
+```bash
+# Inspect your own indexed repository
+python -m gita.web --repo . --scope default
+
+# Or scaffold and open the built-in 18-commit sample repository
+python -m gita.web --create-demo
 ```
 
-The server exposes 14 tools, including `gita_diff`, `gita_show`, `gita_context`, `gita_related`, `gita_impact`, `gita_hotspots`, and `gita_history`.
+## Documentation
 
-## What gita does and does not do
+The full Sphinx documentation lives under [docs/](docs/index.md):
+
+- [Getting started](docs/getting-started/installation.md): installation, five-minute quickstart, and MCP client setup.
+- [Guides](docs/guides/structural-diffs.md): structural diffs, indexed history, co-change and impact, context packs and hotspots, and the web explorer.
+- [Engineering internals](docs/engineering/why-gita.md): why `gita` exists, two-engine architecture, the indexing loop and strict matching cascade, Schema v4 delta storage and verification, and co-change/budget algorithms with real code walkthroughs.
+- [Benchmarks](docs/benchmarks.md): live 35-task AI agent benchmark and six-repository deterministic benchmark with charts and tables.
+- [Reference](docs/reference/cli.md): CLI flags, all 6 MCP tools, the Python API, and response/error contracts.
+
+Build the HTML documentation site locally:
+
+```bash
+pip install -e ".[docs]"
+sphinx-build -W -b html docs docs/_build/html
+```
+
+## Boundaries
 
 - `gita` never modifies Git history, branches, or working-tree files.
-- `gita related` and `gita impact` report historical co-change probabilities with commit hashes. They are not a static call graph and do not prove runtime safety.
-- Supported languages: Python, JavaScript, TypeScript, TSX, C#, C++, Go, Rust, Markdown, JSON, YAML, and TOML. Lockfiles and unsupported files are reported explicitly in coverage metadata.
-- The local index lives in `<git-common-dir>/gita/index.sqlite` and is verified read-only with `gita index --verify`.
+- Co-change (`gita related`) and impact (`gita impact`) report historical co-change probabilities and supporting commit hashes mined from the entity event log. They are not a static call graph and do not prove runtime safety.
+- Indexed history covers first-parent scope with deterministic merge side-parent attribution. Queries disclose partial coverage, excluded lockfiles, and parse gaps explicitly instead of treating missing records as proof of absence.
+- Indexed adapters cover Python, JavaScript, TypeScript/TSX, C#, C++, Go, Rust, Markdown, JSON, YAML, and TOML. SQL, `.c`, and CUDA are not indexed; coverage records unsupported files and extraction gaps explicitly.
+- C# and C++ parsing is structural: there is no compiler, macro expansion, or semantic declaration linking. `.h` files use the C++ grammar, and syntax errors mark a file's indexed coverage as unknown.
+- The index lives at `<git-common-dir>/gita/index.sqlite` and is shared across linked worktrees using named scopes. Schema v4 is required; incompatible schemas are preserved intact until you run `gita index --rebuild`.
 
-## Evaluation highlights
+## Benchmark highlights
 
-In a controlled GPT-5.6 Sol code-review study covering 135 paired pull-request reviews across 46 repositories (same review prompt with and without `gita`):
+We evaluated `gita` against raw `git` tools across 35 live AI coding tasks (Copilot SDK / `gpt-6.1-sol`, blinded `claude-sonnet-5` ReviewBench judge) and six public repositories spanning Python, TypeScript, Rust, Go, and C#. Full tables and charts live in [docs/benchmarks.md](docs/benchmarks.md).
 
-| Metric | Git baseline | Git + gita | Change |
-| --- | ---: | ---: | --- |
-| Reported AI credits per review | 35.94 | 27.64 | 23.1% lower |
-| Serialized tool-output tokens per review | 43,144 | 35,063 | 18.7% lower |
-| Model input tokens per review | 163,235 | 150,922 | 7.5% lower point estimate |
-| Tool calls per review | 34.7 | 33.3 | 4.0% fewer |
-| `gita` tool invocation | Not available | 135/135 reviews | 100% |
+| Metric | `git` baseline | `gita` | Change |
+| --- | ---: | ---: | ---: |
+| ReviewBench real bugs caught (15 PRs, 195 golden bugs) | 29 | 34 | +17.2% |
+| ReviewBench false alarms | 17 | 13 | -23.5% |
+| ReviewBench micro precision / F1 | 59.5% / 23.8% | 70.5% / 28.0% | +11.0 pts / +4.2 pts |
+| SWE-bench source file F1 (20 tasks) | 71.0% | 73.3% | +2.3 pts |
+| Cache-adjusted token cost (all 35 tasks) | 1,125k | 983k | -12.7% (-21.8% SWE-bench, -4.8% ReviewBench) |
+| Tool output tokens returned to agent | 648k | 509k | -21.4% (`read_file` -54%, raw `git_diff` -100% on PRs) |
+| New context written into prompt cache | 741k | 571k | -22.9% |
 
-Reported-credit savings had a 95% confidence interval of 18.0% to 27.1% lower in that environment. Credits depend on prompt caching, and the input-token interval includes zero change.
+Across the six public open-source repositories (834 commits, 109,124 symbols, 151,672 events): 6 of 6 repositories pass full byte-match integrity verification with zero errors, 1-call `gita context` cuts pre-edit tokens by 97.1% (median 235 to 516 tokens), `gita diff` cuts total diff tokens by 88.7%, `gita + grep` catches 94 related files in the top 10 where `git grep` returned zero matches, and `gita history` preserves 76 of 76 cross-file moves (100%) versus 1 of 76 (1.3%) for `git log -L`.
 
-[Documentation](https://devpranjal.github.io/gita/) |
-[Evaluation results](evals/RESULTS.md) |
-[Changelog](CHANGELOG.md) |
+[Benchmarks](docs/benchmarks.md) |
 [License](LICENSE)

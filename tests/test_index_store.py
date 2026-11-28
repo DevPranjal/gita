@@ -803,13 +803,13 @@ def writable_index(tmp_path, store_api):
 
 def test_f1_create_initializes_minimum_schema_and_connection_pragmas(writable_index, store_api):
     connection = writable_index.connection
-    assert store_api.SCHEMA_VERSION == 3
+    assert store_api.SCHEMA_VERSION == 4
     assert connection.isolation_level is None
     assert not connection.in_transaction
     assert connection.execute("PRAGMA user_version").fetchone()[0] == store_api.SCHEMA_VERSION
     metadata = dict(connection.execute("SELECT key, value FROM metadata"))
     assert metadata["schema_version"] == str(store_api.SCHEMA_VERSION)
-    assert metadata["cache_format"] == "generation-cache-v3"
+    assert metadata["cache_format"] == "generation-cache-v4"
     assert connection.execute("PRAGMA application_id").fetchone()[0] == 0x47495441
     assert connection.execute("PRAGMA foreign_keys").fetchone()[0] == 1
     assert connection.execute("PRAGMA journal_mode").fetchone()[0].lower() == "wal"
@@ -1354,8 +1354,8 @@ def test_f1_read_rejects_parse_language_mismatch_with_consistent_payload(
     with writable_index.transaction():
         writable_index.put_parse(result, versions)
         writable_index.connection.execute(
-            "UPDATE parse_result SET language = ?, canonical_payload = ? WHERE id = ?",
-            (changed.language, compress_payload(canonical_encode("par1", changed.fields())), result.id),
+            "UPDATE parse_result SET language = ? WHERE id = ?",
+            (changed.language, result.id),
         )
     assert tuple(writable_index.get_version(version.id) for version in versions) == versions
     with pytest.raises(store_api.IndexStoreError) as caught:
@@ -2213,11 +2213,10 @@ class TestGenerationStore:
                     ("lineage_link", graph["links"]), ("event", graph["births"] + graph["changes"]),
                 ):
                     for item in records_to_check:
-                        payload = reader.connection.execute(
-                            f'SELECT canonical_payload FROM "{table}" WHERE id = ?', (item.id,),
-                        ).fetchone()[0]
-                        assert payload[:4] == b"GZ1\x00"
-                        assert decompress_payload(payload) == canonical_encode(item.id.split("_")[0], item.fields())
+                        row = reader.connection.execute(
+                            f'SELECT id FROM "{table}" WHERE id = ?', (item.id,),
+                        ).fetchone()
+                        assert row is not None and row[0] == item.id
                 assert reader.check_integrity() == ()
 
     def test_interpretations_and_contexts_are_registered_and_collision_checked(
@@ -2323,10 +2322,11 @@ class TestGenerationStore:
             expected = content_id("bnd1", (parse_id, tuple(sorted(pairs))))
             assert store.put_binding_set(parse_id, pairs) == expected
             assert store.put_binding_set(parse_id, tuple(reversed(pairs))) == expected
-            payload = store.connection.execute(
-                "SELECT canonical_payload FROM binding_set WHERE id = ?", (expected,),
-            ).fetchone()[0]
-            assert decompress_payload(payload) == canonical_encode("bnd1", (parse_id, tuple(sorted(pairs))))
+            stored_pairs = tuple(tuple(row) for row in store.connection.execute(
+                "SELECT definition_id, eid FROM binding WHERE binding_set_id = ? ORDER BY definition_id, eid",
+                (expected,),
+            ))
+            assert stored_pairs == tuple(sorted(pairs))
             for invalid in (
                 (), pairs[:1], pairs + pairs[:1],
                 ((pairs[0][0], pairs[0][1]), (pairs[1][0], pairs[0][1])),

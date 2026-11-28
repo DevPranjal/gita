@@ -368,24 +368,30 @@ class _GenerationVerifier:
                       table="context", record_id=record["context_id"])
             return "fail"
         try:
-            raw, fields = decode_stored_fields(ctx_row["canonical_payload"], "ctx1")
+            parse_interp = self._conn.execute(
+                "SELECT fingerprint FROM interpretation WHERE id = ?", (ctx_row["parse_id"],),
+            ).fetchone()
+            match_interp = self._conn.execute(
+                "SELECT fingerprint FROM interpretation WHERE id = ?", (ctx_row["match_id"],),
+            ).fetchone()
+            if parse_interp is None or match_interp is None:
+                raise ValueError("context references missing interpretation")
+            parents = tuple(GitOid(*p) for p in _load(ctx_row["parents_json"]))
+            limits = _load(ctx_row["limits_json"])
             context = IdentityContext(
-                GitOid(*fields[0]), fields[1],
-                tuple(GitOid(*p) for p in fields[2]), *fields[3:],
+                _row_oid(ctx_row, "anchor"),
+                ctx_row["boundary"],
+                parents,
+                parse_interp["fingerprint"],
+                match_interp["fingerprint"],
+                limits,
             )
             if context.id != ctx_row["id"]:
-                raise ValueError("context id disagrees with canonical fields")
-            if canonical_encode("ctx1", context.fields()) != raw:
-                raise ValueError("context canonical_payload disagrees with fields")
+                raise ValueError("context id disagrees with columns")
             expected_parse_id = "parse_" + context.parse_fingerprint.hex()
             expected_match_id = "match_" + context.match_fingerprint.hex()
-            if (
-                _row_oid(ctx_row, "anchor") != context.anchor
-                or ctx_row["boundary"] != context.boundary
-                or ctx_row["parse_id"] != expected_parse_id
-                or ctx_row["match_id"] != expected_match_id
-            ):
-                raise ValueError("context columns disagree with canonical fields")
+            if ctx_row["parse_id"] != expected_parse_id or ctx_row["match_id"] != expected_match_id:
+                raise ValueError("context interpretation IDs disagree with fingerprints")
             self._context = context
         except (IndexContractError, ValueError, TypeError, KeyError, IndexError) as error:
             self._add("canonical_records", "verification_failed", f"Invalid context record: {error}",
@@ -406,22 +412,15 @@ class _GenerationVerifier:
                 continue
             self._counts["interpretations"] += 1
             try:
-                raw, fields = decode_stored_fields(row["canonical_payload"], "evd1")
-                if len(fields) != 3:
-                    raise ValueError("unexpected interpretation field count")
-                category, fingerprint, manifest = fields
+                category = row["category"]
+                fingerprint = row["fingerprint"]
+                manifest = _load(row["manifest_json"])
                 if category not in ("parse", "match"):
                     raise ValueError("unknown interpretation category")
                 _named_pairs(manifest)
                 expected_id = f"{category}_{fingerprint.hex()}"
-                if (
-                    expected_id != row["id"]
-                    or category != row["category"]
-                    or fingerprint != row["fingerprint"]
-                ):
-                    raise ValueError("interpretation id/columns disagree with fields")
-                if canonical_encode("evd1", fields) != raw:
-                    raise ValueError("interpretation canonical_payload disagrees with fields")
+                if expected_id != row["id"]:
+                    raise ValueError("interpretation id disagrees with category and fingerprint")
             except (IndexContractError, ValueError, TypeError, KeyError, IndexError) as error:
                 self._add("canonical_records", "verification_failed",
                           f"Invalid interpretation record: {error}",
@@ -461,13 +460,6 @@ class _GenerationVerifier:
                     raise ValueError("commit message must be bytes")
                 if commit_oid in parents:
                     raise ValueError("commit cannot parent itself")
-                expected_payload = canonical_encode(
-                    "evd1",
-                    (commit_oid.fields(), tree_oid.fields(),
-                     tuple(p.fields() for p in parents), message),
-                )
-                if expected_payload != decompress_payload(row["canonical_payload"]):
-                    raise ValueError("commit_object canonical_payload disagrees with columns")
                 self._commits[(fmt, digest)] = (tree_oid, parents, message)
             except (IndexContractError, ValueError, TypeError, KeyError, IndexError) as error:
                 self._add("canonical_records", "verification_failed",
@@ -516,9 +508,6 @@ class _GenerationVerifier:
                 continue
             self._counts["parse_results"] += 1
             try:
-                raw, fields = decode_stored_fields(row["canonical_payload"], "par1")
-                if len(fields) != 8:
-                    raise ValueError("invalid parse_result field count")
                 definitions: list[EntityDefinition] = []
                 def_rows = defs_by_parse.get(parse_id, [])
                 for ordinal, def_row in enumerate(def_rows):
@@ -551,29 +540,18 @@ class _GenerationVerifier:
                     if (
                         ver_kind != definition.kind
                         or ver_parse_fp != row["parse_fp"]
-                        or ver_language != fields[3]
+                        or ver_language != row["language"]
                     ):
                         raise ValueError(f"definition {def_row['id']} version metadata disagrees")
                     definitions.append(definition)
+                diagnostics = _load(row["diagnostics_json"])
                 result = ParseResult(
-                    fields[0], GitOid(*fields[1]), fields[2], fields[3],
-                    ParseStatus(fields[4]), fields[5], tuple(definitions), fields[7],
+                    row["parse_fp"], GitOid(row["blob_format"], row["blob_digest"]),
+                    row["path"], row["language"], ParseStatus(row["status"]),
+                    row["byte_length"], tuple(definitions), diagnostics,
                 )
                 if result.id != parse_id:
                     raise ValueError("parse_result id disagrees with key fields")
-                result_fields = result.fields()
-                if result_fields != fields:
-                    raise ValueError("parse_result canonical payload disagrees with relational definitions")
-                if canonical_encode("par1", result_fields) != raw:
-                    raise ValueError("parse_result canonical_payload disagrees with reconstructed record")
-                if (
-                    result.parse_fingerprint, result.blob.object_format, result.blob.digest,
-                    result.path, result.language, result.status.value, result.byte_length,
-                ) != (
-                    row["parse_fp"], row["blob_format"], row["blob_digest"],
-                    row["path"], row["language"], row["status"], row["byte_length"],
-                ):
-                    raise ValueError("parse_result columns disagree with fields")
                 self._parses[parse_id] = result
                 for definition in definitions:
                     self._definitions_by_id[definition.id] = (definition, result)
@@ -593,25 +571,12 @@ class _GenerationVerifier:
                 continue
             self._counts["occurrences"] += 1
             try:
-                raw, fields = decode_stored_fields(row["canonical_payload"], "occ1")
                 occ = EntityOccurrence(
-                    GitOid(*fields[0]), fields[1], GitOid(*fields[2]),
-                    fields[3], fields[4], fields[5],
+                    _row_oid(row, "commit"), row["path"], _row_oid(row, "blob"),
+                    row["object_type"], row["mode"], row["definition_id"],
                 )
-                reencoded = canonical_encode("occ1", occ.fields())
-                if reencoded != raw:
-                    raise ValueError("occurrence canonical_payload disagrees with fields")
-                if content_id_from_payload("occ1", reencoded) != occ_id:
-                    raise ValueError("occurrence id disagrees with fields")
-                if (
-                    occ.commit != _row_oid(row, "commit")
-                    or occ.path != row["path"]
-                    or occ.blob != _row_oid(row, "blob")
-                    or occ.object_type != row["object_type"]
-                    or occ.mode != row["mode"]
-                    or occ.definition_id != row["definition_id"]
-                ):
-                    raise ValueError("occurrence columns disagree with fields")
+                if occ.id != occ_id:
+                    raise ValueError("occurrence id disagrees with columns")
                 def_entry = self._definitions_by_id.get(occ.definition_id)
                 if def_entry is None:
                     raise ValueError("occurrence references unverified/missing definition")
@@ -644,26 +609,13 @@ class _GenerationVerifier:
                 expected_domain = eid.split("_")[0]
                 if expected_domain not in ("eid1", "oeid1"):
                     raise ValueError("unknown lineage identifier domain")
-                raw, fields = decode_stored_fields(row["canonical_payload"], expected_domain)
-                if len(fields) == 4:
-                    seed = LineageSeed(fields[0], GitOid(*fields[1]), fields[2], fields[3])
-                elif len(fields) == 5:
-                    seed = LineageSeed(fields[0], GitOid(*fields[1]), fields[2], fields[3], fields[4])
-                else:
-                    raise ValueError("unexpected lineage field count")
+                seed = LineageSeed(
+                    row["context_id"], _row_oid(row, "commit"),
+                    row["occurrence_id"], row["reason"], row["evidence_digest"],
+                )
                 domain = "eid1" if seed.reason in ("root", "observed_addition_with_complete_predecessor") else "oeid1"
-                reencoded = canonical_encode(domain, seed.fields())
-                if reencoded != raw:
-                    raise ValueError("lineage canonical_payload disagrees with fields")
-                if content_id_from_payload(domain, reencoded) != eid:
-                    raise ValueError("lineage id disagrees with fields")
-                if (
-                    seed.context_id != row["context_id"]
-                    or seed.commit != _row_oid(row, "commit")
-                    or seed.occurrence_id != row["occurrence_id"]
-                    or seed.reason != row["reason"]
-                ):
-                    raise ValueError("lineage columns disagree with fields")
+                if domain != expected_domain or seed.id != eid:
+                    raise ValueError("lineage id disagrees with columns")
                 if self._context is not None:
                     if seed.context_id != self._context.id:
                         raise ValueError("lineage belongs to another context")
@@ -711,11 +663,8 @@ class _GenerationVerifier:
                 pairs = tuple(bindings_by_set.get(bnd_id, ()))
                 fields = (row["parse_id"], pairs)
                 expected_payload = canonical_encode("bnd1", fields)
-                if (
-                    content_id_from_payload("bnd1", expected_payload) != bnd_id
-                    or expected_payload != decompress_payload(row["canonical_payload"])
-                ):
-                    raise ValueError("binding_set id or canonical_payload disagrees with bindings")
+                if content_id_from_payload("bnd1", expected_payload) != bnd_id:
+                    raise ValueError("binding_set id disagrees with bindings")
                 parse_res = self._parses.get(row["parse_id"])
                 if parse_res is None or not parse_res.complete:
                     raise ValueError("binding_set parse_result is missing or incomplete")
@@ -742,24 +691,13 @@ class _GenerationVerifier:
                 continue
             self._counts["links"] += 1
             try:
-                raw, fields = decode_stored_fields(row["canonical_payload"], "lnk1")
                 link = LineageLink(
-                    fields[0], GitOid(*fields[1]), GitOid(*fields[2]),
-                    fields[3], fields[4], LinkStatus(fields[5]), *fields[6:],
-                )
-                reencoded = canonical_encode("lnk1", link.fields())
-                if reencoded != raw:
-                    raise ValueError("lineage_link canonical_payload disagrees with fields")
-                if content_id_from_payload("lnk1", reencoded) != link_id:
-                    raise ValueError("lineage_link id disagrees with fields")
-                if (
-                    link.context_id, link.parent, link.commit, link.source,
-                    link.destination, link.status.value, link.method, link.reason,
-                ) != (
                     row["context_id"], _row_oid(row, "parent"), _row_oid(row, "commit"),
-                    row["source"], row["destination"], row["status"], row["method"], row["reason"],
-                ):
-                    raise ValueError("lineage_link columns disagree with fields")
+                    row["source"], row["destination"], LinkStatus(row["status"]),
+                    row["method"], row["reason"], _load(row["evidence_json"]),
+                )
+                if link.id != link_id:
+                    raise ValueError("lineage_link id disagrees with columns")
                 self._links[link_id] = link
             except (IndexContractError, ValueError, TypeError, KeyError, IndexError) as error:
                 self._add("canonical_records", "verification_failed",
@@ -777,27 +715,13 @@ class _GenerationVerifier:
                 continue
             self._counts["events"] += 1
             try:
-                raw, fields = decode_stored_fields(row["canonical_payload"], "evt1")
                 event = ChangeEvent(
-                    fields[0], fields[1],
-                    None if fields[2] is None else GitOid(*fields[2]),
-                    GitOid(*fields[3]), *fields[4:],
+                    row["context_id"], row["eid"], _row_oid(row, "parent"),
+                    _row_oid(row, "commit"), row["source"], row["destination"],
+                    _load(row["flags_json"]), row["decision_id"],
                 )
-                reencoded = canonical_encode("evt1", event.fields())
-                if reencoded != raw:
-                    raise ValueError("event canonical_payload disagrees with fields")
-                if content_id_from_payload("evt1", reencoded) != event_id:
-                    raise ValueError("event id disagrees with fields")
-                if (
-                    event.context_id, event.eid, event.parent, event.commit,
-                    event.source, event.destination, tuple(sorted(event.flags)),
-                    int(event.material), event.decision_id,
-                ) != (
-                    row["context_id"], row["eid"], _row_oid(row, "parent"), _row_oid(row, "commit"),
-                    row["source"], row["destination"], _load(row["flags_json"]),
-                    row["material"], row["decision_id"],
-                ):
-                    raise ValueError("event columns disagree with fields")
+                if event.id != event_id or int(event.material) != row["material"]:
+                    raise ValueError("event id or materiality disagrees with columns")
                 self._events[event_id] = event
             except (IndexContractError, ValueError, TypeError, KeyError, IndexError) as error:
                 self._add("canonical_records", "verification_failed",
