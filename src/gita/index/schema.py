@@ -4,23 +4,21 @@ from __future__ import annotations
 
 
 COLUMNS = {
-    "interpretation": "id category fingerprint canonical_payload",
-    "commit_object": "object_format digest tree_format tree_digest parents_json message canonical_payload",
-    "context": "id canonical_payload anchor_format anchor_digest boundary parse_id match_id",
+    "interpretation": "id category fingerprint manifest_json",
+    "commit_object": "object_format digest tree_format tree_digest parents_json message",
+    "context": "id anchor_format anchor_digest boundary parents_json parse_id match_id limits_json",
     "scope": "id name published_generation_id",
     "generation": "id scope_id context_id tip_format tip_digest predecessor state",
-    "generation_ancestor": "generation_id ancestor_id depth",
     "membership": "generation_id sequence commit_format commit_digest parent_format parent_digest",
-    "lineage": "id canonical_payload context_id commit_format commit_digest occurrence_id reason",
-    "binding_set": "id canonical_payload parse_id",
+    "lineage": "id context_id commit_format commit_digest occurrence_id reason evidence_digest",
+    "binding_set": "id parse_id",
     "binding": "binding_set_id definition_id eid",
     "file_state": "id generation_id path from_seq to_seq status blob_format blob_digest object_type mode parse_id binding_set_id",
-    "file_state_close": "generation_id file_state_id to_seq",
     "frontier": "generation_id path file_state_id",
-    "occurrence": "id canonical_payload commit_format commit_digest path blob_format blob_digest object_type mode definition_id",
-    "lineage_link": "id canonical_payload context_id parent_format parent_digest commit_format commit_digest source destination status method reason",
+    "occurrence": "id commit_format commit_digest path blob_format blob_digest object_type mode definition_id",
+    "lineage_link": "id context_id parent_format parent_digest commit_format commit_digest source destination status method reason evidence_json",
     "generation_link": "generation_id link_id",
-    "event": "id canonical_payload context_id eid parent_format parent_digest commit_format commit_digest source destination flags_json material decision_id",
+    "event": "id context_id eid parent_format parent_digest commit_format commit_digest source destination flags_json material decision_id",
     "generation_event": "generation_id sequence event_id",
     "departure": "generation_id sequence eid occurrence_id status reason",
     "coverage": "id generation_id sequence path category reason omitted count_known",
@@ -38,7 +36,6 @@ def _oid(prefix: str, *, optional: bool = False) -> str:
                 AND length({prefix}_digest) = CASE {prefix}_format WHEN 'sha1' THEN 20 ELSE 32 END))"""
 
 
-_PAYLOAD = "canonical_payload BLOB NOT NULL CHECK(typeof(canonical_payload) = 'blob')"
 _PATH = "path BLOB NOT NULL CHECK(typeof(path) = 'blob' AND length(path) > 0 AND instr(path, x'00') = 0)"
 
 SCHEMA = (
@@ -46,7 +43,7 @@ SCHEMA = (
         id TEXT PRIMARY KEY NOT NULL,
         category TEXT NOT NULL CHECK(category IN ('parse', 'match')),
         fingerprint BLOB NOT NULL CHECK(typeof(fingerprint) = 'blob' AND length(fingerprint) = 32),
-        canonical_payload BLOB NOT NULL CHECK(typeof(canonical_payload) = 'blob'),
+        manifest_json TEXT NOT NULL CHECK(typeof(manifest_json) = 'text'),
         UNIQUE(category, fingerprint)
     )""",
     """CREATE TABLE commit_object (
@@ -57,15 +54,16 @@ SCHEMA = (
         tree_digest BLOB NOT NULL CHECK(typeof(tree_digest) = 'blob' AND length(tree_digest) = length(digest)),
         parents_json TEXT NOT NULL,
         message BLOB NOT NULL CHECK(typeof(message) = 'blob'),
-        canonical_payload BLOB NOT NULL CHECK(typeof(canonical_payload) = 'blob'),
         PRIMARY KEY(object_format, digest)
     )""",
-    f"""CREATE TABLE context (
-        id TEXT PRIMARY KEY NOT NULL, {_PAYLOAD},
+    """CREATE TABLE context (
+        id TEXT PRIMARY KEY NOT NULL,
         anchor_format TEXT NOT NULL, anchor_digest BLOB NOT NULL,
         boundary TEXT NOT NULL CHECK(boundary IN ('root', 'bounded', 'shallow', 'missing_parent')),
+        parents_json TEXT NOT NULL,
         parse_id TEXT NOT NULL REFERENCES interpretation(id),
         match_id TEXT NOT NULL REFERENCES interpretation(id),
+        limits_json TEXT NOT NULL,
         FOREIGN KEY(anchor_format, anchor_digest) REFERENCES commit_object(object_format, digest)
     )""",
     """CREATE TABLE scope (
@@ -82,13 +80,6 @@ SCHEMA = (
         state TEXT NOT NULL CHECK(state IN ('staging', 'published')),
         FOREIGN KEY(tip_format, tip_digest) REFERENCES commit_object(object_format, digest)
     )""",
-    """CREATE TABLE generation_ancestor (
-        generation_id TEXT NOT NULL REFERENCES generation(id),
-        ancestor_id TEXT NOT NULL REFERENCES generation(id),
-        depth INTEGER NOT NULL CHECK(typeof(depth) = 'integer' AND depth >= 0),
-        PRIMARY KEY(generation_id, ancestor_id),
-        UNIQUE(generation_id, depth)
-    )""",
     f"""CREATE TABLE membership (
         generation_id TEXT NOT NULL REFERENCES generation(id),
         sequence INTEGER NOT NULL CHECK(typeof(sequence) = 'integer' AND sequence >= 0),
@@ -100,7 +91,7 @@ SCHEMA = (
         CHECK(parent_format IS NULL OR parent_format = commit_format)
     )""",
     f"""CREATE TABLE occurrence (
-        id TEXT PRIMARY KEY NOT NULL, {_PAYLOAD},
+        id TEXT PRIMARY KEY NOT NULL,
         commit_format TEXT NOT NULL, commit_digest BLOB NOT NULL,
         {_PATH},
         blob_format TEXT NOT NULL, blob_digest BLOB NOT NULL,
@@ -110,16 +101,17 @@ SCHEMA = (
         FOREIGN KEY(commit_format, commit_digest) REFERENCES commit_object(object_format, digest),
         CHECK(blob_format = commit_format AND typeof(blob_digest) = 'blob' AND length(blob_digest) = length(commit_digest))
     )""",
-    f"""CREATE TABLE lineage (
-        id TEXT PRIMARY KEY NOT NULL, {_PAYLOAD},
+    """CREATE TABLE lineage (
+        id TEXT PRIMARY KEY NOT NULL,
         context_id TEXT NOT NULL REFERENCES context(id),
         commit_format TEXT NOT NULL, commit_digest BLOB NOT NULL,
-        occurrence_id TEXT NOT NULL REFERENCES occurrence(id), reason TEXT NOT NULL,
+        occurrence_id TEXT NOT NULL REFERENCES occurrence(id),
+        reason TEXT NOT NULL,
+        evidence_digest BLOB CHECK(evidence_digest IS NULL OR (typeof(evidence_digest) = 'blob' AND length(evidence_digest) = 32)),
         FOREIGN KEY(commit_format, commit_digest) REFERENCES commit_object(object_format, digest)
     )""",
     """CREATE TABLE binding_set (
         id TEXT PRIMARY KEY NOT NULL,
-        canonical_payload BLOB NOT NULL CHECK(typeof(canonical_payload) = 'blob'),
         parse_id TEXT NOT NULL REFERENCES parse_result(id)
     )""",
     """CREATE TABLE binding (
@@ -151,27 +143,21 @@ SCHEMA = (
         CHECK(status != 'unknown' OR binding_set_id IS NULL),
         CHECK(parse_id IS NULL OR blob_format IS NOT NULL)
     )""",
-    """CREATE TABLE file_state_close (
-        generation_id TEXT NOT NULL REFERENCES generation(id),
-        file_state_id INTEGER NOT NULL REFERENCES file_state(id),
-        to_seq INTEGER NOT NULL CHECK(typeof(to_seq) = 'integer' AND to_seq > 0),
-        PRIMARY KEY(generation_id, file_state_id),
-        FOREIGN KEY(generation_id, to_seq) REFERENCES membership(generation_id, sequence)
-    )""",
     f"""CREATE TABLE frontier (
         generation_id TEXT NOT NULL REFERENCES generation(id), {_PATH},
         file_state_id INTEGER NOT NULL REFERENCES file_state(id),
         PRIMARY KEY(generation_id, path),
         FOREIGN KEY(generation_id, path, file_state_id) REFERENCES file_state(generation_id, path, id)
     )""",
-    f"""CREATE TABLE lineage_link (
-        id TEXT PRIMARY KEY NOT NULL, {_PAYLOAD},
+    """CREATE TABLE lineage_link (
+        id TEXT PRIMARY KEY NOT NULL,
         context_id TEXT NOT NULL REFERENCES context(id),
         parent_format TEXT NOT NULL, parent_digest BLOB NOT NULL,
         commit_format TEXT NOT NULL, commit_digest BLOB NOT NULL,
         source TEXT NOT NULL REFERENCES occurrence(id), destination TEXT NOT NULL REFERENCES occurrence(id),
         status TEXT NOT NULL CHECK(status IN ('accepted', 'candidate', 'rejected', 'ambiguous')),
         method TEXT NOT NULL, reason TEXT NOT NULL,
+        evidence_json TEXT NOT NULL CHECK(typeof(evidence_json) = 'text'),
         FOREIGN KEY(parent_format, parent_digest) REFERENCES commit_object(object_format, digest),
         FOREIGN KEY(commit_format, commit_digest) REFERENCES commit_object(object_format, digest),
         CHECK(parent_format = commit_format), CHECK(status != 'accepted' OR method != 'similarity')
@@ -180,8 +166,8 @@ SCHEMA = (
         generation_id TEXT NOT NULL REFERENCES generation(id), link_id TEXT NOT NULL REFERENCES lineage_link(id),
         PRIMARY KEY(generation_id, link_id)
     )""",
-    f"""CREATE TABLE event (
-        id TEXT PRIMARY KEY NOT NULL, {_PAYLOAD},
+    """CREATE TABLE event (
+        id TEXT PRIMARY KEY NOT NULL,
         context_id TEXT NOT NULL REFERENCES context(id), eid TEXT NOT NULL REFERENCES lineage(id),
         parent_format TEXT, parent_digest BLOB,
         commit_format TEXT NOT NULL, commit_digest BLOB NOT NULL,
@@ -221,11 +207,6 @@ SCHEMA = (
     "CREATE INDEX binding_eid ON binding(eid, binding_set_id)",
     "CREATE INDEX file_state_binding ON file_state(binding_set_id, generation_id)",
     "CREATE INDEX file_state_parse ON file_state(parse_id, generation_id)",
-    "CREATE INDEX file_state_path ON file_state(path, from_seq, generation_id)",
-    "CREATE INDEX file_state_close_state ON file_state_close(file_state_id, generation_id)",
-    "CREATE INDEX generation_ancestor_anc ON generation_ancestor(ancestor_id, generation_id)",
-    "CREATE INDEX membership_commit ON membership(commit_format, commit_digest, generation_id)",
-    "CREATE INDEX generation_event_event ON generation_event(event_id, generation_id)",
     "CREATE INDEX event_history ON event(eid, commit_format, commit_digest)",
     "CREATE INDEX departure_history ON departure(generation_id, eid, sequence)",
     "CREATE INDEX coverage_selector ON coverage(generation_id, sequence, path)",
@@ -234,40 +215,6 @@ SCHEMA = (
     "CREATE INDEX lineage_context ON lineage(context_id)",
     "CREATE UNIQUE INDEX accepted_source ON lineage_link(context_id, parent_format, parent_digest, commit_format, commit_digest, source) WHERE status = 'accepted'",
     "CREATE UNIQUE INDEX accepted_destination ON lineage_link(context_id, parent_format, parent_digest, commit_format, commit_digest, destination) WHERE status = 'accepted'",
-    """CREATE VIEW effective_membership(generation_id, sequence, commit_format, commit_digest, parent_format, parent_digest) AS
-        SELECT ga.generation_id, m.sequence, m.commit_format, m.commit_digest, m.parent_format, m.parent_digest
-        FROM generation_ancestor ga JOIN membership m ON m.generation_id = ga.ancestor_id""",
-    """CREATE VIEW effective_file_state(id, generation_id, owner_generation_id, path, from_seq, to_seq, status,
-            blob_format, blob_digest, object_type, mode, parse_id, binding_set_id) AS
-        SELECT fs.id, ga.generation_id, fs.generation_id, fs.path, fs.from_seq,
-               COALESCE(fs.to_seq, (
-                   SELECT fc.to_seq FROM file_state_close fc
-                   JOIN generation_ancestor ga2 ON ga2.ancestor_id = fc.generation_id
-                   WHERE ga2.generation_id = ga.generation_id AND fc.file_state_id = fs.id
-                   LIMIT 1
-               )),
-               fs.status, fs.blob_format, fs.blob_digest, fs.object_type, fs.mode, fs.parse_id, fs.binding_set_id
-        FROM generation_ancestor ga JOIN file_state fs ON fs.generation_id = ga.ancestor_id""",
-    """CREATE VIEW effective_frontier(generation_id, path, file_state_id) AS
-        SELECT ga.generation_id, f.path, f.file_state_id
-        FROM generation_ancestor ga JOIN frontier f ON f.generation_id = ga.ancestor_id
-        WHERE NOT EXISTS (
-            SELECT 1 FROM file_state_close fc
-            JOIN generation_ancestor ga2 ON ga2.ancestor_id = fc.generation_id
-            WHERE ga2.generation_id = ga.generation_id AND fc.file_state_id = f.file_state_id
-        )""",
-    """CREATE VIEW effective_generation_event(generation_id, sequence, event_id) AS
-        SELECT ga.generation_id, ge.sequence, ge.event_id
-        FROM generation_ancestor ga JOIN generation_event ge ON ge.generation_id = ga.ancestor_id""",
-    """CREATE VIEW effective_generation_link(generation_id, link_id) AS
-        SELECT ga.generation_id, gl.link_id
-        FROM generation_ancestor ga JOIN generation_link gl ON gl.generation_id = ga.ancestor_id""",
-    """CREATE VIEW effective_departure(generation_id, sequence, eid, occurrence_id, status, reason) AS
-        SELECT ga.generation_id, d.sequence, d.eid, d.occurrence_id, d.status, d.reason
-        FROM generation_ancestor ga JOIN departure d ON d.generation_id = ga.ancestor_id""",
-    """CREATE VIEW effective_coverage(id, generation_id, sequence, path, category, reason, omitted, count_known) AS
-        SELECT c.id, ga.generation_id, c.sequence, c.path, c.category, c.reason, c.omitted, c.count_known
-        FROM generation_ancestor ga JOIN coverage c ON c.generation_id = ga.ancestor_id""",
     """CREATE VIEW evidence_edge(kind, id, child_kind, child_id) AS
         SELECT 'binding_set', id, 'parse_result', parse_id FROM binding_set
         UNION ALL SELECT 'binding_set', binding_set_id, 'lineage', eid FROM binding
@@ -289,20 +236,12 @@ SCHEMA = (
     """CREATE VIEW generation_evidence(generation_id, kind, id) AS
         WITH RECURSIVE reachable(generation_id, kind, id) AS (
             SELECT id, 'context', context_id FROM generation
-            UNION SELECT ga.generation_id, 'parse_result', fs.parse_id
-                FROM generation_ancestor ga JOIN file_state fs ON fs.generation_id = ga.ancestor_id
-                WHERE fs.parse_id IS NOT NULL
-            UNION SELECT ga.generation_id, 'binding_set', fs.binding_set_id
-                FROM generation_ancestor ga JOIN file_state fs ON fs.generation_id = ga.ancestor_id
-                WHERE fs.binding_set_id IS NOT NULL
-            UNION SELECT ga.generation_id, 'event', ge.event_id
-                FROM generation_ancestor ga JOIN generation_event ge ON ge.generation_id = ga.ancestor_id
-            UNION SELECT ga.generation_id, 'lineage_link', gl.link_id
-                FROM generation_ancestor ga JOIN generation_link gl ON gl.generation_id = ga.ancestor_id
-            UNION SELECT ga.generation_id, 'lineage', d.eid
-                FROM generation_ancestor ga JOIN departure d ON d.generation_id = ga.ancestor_id
-            UNION SELECT ga.generation_id, 'occurrence', d.occurrence_id
-                FROM generation_ancestor ga JOIN departure d ON d.generation_id = ga.ancestor_id
+            UNION SELECT generation_id, 'parse_result', parse_id FROM file_state WHERE parse_id IS NOT NULL
+            UNION SELECT generation_id, 'binding_set', binding_set_id FROM file_state WHERE binding_set_id IS NOT NULL
+            UNION SELECT generation_id, 'event', event_id FROM generation_event
+            UNION SELECT generation_id, 'lineage_link', link_id FROM generation_link
+            UNION SELECT generation_id, 'lineage', eid FROM departure
+            UNION SELECT generation_id, 'occurrence', occurrence_id FROM departure
             UNION SELECT reachable.generation_id, edge.child_kind, edge.child_id
                 FROM reachable JOIN evidence_edge edge ON edge.kind = reachable.kind AND edge.id = reachable.id
         ) SELECT generation_id, kind, id FROM reachable""",
@@ -347,21 +286,9 @@ for _operation in ("INSERT", "UPDATE"):
             SELECT 1 FROM file_state WHERE id = NEW.file_state_id AND generation_id = NEW.generation_id
                 AND path = NEW.path AND to_seq IS NULL)
             BEGIN SELECT RAISE(ABORT, 'frontier requires its own open file state'); END""",
-        f"""CREATE TRIGGER file_state_close_open_{_operation.lower()} BEFORE {_operation} ON file_state_close WHEN NOT EXISTS (
-            SELECT 1 FROM file_state fs
-            JOIN generation_ancestor ga ON ga.generation_id = NEW.generation_id
-                AND ga.ancestor_id = fs.generation_id AND ga.depth > 0
-            WHERE fs.id = NEW.file_state_id AND fs.to_seq IS NULL AND fs.from_seq < NEW.to_seq
-                AND NOT EXISTS (
-                    SELECT 1 FROM file_state_close fc
-                    JOIN generation_ancestor ga2 ON ga2.generation_id = NEW.generation_id
-                        AND ga2.ancestor_id = fc.generation_id AND ga2.depth > 0
-                    WHERE fc.file_state_id = fs.id
-                ))
-            BEGIN SELECT RAISE(ABORT, 'file_state_close requires an inherited open file state'); END""",
     )
 
-for _table in ("generation_ancestor", "membership", "file_state", "file_state_close", "frontier", "generation_link", "generation_event", "departure", "coverage"):
+for _table in ("membership", "file_state", "frontier", "generation_link", "generation_event", "departure", "coverage"):
     for _operation in ("INSERT", "UPDATE", "DELETE"):
         _references = ("OLD", "NEW") if _operation == "UPDATE" else (("OLD",) if _operation == "DELETE" else ("NEW",))
         _condition = " OR ".join(

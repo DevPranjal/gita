@@ -157,55 +157,6 @@ class TestPairedTasks:
         assert report["savings"]["paired"] == pytest.approx(1 - 900 / 6000)
 
 
-class TestGitShim:
-    """The baseline arm must be measured the same way as the treatment arm."""
-
-    def test_forwards_output_verbatim(self, repo, tmp_path, monkeypatch, capsys):
-        from gita.telemetry import shim
-
-        monkeypatch.setenv("GITA_TELEMETRY", str(tmp_path / "t.jsonl"))
-        code = shim.main(["-C", str(repo.root), "log", "--oneline"])
-        captured = capsys.readouterr()
-        assert code == 0
-        assert "second" in captured.out
-
-    def test_records_the_call(self, repo, tmp_path, monkeypatch, capsys):
-        from gita.telemetry import shim
-
-        path = tmp_path / "t.jsonl"
-        monkeypatch.setenv("GITA_TELEMETRY", str(path))
-        shim.main(["-C", str(repo.root), "diff", "HEAD^", "HEAD"])
-        capsys.readouterr()
-
-        events = load_events(path)
-        assert len(events) == 1
-        assert events[0]["arm"] == "git"
-        assert events[0]["tool"] == "git diff"
-        assert events[0]["output_tokens"] > 0
-
-    def test_propagates_a_failing_exit_code(self, repo, tmp_path, monkeypatch, capsys):
-        from gita.telemetry import shim
-
-        monkeypatch.setenv("GITA_TELEMETRY", str(tmp_path / "t.jsonl"))
-        code = shim.main(["-C", str(repo.root), "rev-parse", "nope123"])
-        capsys.readouterr()
-        assert code != 0
-
-    def test_subcommand_extraction_skips_flags_and_their_values(self):
-        from gita.telemetry import shim
-
-        assert shim.subcommand(["-C", "/tmp", "diff", "HEAD"]) == "diff"
-        assert shim.subcommand(["--no-pager", "log"]) == "log"
-        assert shim.subcommand(["--git-dir", "/x/.git", "status"]) == "status"
-        assert shim.subcommand(["-c", "user.name=x", "commit"]) == "commit"
-
-    def test_install_writes_a_shim(self, tmp_path):
-        from gita.telemetry import shim
-
-        directory = shim.install(tmp_path / "shims")
-        assert any(p.stem == "git" for p in directory.iterdir())
-
-
 class TestCliEmitsTelemetry:
     def test_diff_records_an_event(self, repo, tmp_path, monkeypatch):
         import io

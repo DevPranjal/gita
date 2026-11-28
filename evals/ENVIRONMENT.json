@@ -1,0 +1,18 @@
+{
+  "event": "confirmed_host_sleep",
+  "sleep_time_utc": "2026-09-18T21:46:53.2626552Z",
+  "wake_time_utc": "2026-09-19T05:20:15.0507216Z",
+  "evidence": "Windows System event: Microsoft-Windows-Power-Troubleshooter, ID 1; SleepTime and WakeTime fields. Kernel-Power ID 42 also observed.",
+  "affected_run": "holdout-v1-146",
+  "affected_arms": [
+    {"task": "41fd6e173c0c55ae", "arm": "gita", "wall_seconds": 27257.59},
+    {"task": "4bfc8321d8462568", "arm": "gita", "wall_seconds": 27231.16},
+    {"task": "863b074324ce6e09", "arm": "gita", "wall_seconds": 27280.34},
+    {"task": "9cda1fae85d74492", "arm": "gita", "wall_seconds": 27228.70},
+    {"task": "addb1ff5f49e8794", "arm": "gita", "wall_seconds": 27283.17},
+    {"task": "bcd78f35191278f1", "arm": "gita", "wall_seconds": 27252.94}
+  ],
+  "policy": "Keep every measured run and actual token/credit/quality result in the primary cohort. Do not re-run reviewers or subtract guessed sleep duration. Raw wall time is environmentally confounded. Publish an explicitly labelled sensitivity analysis excluding these complete pairs, and withhold a clean latency claim.",
+  "monitor_recovery": "The monitor's 240-minute elapsed deadline expired on wake. Restarted monitoring against existing artifacts; reviewer processes continued and no reviewer was rerun.",
+  "cache_observation": "Some post-wake requests report more uncached input and zero cache writes; cache_details_reported remains true. Preserve actual accounting; do not normalize away cache effects."
+}

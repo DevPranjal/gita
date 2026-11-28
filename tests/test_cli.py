@@ -385,23 +385,31 @@ ENVELOPE_KEYS = {
 }
 
 
-def _indexed_json(repo, *args, expected=0, budget=20000, error=None):
+def _indexed_json(repo, *args, expected=0, budget=20000, error=None, provenance=True):
     from gita.context import count_tokens
 
-    code, output = run(repo, *args, "--json", "--budget", str(budget))
+    extra = ("--provenance",) if provenance else ()
+    code, output = run(repo, *args, "--json", *extra, "--budget", str(budget))
     assert code == expected, output
     assert count_tokens(output) <= budget
-    return _assert_indexed_envelope(json.loads(output), error=error)
+    return _assert_indexed_envelope(json.loads(output), error=error, provenance=provenance)
 
 
-def _assert_indexed_envelope(payload, *, error=None):
+COMPACT_ENVELOPE_KEYS = {
+    "command", "status", "scope", "generation", "coverage", "results", "page",
+    "omitted", "error",
+}
+
+
+def _assert_indexed_envelope(payload, *, error=None, provenance=True):
     import re
 
-    assert set(payload) >= ENVELOPE_KEYS
+    assert set(payload) >= (ENVELOPE_KEYS if provenance else COMPACT_ENVELOPE_KEYS)
     assert isinstance(payload["results"], list)
     assert isinstance(payload["command"], str) and payload["command"]
     assert isinstance(payload["status"], str) and payload["status"]
-    assert payload["schema_version"] is not None
+    if provenance:
+        assert payload["schema_version"] is not None
     generation = payload["generation"]
     assert generation is None or (
         isinstance(generation, str) and re.fullmatch(r"gen1_[0-9a-f]{32}", generation)
@@ -528,7 +536,7 @@ class TestIndexedHistoryPatches:
         from gita.context import count_tokens
 
         repo = indexed5["repo"]
-        brief = _indexed_json(repo, "history", indexed5["eid"], "--indexed", "--brief")
+        brief = _indexed_json(repo, "history", indexed5["eid"], "--indexed", "--brief", provenance=False)
         for event in brief["results"]:
             event["patch_status"] = "omitted_budget"
         budget = count_tokens(_serialized(brief, as_json))
@@ -545,7 +553,7 @@ class TestIndexedHistoryPatches:
         else:
             assert "shown 5 total 5 omitted 0" in output
             assert "patch omitted: budget" in output
-            assert "gita_source" in output
+            assert "gita entity" in output
 
     def test_missing_source_is_visible_without_losing_event_metadata(self, indexed5, monkeypatch):
         from gita.index.query import IndexSession, QueryError
@@ -780,7 +788,7 @@ class TestIndexedCli:
         repo = refactor_repo["repo"]
 
         def invoke(*args, expected=0, error=None):
-            arguments = [*args, "--json", "--budget", "20000"]
+            arguments = [*args, "--json", "--provenance", "--budget", "20000"]
             if repository_position == "before":
                 code, output = run(repo, *arguments)
             else:
@@ -947,12 +955,12 @@ class TestIndexedCli:
             assert count_tokens(output) <= 1000
             if code == 6:
                 if output:
-                    _assert_indexed_envelope(json.loads(output), error="budget_too_small")
+                    _assert_indexed_envelope(json.loads(output), error="budget_too_small", provenance=False)
                 else:
                     assert "budget" in capsys.readouterr().err.lower()
             else:
                 assert code == 1, output
-                bounded = _assert_indexed_envelope(json.loads(output), error="ambiguous")
+                bounded = _assert_indexed_envelope(json.loads(output), error="ambiguous", provenance=False)
                 assert bounded["status"] == "ambiguous"
                 _indexed_page(bounded, total=2)
                 assert len(bounded["results"]) <= 1
@@ -970,7 +978,7 @@ class TestIndexedCli:
             return history(session, eid, **options)
 
         monkeypatch.setattr(query.IndexSession, "history", recording)
-        code, output = run(indexed5["repo"], "history", indexed5["eid"], "--indexed", "--json")
+        code, output = run(indexed5["repo"], "history", indexed5["eid"], "--indexed", "--json", "--provenance")
         assert code == 0, output
         assert count_tokens(output) <= DEFAULT_BUDGET
         payload = _assert_indexed_envelope(json.loads(output))
@@ -1000,6 +1008,11 @@ class TestIndexedCli:
         alias = _indexed_json(indexed5["repo"], "katha", indexed5["eid"], "--indexed")
         for field in ("command", "status", "generation", "results", "page", "omitted"):
             assert alias[field] == payload[field]
+        # Default --json without --provenance is compact across indexed commands.
+        compact_code, compact_out = run(indexed5["repo"], "history", indexed5["eid"], "--indexed", "--json")
+        assert compact_code == 0, compact_out
+        compact_payload = _assert_indexed_envelope(json.loads(compact_out), provenance=False)
+        assert "policy" not in compact_payload and "boundary" not in compact_payload
         limited = _indexed_json(indexed5["repo"], "history", indexed5["eid"], "--indexed", "--limit", "1")
         _indexed_page(limited, total=5)
         assert len(limited["results"]) == 1 and limited["page"]["next_cursor"]
@@ -1025,7 +1038,7 @@ class TestIndexedCli:
         from gita.context import count_tokens
 
         repo, eid = indexed5["repo"], indexed5["eid"]
-        code, output = run(repo, "history", eid, "--indexed", "--json", "--budget", str(budget))
+        code, output = run(repo, "history", eid, "--indexed", "--json", "--provenance", "--budget", str(budget))
         assert count_tokens(output) <= budget
         diagnostic = capsys.readouterr().err
         if not output:

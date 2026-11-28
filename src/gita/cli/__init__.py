@@ -44,10 +44,6 @@ gita - context diffs for agent coders
   gita diff <base> <head> --patch            plain unified diff, noise removed
   gita history <entity>       how one function changed over time
     gita history <base> <head>  entity changes throughout a commit range
-  gita related <entity>       historically co-changed entities and tests
-  gita impact [base] [head]   coupled entities not yet edited in a change
-  gita hotspots               highest-churn, oscillatory, and risky entities
-  gita context <entity>       one-shot pre-edit briefing (source, history, churn, coupling)
   gita show <entity>          exact hunks for one entity
 
 One `gita diff` should answer the question; it says so when output was cut.
@@ -114,8 +110,8 @@ def _parser(indexed_errors: bool = False) -> argparse.ArgumentParser:
         sp.add_argument("--at", default=None, metavar="COMMITISH")
         sp.add_argument("--generation", default=None)
         sp.add_argument("--cursor", default=None)
-        sp.add_argument("--compact", action="store_true",
-                        help="omit verbose cryptographic provenance in JSON output")
+        sp.add_argument("--provenance", action="store_true",
+                        help="include full cryptographic provenance metadata in JSON output")
         sp.add_argument("--verbose", action="store_true",
                         help="include full 64-hex IDs in text and full provenance in JSON")
 
@@ -143,8 +139,10 @@ def _parser(indexed_errors: bool = False) -> argparse.ArgumentParser:
                        help="publish resumable checkpoints every N commits (default: 100; 0 disables)")
     index.add_argument("--generation", default=None)
     index.add_argument("--source-check", action="store_true")
-    index.add_argument("--compact", action="store_true")
-    index.add_argument("--verbose", action="store_true")
+    index.add_argument("--provenance", action="store_true",
+                       help="include full cryptographic provenance metadata in JSON output")
+    index.add_argument("--verbose", action="store_true",
+                       help="include full 64-hex IDs in text and full provenance in JSON")
     budget(index)
 
     identity = sub.add_parser("id", parents=[common],
@@ -164,73 +162,6 @@ def _parser(indexed_errors: bool = False) -> argparse.ArgumentParser:
                             help="omit committed source bytes from the response")
     entity_cmd.add_argument("--limit", type=int, default=20)
     budget(entity_cmd)
-
-    rel = sub.add_parser("related", parents=[common],
-                         help="historically co-changed entities and tests from the entity index")
-    rel.add_argument("entity")
-    indexed_query(rel)
-    rel.add_argument("--limit", type=int, default=15)
-    rel.add_argument("--min-co-changes", type=int, default=1, metavar="N",
-                     help="minimum shared commits required (default: 1)")
-    rel.add_argument("--min-confidence", type=float, default=0.0, metavar="PROB",
-                     help="minimum P(B|A) confidence in [0, 1] (default: 0.0)")
-    rel.add_argument("--max-commit-entities", type=int, default=50, metavar="N",
-                     help="skip bulk commits touching more than N entities (default: 50)")
-    rel.add_argument("--include-removed", action="store_true",
-                     help="include coupled entities that are no longer live at --at")
-    budget(rel)
-
-    imp = sub.add_parser("impact", parents=[common],
-                         help="historically coupled entities not yet modified in a diff or working tree")
-    revisions(imp, worktree_default=True)
-    indexed_query(imp)
-    imp.add_argument("--limit", type=int, default=20)
-    imp.add_argument("--min-co-changes", type=int, default=2, metavar="N",
-                     help="minimum shared commits required (default: 2)")
-    imp.add_argument("--min-confidence", type=float, default=0.3, metavar="PROB",
-                     help="minimum P(B|A) confidence in [0, 1] (default: 0.3)")
-    imp.add_argument("--max-commit-entities", type=int, default=50, metavar="N",
-                     help="skip bulk commits touching more than N entities (default: 50)")
-    budget(imp)
-
-    hs = sub.add_parser("hotspots", parents=[common],
-                        help="rank entities by churn, recency, signature instability, and oscillations")
-    indexed_query(hs)
-    hs.add_argument("--since", default=None, metavar="WINDOW",
-                    help="time or commit window (e.g. 30d, 90d, 50, 2026-08-01, or commit SHA)")
-    hs.add_argument("--limit", type=int, default=20)
-    hs.add_argument("--filter", default=None, metavar="TERM",
-                    help="only entities whose path or locator contains TERM")
-    hs.add_argument("--category", default=None, choices=("code", "test", "config", "doc"),
-                    help="restrict to one category: code, test, config, or doc")
-    hs.add_argument("--include-removed", action="store_true",
-                    help="include entities removed before --at")
-    hs.add_argument("--max-commit-entities", type=int, default=50, metavar="N",
-                    help="skip bulk commits touching more than N entities (default: 50)")
-    budget(hs)
-
-    ctx = sub.add_parser("context", parents=[common],
-                         help="one-shot pre-edit briefing for an entity (source, worktree, history, churn, coupling)")
-    ctx.add_argument("entity")
-    indexed_query(ctx)
-    ctx.add_argument("--history-limit", type=int, default=5, metavar="N",
-                     help="recent material commits to include (default: 5)")
-    ctx.add_argument("--related-limit", type=int, default=8, metavar="N",
-                     help="top coupled siblings and tests to include (default: 8)")
-    ctx.add_argument("--no-source", action="store_true",
-                     help="omit committed source code")
-    ctx.add_argument("--no-patches", action="store_true",
-                     help="omit unified patches on recent history events")
-    ctx.add_argument("--no-worktree", action="store_true",
-                     help="skip live working-tree delta check")
-    ctx.add_argument("--max-source-lines", type=int, default=160, metavar="N",
-                     help="maximum source lines before truncation (default: 160)")
-    ctx.add_argument("--max-patch-lines", type=int, default=30, metavar="N",
-                     help="maximum unified diff lines per patch (default: 30)")
-    ctx.add_argument("--max-commit-entities", type=int, default=50, metavar="N",
-                     help="skip bulk commits touching more than N entities (default: 50)")
-    ctx.add_argument("--budget", type=int, default=3000, metavar="TOKENS",
-                     help="maximum output size in tokens (default: 3000)")
 
     diff = sub.add_parser("diff", aliases=["darshan"], parents=[common],
                           help="context diff between two revisions")
@@ -453,7 +384,7 @@ def _dispatch(command, out, repo, args, colour, parser) -> int:
     try:
         if command == "history":
             _normalize_history_arguments(repo, args)
-        if command in ("index", "id", "entity", "related", "impact", "hotspots", "context") or (
+        if command in ("index", "id", "entity") or (
             command == "history" and (
                 args.indexed or any(getattr(args, name, None) is not None
                                     for name in ("scope", "at", "generation", "cursor", "order"))

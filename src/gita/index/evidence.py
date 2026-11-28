@@ -28,7 +28,7 @@ from .model import (
 
 ADAPTER_VERSION = 1
 PARSE_CONTRACT_VERSION = 1
-EXTRACTOR_RULES_VERSION = 2
+EXTRACTOR_RULES_VERSION = 1
 _STRING_NODES = frozenset({
     "string", "string_literal", "raw_string_literal", "char_literal",
     "interpreted_string_literal", "raw_string", "template_string",
@@ -92,26 +92,12 @@ def parse_fingerprint(limits: EvidenceLimits = EvidenceLimits()) -> bytes:
         EXTRACTOR_RULES_VERSION,
         (limits.max_blob_bytes, limits.max_definitions, limits.max_representation_bytes),
         registry, tuple(sorted(extractor._TRANSPARENT)), extractor._NAME_FIELDS,
-        tuple(sorted(extractor._IDENTIFIER_NODES)),
-        tuple(sorted(languages.EXCLUDED_FILENAMES)), languages.EXCLUDED_SUFFIXES,
-        (extractor._JSON_MAX_PAIR_DEPTH, extractor._YAML_MAX_PAIR_DEPTH),
-        _parser_versions(),
+        tuple(sorted(extractor._IDENTIFIER_NODES)), _parser_versions(),
     )
     return blake2b(canonical_encode("parse-policy", fields), digest_size=32).digest()
 
 
-def _is_excluded_path(path: bytes) -> bool:
-    filename = path.rsplit(b"/", 1)[-1]
-    try:
-        decoded = filename.decode("utf-8")
-    except UnicodeDecodeError:
-        return False
-    return languages.is_excluded_path(decoded)
-
-
 def _spec_for_path(path: bytes) -> LanguageSpec | None:
-    if _is_excluded_path(path):
-        return None
     filename = path.rsplit(b"/", 1)[-1]
     if b"." not in filename:
         return None
@@ -147,18 +133,13 @@ def _binding_name(node: Node, source: bytes) -> str:
         if kind == "pair":
             return _label(_text(parent.child_by_field_name("key"), source))
         if kind == "call_expression":
-            callee = extractor._format_callee(
-                parent.child_by_field_name("function"),
-                lambda child: _text(child, source),
-            )
+            callee = _text(parent.child_by_field_name("function"), source) or "call"
             arguments = parent.child_by_field_name("arguments")
             if arguments is not None:
                 for argument in arguments.children:
                     if argument.type in ("string", "template_string"):
-                        arg = extractor._sanitize_name(_text(argument, source))
-                        if arg:
-                            return extractor._sanitize_name(f"{callee}({arg})")
-            return extractor._sanitize_name(f"{callee}(fn)")
+                        return f"{callee}({_text(argument, source)})"
+            return f"{callee}(fn)"
         if kind not in extractor._TRANSPARENT:
             break
         parent = parent.parent
@@ -385,12 +366,7 @@ def _parse_evidence(source: bytes, path: bytes, object_format: str,
     if len(source) > limits.max_blob_bytes:
         return unknown(ParseStatus.OVERSIZED, "source exceeds max_blob_bytes")
     if spec is None:
-        reason = (
-            "excluded by code-first policy (lockfile or generated artifact)"
-            if _is_excluded_path(path)
-            else "no registered byte adapter for extension"
-        )
-        return unknown(ParseStatus.UNSUPPORTED_LANGUAGE, reason)
+        return unknown(ParseStatus.UNSUPPORTED_LANGUAGE, "no registered byte adapter for extension")
     try:
         source.decode("utf-8", errors="strict")
     except UnicodeDecodeError:

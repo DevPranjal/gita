@@ -1,0 +1,1775 @@
+{
+  "at": "2026-09-18T20:39:41.346748+00:00",
+  "manifest_digest": "7080e9c1da679ef99054ca6f448bb46b11ebd80f9f1cb01209c75714f6c363c8",
+  "tasks": 196,
+  "available": 185,
+  "adjusted": 150,
+  "results": [
+    {
+      "task": "00669f175000415c",
+      "repo": "bitcoin/bitcoin",
+      "status": "available",
+      "supplied_base": "d1b583181dcc31613cd586d63329cb4c4a586972",
+      "head": "724546e28a5778e1c3f5100406ed7237f76aab55",
+      "base": "db36a92c02b83f2e6477a5a55fc061319f7cc6a3",
+      "base_adjusted": true
+    },
+    {
+      "task": "01a23c860bac1fc1",
+      "repo": "CherryHQ/cherry-studio",
+      "status": "available",
+      "supplied_base": "f258f5b2cb4a4cf9012e106837aba409b383e367",
+      "head": "83a25941859179b635105c9b4fd79d5542e3701e",
+      "base": "ac0fe75078940c44159e83713558b899db8639b3",
+      "base_adjusted": true
+    },
+    {
+      "task": "01a445c597be4fd9",
+      "repo": "dbeaver/dbeaver",
+      "status": "available",
+      "supplied_base": "8793ec7a6c71aa503b1dc492ddb4e982a8f3e9d9",
+      "head": "8224826969254a49e68e025cae82d3cf1574de38",
+      "base": "1faab74be397e7577708fa64f0ec6bc5c6057b78",
+      "base_adjusted": true
+    },
+    {
+      "task": "0217a9d0fd9246c3",
+      "repo": "google-gemini/gemini-cli",
+      "status": "available",
+      "supplied_base": "4e49ee4c734f53a705df72efda2d076cb0acf44e",
+      "head": "6fd82699700fc19ea30a7b29a059f392ccfbb2cc",
+      "base": "3af4913ef3f00de71744de551a568aa713a3beec",
+      "base_adjusted": true
+    },
+    {
+      "task": "032975456aad6c30",
+      "repo": "keycloak/keycloak",
+      "status": "unavailable",
+      "error": "Cannot resolve pinned merge base: gh: Not Found (HTTP 404)\n"
+    },
+    {
+      "task": "040431c30ba5d954",
+      "repo": "mpv-player/mpv",
+      "status": "available",
+      "supplied_base": "5ba7ee513751dd005379a06fb627303e6fe1b3dd",
+      "head": "0b0330fa9d5d70c78f36e1010a3b826fa7046387",
+      "base": "6c4218252278c582c7a40654c66f8216aac43326",
+      "base_adjusted": true
+    },
+    {
+      "task": "043b075525b5208a",
+      "repo": "FreeCAD/FreeCAD",
+      "status": "available",
+      "supplied_base": "b59cd794274c8c007b2ef16c3a06fecf30c0aef1",
+      "head": "39c5968bdc6c0b20d94d4a629cd43eafee1e56d0",
+      "base": "855ad6c70904f911b2ce7114dd1a5bc24da98bd1",
+      "base_adjusted": true
+    },
+    {
+      "task": "044101ac96297a4b",
+      "repo": "linera-io/linera-protocol",
+      "status": "available",
+      "supplied_base": "c31634e52d719fdf60694f47812e2f007022ae26",
+      "head": "3535ddb83de7dfae5db1732a7f1535031d31380a",
+      "base": "c31634e52d719fdf60694f47812e2f007022ae26",
+      "base_adjusted": false
+    },
+    {
+      "task": "045cbde183cdffdf",
+      "repo": "FreeCAD/FreeCAD",
+      "status": "available",
+      "supplied_base": "16968aa3ee1bc7f2caf4ce592d13066aa8755a80",
+      "head": "290bdc79d1ad92669431458a62205d694522586e",
+      "base": "7bf1b5d78722549775386e50feb3894f44b40e0b",
+      "base_adjusted": true
+    },
+    {
+      "task": "0531dc1b3cd35761",
+      "repo": "timescale/timescaledb",
+      "status": "available",
+      "supplied_base": "17fb43d888dbe3b328da6b08b310bc83d3167d39",
+      "head": "2568b018719e25f262255626c474a461da38fc21",
+      "base": "3ff93258224b64c22911c92e69167df590d10cbb",
+      "base_adjusted": true
+    },
+    {
+      "task": "0540bdc26782abcb",
+      "repo": "nodejs/node",
+      "status": "unavailable",
+      "error": "Cannot resolve pinned merge base: gh: Not Found (HTTP 404)\n"
+    },
+    {
+      "task": "05bae806b9b7a5e3",
+      "repo": "filamentphp/filament",
+      "status": "available",
+      "supplied_base": "ce4d9d08df41142ff219bb3dc44968084eaae0dc",
+      "head": "d47632c0583bac481d4ce7cc9b6b1711d0f8e0fc",
+      "base": "ce4d9d08df41142ff219bb3dc44968084eaae0dc",
+      "base_adjusted": false
+    },
+    {
+      "task": "066258b9552c4788",
+      "repo": "electron/electron",
+      "status": "available",
+      "supplied_base": "9f8a629126a31224f6b1aa90d650cdc61f7568f2",
+      "head": "c4864570586f4c2f019797d3b0a9c4c76e93396b",
+      "base": "924a8da940ec0acefeb6d43e74f5669a8704d159",
+      "base_adjusted": true
+    },
+    {
+      "task": "07344bb5058d867b",
+      "repo": "juspay/hyperswitch",
+      "status": "available",
+      "supplied_base": "50cbe20ee1da0392f4f590bade9f866435356b87",
+      "head": "59ec03ceef191dcada50380ec20cd843b80a87b6",
+      "base": "9f334c1ebcf0e8ee15ae2af608fb8f27fab2a6b2",
+      "base_adjusted": true
+    },
+    {
+      "task": "0878e15bd00391c9",
+      "repo": "symfony/symfony",
+      "status": "available",
+      "supplied_base": "a57c946d3b8d477964da5303fa693a9b7c4e6227",
+      "head": "942f8fa5384d34f2b5c9bd1b73a169d8fd049fd5",
+      "base": "7d2e564ffdd807d31c5e60c174adc7930ee8ddcd",
+      "base_adjusted": true
+    },
+    {
+      "task": "0a5316cde1f9b21e",
+      "repo": "infiniflow/ragflow",
+      "status": "available",
+      "supplied_base": "b1c874698469ac999d210cd8cde59425781e4da2",
+      "head": "705123406ec7cd5eb1f9be26f6c5c31357aeffc9",
+      "base": "b271cc34b3e5fa24ca067d662b2b0ac4fb561c51",
+      "base_adjusted": true
+    },
+    {
+      "task": "0add507ee500923c",
+      "repo": "FreeCAD/FreeCAD",
+      "status": "available",
+      "supplied_base": "abb50a4daa43abee9e6b263dd82e5e876c978c6a",
+      "head": "a440ff7e4138c20ed2ac66977a199ebbf295e493",
+      "base": "3b502359353e2a74dee8a8bcfed5750b69f32cdc",
+      "base_adjusted": true
+    },
+    {
+      "task": "0afcfecf1c375106",
+      "repo": "elastic/elasticsearch",
+      "status": "available",
+      "supplied_base": "0a5a74c5e9dad3d62a8486e52422be2ae1295e03",
+      "head": "5e604e492648a95f7adef067aeb2b9fc2ca4a206",
+      "base": "971c87dc70b66d81faba990854d0c084fbe34823",
+      "base_adjusted": true
+    },
+    {
+      "task": "0c6706f9e6a496af",
+      "repo": "keycloak/keycloak",
+      "status": "unavailable",
+      "error": "Cannot resolve pinned merge base: gh: Not Found (HTTP 404)\n"
+    },
+    {
+      "task": "107a61daa995960a",
+      "repo": "dbeaver/dbeaver",
+      "status": "available",
+      "supplied_base": "1df2fe97207fe1346ca92ea9c41dd3fd13303001",
+      "head": "ed40132dcb3c6ab5502056b7de0e47c0858ec016",
+      "base": "0f78c420bd314d078cb8d58e4fb55572d2b090aa",
+      "base_adjusted": true
+    },
+    {
+      "task": "10daba1f95c1eebb",
+      "repo": "n8n-io/n8n",
+      "status": "available",
+      "supplied_base": "14f59373d2264e97d73474bed5964a6a405d8082",
+      "head": "61fc500fee842539e2a5011303147fdf5df0cd96",
+      "base": "cfea538f1cdb1a3db76915b485fbd315e092217c",
+      "base_adjusted": true
+    },
+    {
+      "task": "127ef519da59ed7c",
+      "repo": "timescale/timescaledb",
+      "status": "available",
+      "supplied_base": "d0fe7370082dbc57d391d5168705909809bd880f",
+      "head": "7148e5c7d90c9da819a8ca77b79664fac300ca60",
+      "base": "7173276f09a1bda9c9f50394a4d1a65a0346e1c3",
+      "base_adjusted": true
+    },
+    {
+      "task": "15a99519ff136ad2",
+      "repo": "immich-app/immich",
+      "status": "available",
+      "supplied_base": "10e569cc1c563ece2eb7e2581cef943829a72440",
+      "head": "91b3b6aebd3a02a4ac158b21ce469138df893178",
+      "base": "e0fc8734bfff7a41baeeacda3790a91c3bfd93bc",
+      "base_adjusted": true
+    },
+    {
+      "task": "16183f3165092ad2",
+      "repo": "juspay/hyperswitch",
+      "status": "available",
+      "supplied_base": "8e9bad6457449ef2a435be03a9f97acc2dd2108a",
+      "head": "5e0fa17a5e9e977daa4b896e1dfc2de61f526113",
+      "base": "34dd99d8050a84f0478cdb4fa0f0cc83608e52d9",
+      "base_adjusted": true
+    },
+    {
+      "task": "1626fb3e575dfe11",
+      "repo": "PowerShell/PowerShell",
+      "status": "available",
+      "supplied_base": "ce76ae1def6d5b00fff0d855ec01575121268ef3",
+      "head": "ea07b93a40f64274505e3a070c1fd91684ff2959",
+      "base": "ce76ae1def6d5b00fff0d855ec01575121268ef3",
+      "base_adjusted": false
+    },
+    {
+      "task": "168392115f7f1185",
+      "repo": "FreeCAD/FreeCAD",
+      "status": "available",
+      "supplied_base": "f001b8a10ac2206458f7db457a45c9b2853e7bff",
+      "head": "e59692501d1a08e7306189fed5c31b02553f7746",
+      "base": "81040d684d372f224269231de09c815fe6ca59ae",
+      "base_adjusted": true
+    },
+    {
+      "task": "17a239aa0476e760",
+      "repo": "astral-sh/uv",
+      "status": "unavailable",
+      "error": "Cannot resolve pinned merge base: gh: Not Found (HTTP 404)\n"
+    },
+    {
+      "task": "1bea571ae58af5bf",
+      "repo": "mpv-player/mpv",
+      "status": "available",
+      "supplied_base": "30869ddb904f800ad1b858ac99c5fb81690f0cb7",
+      "head": "dbd327d36fd0dc80ebd6e5517c102a92e31a0836",
+      "base": "5ba7ee513751dd005379a06fb627303e6fe1b3dd",
+      "base_adjusted": true
+    },
+    {
+      "task": "1cf9d7e0166a13c1",
+      "repo": "microsoft/semantic-kernel",
+      "status": "available",
+      "supplied_base": "fa96214dbc167080bec90a917c7d911a1f3539e4",
+      "head": "a712b62f7804121730a95d34195cad365eb350b7",
+      "base": "78a67933e3acb418a21f6794a0d25aca519eaff9",
+      "base_adjusted": true
+    },
+    {
+      "task": "1eda421ec8db4521",
+      "repo": "comfyanonymous/ComfyUI",
+      "status": "available",
+      "supplied_base": "6c0377f43e7b6ed58d48ae05cff9bc45b52ef5e0",
+      "head": "0bb60235132cc72daea81427107a40ba1ccb5ddf",
+      "base": "2cddbf0821c0e9b74993b2e2b546af2b0d57aa2c",
+      "base_adjusted": true
+    },
+    {
+      "task": "230099a7baaa11cf",
+      "repo": "n8n-io/n8n",
+      "status": "available",
+      "supplied_base": "3eb1c1c783a45a150fa7229d8f2590d3786f58ad",
+      "head": "77ece2e572096e6ad267e7f9363ebbf9f8ba46e8",
+      "base": "131baabb7fc660b00470ff1c5981ca65ee58753d",
+      "base_adjusted": true
+    },
+    {
+      "task": "2305130b28be2902",
+      "repo": "ClickHouse/ClickHouse",
+      "status": "available",
+      "supplied_base": "1c01feef2757648e0b1b801cf1f81c59de527bb6",
+      "head": "314352043db0170026d11475bcaf67c7bb4fc311",
+      "base": "26938d351af00dd87d23cf7778552631439b8ce2",
+      "base_adjusted": true
+    },
+    {
+      "task": "24e482edc7c859bf",
+      "repo": "FreeCAD/FreeCAD",
+      "status": "available",
+      "supplied_base": "17e56f6570a97aa9803b502b23cf27dc8be1da70",
+      "head": "eb761fd69cf1fb9c674e385bb1d419814526ba5a",
+      "base": "ce368cb7a0dd6a3f57e5cabc3e7745c5669683a9",
+      "base_adjusted": true
+    },
+    {
+      "task": "28332459d145835b",
+      "repo": "immich-app/immich",
+      "status": "available",
+      "supplied_base": "4d6d5537b713ca80bb2a670fdc7be66882b12d5c",
+      "head": "7e2009f038cbf3f26403af6582af3cf8ba91672f",
+      "base": "c3be74c450ba7d57ccfc9f6c0463478e579682a0",
+      "base_adjusted": true
+    },
+    {
+      "task": "294357ecbf10fc3c",
+      "repo": "cline/cline",
+      "status": "available",
+      "supplied_base": "b3abbd886e7e693c48b31a0af8046035bf014118",
+      "head": "f098af0f52bf1cdb7eb561c380caef5746b58d40",
+      "base": "8cdc4a936d64483f3123509ab3688f452fcd6d91",
+      "base_adjusted": true
+    },
+    {
+      "task": "2964a99192e2f39c",
+      "repo": "valkey-io/valkey",
+      "status": "available",
+      "supplied_base": "b5c7743971df5476acbdbbbd3b378496e885e1e4",
+      "head": "1379171021c18b009fa02c42088e82caf0e33203",
+      "base": "b5c7743971df5476acbdbbbd3b378496e885e1e4",
+      "base_adjusted": false
+    },
+    {
+      "task": "2aa4ea7b0a881805",
+      "repo": "langflow-ai/langflow",
+      "status": "available",
+      "supplied_base": "f9b2ce18a4945c04ab786e66e6fc10e4b49e2677",
+      "head": "b1cbdbad29eb3fe3895de1663b2e77b3943b1aef",
+      "base": "4b0c42e52076fb7cdca084a1ab06d46f87fecff1",
+      "base_adjusted": true
+    },
+    {
+      "task": "2daff4b6a6414d3f",
+      "repo": "mpv-player/mpv",
+      "status": "available",
+      "supplied_base": "5809d4d1bc54c3a3a32b38c7cf8a6ed90e91f7db",
+      "head": "0729afe8d7067f0e4d69000309ec6f3e24ac3926",
+      "base": "e4b64fba9c5c6ca97189f32c056d05c2b47cebd6",
+      "base_adjusted": true
+    },
+    {
+      "task": "2e735245ce730e97",
+      "repo": "ClickHouse/ClickHouse",
+      "status": "available",
+      "supplied_base": "25f2e13a8fc3ed6e6215ee7481677e1b8523ac4c",
+      "head": "f9987c89a4cfaa95269385f24323dc6f44cda6e9",
+      "base": "1b7dc9c25090cf8cd75eb92b951cc74033eccab0",
+      "base_adjusted": true
+    },
+    {
+      "task": "32040643da0f6b6d",
+      "repo": "immich-app/immich",
+      "status": "available",
+      "supplied_base": "6ba94ac2f2f78c871f56874a7c2ff61b2ff4a06b",
+      "head": "966c3f22d034c230a14bb21b02627ef6d00eec68",
+      "base": "6ba94ac2f2f78c871f56874a7c2ff61b2ff4a06b",
+      "base_adjusted": false
+    },
+    {
+      "task": "32329e96e303bd06",
+      "repo": "ollama/ollama",
+      "status": "available",
+      "supplied_base": "f53f4198c36d0a943de598ad91a20baa9481c5c5",
+      "head": "c2d08dd67a9bcf15e52a2f15b1fad888afffcd32",
+      "base": "ed443a03930a10bec6182c55091f0880baa1e620",
+      "base_adjusted": true
+    },
+    {
+      "task": "32c495382942a1f1",
+      "repo": "google-gemini/gemini-cli",
+      "status": "available",
+      "supplied_base": "7ffe8038efaa5bf263a2a933819bcd4badd37dc2",
+      "head": "e7ed0a410ae510cda8b53ea20f3d758bd90a0f00",
+      "base": "7ffe8038efaa5bf263a2a933819bcd4badd37dc2",
+      "base_adjusted": false
+    },
+    {
+      "task": "35ab6b085ad55acb",
+      "repo": "filamentphp/filament",
+      "status": "available",
+      "supplied_base": "e4a7ecf0e65574522eb9fbe70b7339f41de0bbe2",
+      "head": "871ec75815e1f92da141e9aef80f287f7779dfe7",
+      "base": "e4a7ecf0e65574522eb9fbe70b7339f41de0bbe2",
+      "base_adjusted": false
+    },
+    {
+      "task": "36a2c91005d7943a",
+      "repo": "opencv/opencv",
+      "status": "available",
+      "supplied_base": "16a3d37dc159dbcaaf8ee74cf63669f0203f9655",
+      "head": "e546382fc1cbb61a7679c0511303729844a70111",
+      "base": "16a3d37dc159dbcaaf8ee74cf63669f0203f9655",
+      "base_adjusted": false
+    },
+    {
+      "task": "38eafe2b7fef73b7",
+      "repo": "FreeCAD/FreeCAD",
+      "status": "available",
+      "supplied_base": "0c65673a6fd2421be8fbe613116077120adea068",
+      "head": "a050e422e23ce3eaee960b75ceff236b34f369b9",
+      "base": "fbb1225f909bd7de602d9cd1b540d8099ca3429a",
+      "base_adjusted": true
+    },
+    {
+      "task": "3978c6f2a87eaf72",
+      "repo": "n8n-io/n8n",
+      "status": "available",
+      "supplied_base": "291a39c87eb2bc228816d02c55a1f6857822006f",
+      "head": "ebe680fbcacd9210aa219ab01d98012ac1d6faae",
+      "base": "c3fff03945869778635d270085122fb01953d3b2",
+      "base_adjusted": true
+    },
+    {
+      "task": "3bef1de6b8fe07e4",
+      "repo": "keycloak/keycloak",
+      "status": "available",
+      "supplied_base": "8521b9952a989d0dac17697278610b053c613528",
+      "head": "805c204a9dbfb5b8128de8f70c9f3fbd6d6583f9",
+      "base": "b3b30a8620dcce0b0d5caee429d07789afbad147",
+      "base_adjusted": true
+    },
+    {
+      "task": "3dd4941dc54a8da4",
+      "repo": "elastic/elasticsearch",
+      "status": "available",
+      "supplied_base": "ba5a9c83310ce6fbe27ff251aba00e37fad1d205",
+      "head": "4d9b96f4ac1af0cb871f1d3b77169f9f1e83d194",
+      "base": "6b27e420fed187de0add194eb32bb940688af26f",
+      "base_adjusted": true
+    },
+    {
+      "task": "3e1060204ed2eed7",
+      "repo": "elastic/elasticsearch",
+      "status": "available",
+      "supplied_base": "47e352fda0567a682687fe926927cee3f631ea24",
+      "head": "10d682d9aa4b1c2976e1db769ba04cb15256da9e",
+      "base": "79297438ed2b6f2fb5315508157d6584c84f1760",
+      "base_adjusted": true
+    },
+    {
+      "task": "4079ebeedf390e37",
+      "repo": "nodejs/node",
+      "status": "available",
+      "supplied_base": "18b9120435287eafb1865102c6c4dc6a7cff5ede",
+      "head": "e8b6c183d46c41b2992c4f5cafceb7f9c6f8710d",
+      "base": "e57841f87e4cc3f4393a1c14cd8ca71dde11b99e",
+      "base_adjusted": true
+    },
+    {
+      "task": "41fd6e173c0c55ae",
+      "repo": "bluewave-labs/Checkmate",
+      "status": "available",
+      "supplied_base": "05dd5f7de27ae7f2139714f0bc577484642e2c77",
+      "head": "32b54ddf11ea27b8ed85d2139fe38e0dcb7f3d43",
+      "base": "841251d09eb6d512cf27806b5ed089a9ce873b68",
+      "base_adjusted": true
+    },
+    {
+      "task": "4416509a07d18536",
+      "repo": "elastic/elasticsearch",
+      "status": "available",
+      "supplied_base": "cc0e53e883ee7e0b136e58a0105103c1a7ffddf9",
+      "head": "a6a4623f4a0216b515a8cb323110305504431459",
+      "base": "d3f2956116eea89543dc4979bd3cdfc5c54d8bd7",
+      "base_adjusted": true
+    },
+    {
+      "task": "458e15cc4778234d",
+      "repo": "gofr-dev/gofr",
+      "status": "available",
+      "supplied_base": "d0300073f685bb1154f7437f3172799d31bfddbe",
+      "head": "c1a26ade6db7da96622c9bdca7674ef7094c122f",
+      "base": "717443dc91dbf04169789d41bd4998a6ac858a14",
+      "base_adjusted": true
+    },
+    {
+      "task": "46592675a99a77b1",
+      "repo": "wavetermdev/waveterm",
+      "status": "available",
+      "supplied_base": "ce9775c00c36ba290c7a6f5134c0ff7759def6eb",
+      "head": "4b7637fb17fb0f937d67f12a63f3f370a3343117",
+      "base": "ce9775c00c36ba290c7a6f5134c0ff7759def6eb",
+      "base_adjusted": false
+    },
+    {
+      "task": "473e4d3e1acc32c1",
+      "repo": "cline/cline",
+      "status": "available",
+      "supplied_base": "8f4c6038dd70ce02caaf7ae924dc28d5be63968e",
+      "head": "ca7f02b8cf8cd36d832a63e1c9ad892356c7df66",
+      "base": "9dc021a881852866d3ef5c9636b929a9e1b68f22",
+      "base_adjusted": true
+    },
+    {
+      "task": "475c95754d3b36b4",
+      "repo": "dbeaver/dbeaver",
+      "status": "available",
+      "supplied_base": "469e4265a58af95a6d5f4069515e029fc2891374",
+      "head": "dc67ca7cf486ceaf45559318cdcbca193847188d",
+      "base": "8627b84646d4ffa6a36c54e9cd5edec11035d945",
+      "base_adjusted": true
+    },
+    {
+      "task": "48313e8beec1fcaf",
+      "repo": "electron/electron",
+      "status": "available",
+      "supplied_base": "7083419361385dfcd762656f0227581aedc4f514",
+      "head": "100ad244b742d221ad129e96bef934e8128403a9",
+      "base": "32fea719b393c2757c4737386564c910d49b529e",
+      "base_adjusted": true
+    },
+    {
+      "task": "499f68509749d1bc",
+      "repo": "microsoft/typescript-go",
+      "status": "available",
+      "supplied_base": "bc3195e0f2727d11a48ed9fc61f37a90c9b7deb4",
+      "head": "b970689fe86e0b6ef4f5285b18343ddf16b294eb",
+      "base": "d851a61fc472fd4e50f0d23b84bd6f102bec3a6e",
+      "base_adjusted": true
+    },
+    {
+      "task": "4a96c00d6a8af442",
+      "repo": "mrdoob/three.js",
+      "status": "available",
+      "supplied_base": "bf4e6fcb64a1d6bdbaf975528595ac6873051641",
+      "head": "96ab0720fc65368e32ee3f2389cb192f96d8adff",
+      "base": "17d0b43abd9b20c7038d161bcaae81479a58c7ce",
+      "base_adjusted": true
+    },
+    {
+      "task": "4af558f5a768a385",
+      "repo": "comfyanonymous/ComfyUI",
+      "status": "unavailable",
+      "error": "Cannot resolve pinned merge base: gh: Not Found (HTTP 404)\n"
+    },
+    {
+      "task": "4bfc8321d8462568",
+      "repo": "gofr-dev/gofr",
+      "status": "available",
+      "supplied_base": "de79ab765d0d34d78a42ebdd50a21a6f26841b7f",
+      "head": "5e284aec0447be34c96a252e959067c8bcd9cd4c",
+      "base": "92564a7accc4dc1e7570c3dc044b6250510e1177",
+      "base_adjusted": true
+    },
+    {
+      "task": "4d712ab694dc0ada",
+      "repo": "ollama/ollama",
+      "status": "available",
+      "supplied_base": "4ea4d2b18952a104a47079df00ac0bfe4706f3aa",
+      "head": "2ed14f2a28867c017426b41a9ff6bfc52c981a43",
+      "base": "543240fb5f0eb1a5443fd2b45f857e7dd4dcbfed",
+      "base_adjusted": true
+    },
+    {
+      "task": "4d8af2d02f555459",
+      "repo": "elastic/elasticsearch",
+      "status": "available",
+      "supplied_base": "26e5373de1db0a9e7d72cbf79b2a4c6bb7d17cfd",
+      "head": "761281a81a4002518df11ee62e5b9e34355c8778",
+      "base": "1d9acc1a421e83776512b0606c6bd2bb95df750c",
+      "base_adjusted": true
+    },
+    {
+      "task": "518dd075de7587bb",
+      "repo": "browser-use/browser-use",
+      "status": "available",
+      "supplied_base": "e85a547378b236c9788802d28e816f10940a7e53",
+      "head": "72f1585f9add5b72e829eaee3b5bff684e0b08d3",
+      "base": "e85a547378b236c9788802d28e816f10940a7e53",
+      "base_adjusted": false
+    },
+    {
+      "task": "531839f5f6922aab",
+      "repo": "browser-use/browser-use",
+      "status": "available",
+      "supplied_base": "515b94225aa86c40dc2c20034055ab8bcc88c6ae",
+      "head": "aab7b3bb54e2b15ee3b32ad7de74c91fc8b22f52",
+      "base": "01abdc414b4bea9da34d10c2fb5383c870396f50",
+      "base_adjusted": true
+    },
+    {
+      "task": "544f4744e975904d",
+      "repo": "alibaba/spring-ai-alibaba",
+      "status": "available",
+      "supplied_base": "71e7eeb27dfe42c5a805da413ef6e9faf84fe9d0",
+      "head": "4bc73055c7b33f53433d9725eab5010b85a59632",
+      "base": "d81ba177cc8b3da5f18190c18f2de55b80bb5895",
+      "base_adjusted": true
+    },
+    {
+      "task": "559a980e236ccf5a",
+      "repo": "wavetermdev/waveterm",
+      "status": "available",
+      "supplied_base": "286783fb8e71cec6d2294bd871e5ccf8c798c646",
+      "head": "90a57d552d15f1b2a4d92cdfc3a4308efcf5c57b",
+      "base": "900f4a3ff7574246b188a716f55afe65694d5c40",
+      "base_adjusted": true
+    },
+    {
+      "task": "560b3fab4e51bcdf",
+      "repo": "google-gemini/gemini-cli",
+      "status": "available",
+      "supplied_base": "5a05fb0dd002481343aaab7736a871904bb07c6f",
+      "head": "0fa1bd7ac417366f321ed2554caeaef550321959",
+      "base": "bd0f085ae896e97373b451180f70ff551142fd7e",
+      "base_adjusted": true
+    },
+    {
+      "task": "58fe828a10272d3a",
+      "repo": "filamentphp/filament",
+      "status": "available",
+      "supplied_base": "8b44845f2bfab244f650d38e1b0ac00e733612e7",
+      "head": "912f080f3bf9873c1d059bcb9df485e3d8939220",
+      "base": "8b44845f2bfab244f650d38e1b0ac00e733612e7",
+      "base_adjusted": false
+    },
+    {
+      "task": "5a69f6a94dcbf96e",
+      "repo": "immich-app/immich",
+      "status": "available",
+      "supplied_base": "c664d99a348999d16cda45a8dd57db436b8f9fba",
+      "head": "d38f1f55f42d600d05058e70d6ccee9679623591",
+      "base": "f659ef4b7aeb20f2fe433abb7fc6f7b4d95bb0ea",
+      "base_adjusted": true
+    },
+    {
+      "task": "5c60d23e7a636ee2",
+      "repo": "filamentphp/filament",
+      "status": "available",
+      "supplied_base": "753ceeac007a0d0aa4423971b01d651288720873",
+      "head": "77874d0c3782a257101c3fb578144a6950f3dc9c",
+      "base": "753ceeac007a0d0aa4423971b01d651288720873",
+      "base_adjusted": false
+    },
+    {
+      "task": "5c7befd9a542a828",
+      "repo": "ClickHouse/ClickHouse",
+      "status": "available",
+      "supplied_base": "3d6e0982755b235c6b55f377894ff1652a5c8f99",
+      "head": "36ea28ab28fd93258143ab4312e60e2b5e244843",
+      "base": "4ff4869e3bdd97f7de69f51f994fc7089c6fd412",
+      "base_adjusted": true
+    },
+    {
+      "task": "5c7da9f1f543bccd",
+      "repo": "lvgl/lvgl",
+      "status": "available",
+      "supplied_base": "5f41926f0414c02f70547c50329969f7fe6a4b8d",
+      "head": "a0067e3984cc95bb3ed0dce9abb664ee6a01a199",
+      "base": "3f13398673c810ce5b3f7b21a7b89753f5e9ba97",
+      "base_adjusted": true,
+      "diff_shortstat": "2 files changed, 68 insertions(+)",
+      "changed_files": [
+        "src/misc/lv_text.c",
+        "tests/src/test_cases/test_txt.c"
+      ]
+    },
+    {
+      "task": "5e25195904216ee9",
+      "repo": "ollama/ollama",
+      "status": "available",
+      "supplied_base": "56dc316a57f07fbed80723d1ecd589da0906018e",
+      "head": "498792c9be023ebfdaa1e0dbc6ac85c0ff8c75b1",
+      "base": "aee28501b592e2fe98863212913ffa8fb22e1ca0",
+      "base_adjusted": true
+    },
+    {
+      "task": "5eaf9d977be3c676",
+      "repo": "opencv/opencv",
+      "status": "available",
+      "supplied_base": "459bb12466abdade062607ae54f3267adaef8063",
+      "head": "e3e45c86baa3c51def49961f5d77201ee97e4385",
+      "base": "fe9405e8c0341f67da8d804494d642cf296899c8",
+      "base_adjusted": true
+    },
+    {
+      "task": "5faed11a2389baf2",
+      "repo": "bitcoin/bitcoin",
+      "status": "available",
+      "supplied_base": "663a9cabf811e2fc53102bc6da00d09fc99d1d81",
+      "head": "e98c51fcce9ae3f441a416cab32a5c85756c6c64",
+      "base": "baa848b8d38187ce6b24a57cfadf1ea180209711",
+      "base_adjusted": true
+    },
+    {
+      "task": "60b65845a0d0c597",
+      "repo": "ollama/ollama",
+      "status": "available",
+      "supplied_base": "2db96c18e72289928e45704a77f96f7bdfaee30f",
+      "head": "af112d6365207a5a3f65136c7057d6bb98203c35",
+      "base": "2db96c18e72289928e45704a77f96f7bdfaee30f",
+      "base_adjusted": false
+    },
+    {
+      "task": "61f95c4ff2f77f04",
+      "repo": "ClickHouse/ClickHouse",
+      "status": "available",
+      "supplied_base": "83afa5c6704737ed4afc5a178f96bf49c39e5e4c",
+      "head": "40a4654d7b114f1d42f48680d57007ae80897cd1",
+      "base": "d144f444affac79d6b43b45fc1d68c46a7766750",
+      "base_adjusted": true
+    },
+    {
+      "task": "6359728e63b0d05b",
+      "repo": "ClickHouse/ClickHouse",
+      "status": "available",
+      "supplied_base": "e06542d23d77ca297014b40c7fd0f406f15fef81",
+      "head": "f9d51faa7cba634f38a711494003d404946b05de",
+      "base": "76957a2de2b46b54f45f87d3f2e814e774d4f85a",
+      "base_adjusted": true
+    },
+    {
+      "task": "691a2b77a4423d8a",
+      "repo": "bitcoin/bitcoin",
+      "status": "available",
+      "supplied_base": "ae024137bda9fe189f4e7ccf26dbaffd44cbbeb6",
+      "head": "4ba2e480ffa0b77113953bee4ff5c9349e277e7e",
+      "base": "b432e367427f1f9fe0f0a5800e31e496f00cd38d",
+      "base_adjusted": true
+    },
+    {
+      "task": "691abf26a5ed0c62",
+      "repo": "microsoft/PowerToys",
+      "status": "available",
+      "supplied_base": "e1474c1f3020e2615c438d82b29f48626f456a9f",
+      "head": "c1cedce10cfe7436da12580ea231d5837520ef69",
+      "base": "e1474c1f3020e2615c438d82b29f48626f456a9f",
+      "base_adjusted": false
+    },
+    {
+      "task": "6a7736ac448f452c",
+      "repo": "CherryHQ/cherry-studio",
+      "status": "available",
+      "supplied_base": "636c788e2ba413d21a5fd385c3ea4cc7e134e1be",
+      "head": "5644b00b87e07fa1acd84d4ec93f9f2fb1205090",
+      "base": "227ea3e39be11684d1720e9bf604539541f21a36",
+      "base_adjusted": true
+    },
+    {
+      "task": "6bb5bb3f6f0cff6d",
+      "repo": "microsoft/typescript-go",
+      "status": "available",
+      "supplied_base": "a9efe52c52001ea5b49d2ae8d7b0fa32ec8339f3",
+      "head": "892b4a3f6b701352047ceb019fc0683ab1146bb3",
+      "base": "5e6bd1efcfb0020fc221d06492248db780d68eb1",
+      "base_adjusted": true
+    },
+    {
+      "task": "6cd571973b768b5e",
+      "repo": "ClickHouse/ClickHouse",
+      "status": "available",
+      "supplied_base": "e29021aed71bfebb76c0305f554375061adb8bf9",
+      "head": "5fb6ee38d2d7d2fc6e1a67005b12d3b9aaac418f",
+      "base": "fe23559f719b77a1f8395ebcaafd778ae7183b6e",
+      "base_adjusted": true
+    },
+    {
+      "task": "6f94f4f3474d57d5",
+      "repo": "n8n-io/n8n",
+      "status": "available",
+      "supplied_base": "9627409d223cbff5d8b8a90e796c39b6124a736d",
+      "head": "c8d45ad42aebf937a8347aa32a84ca63416bfdd4",
+      "base": "9627409d223cbff5d8b8a90e796c39b6124a736d",
+      "base_adjusted": false
+    },
+    {
+      "task": "70dd945195c4c406",
+      "repo": "kestra-io/kestra",
+      "status": "available",
+      "supplied_base": "bfcfb2ac16dd8f198a99fef43072cb178f9a1d8e",
+      "head": "0ec45f028467c99d8d1efeee6c201210d9433e6d",
+      "base": "2e09777790d4a64d746175f94f8e2861844aaede",
+      "base_adjusted": true
+    },
+    {
+      "task": "711f08e0e12ea40f",
+      "repo": "ClickHouse/ClickHouse",
+      "status": "available",
+      "supplied_base": "8a04621f436a36b35346ff474fb980469b61647d",
+      "head": "d67628cd7e7aeeba2a60bea273c5cfc08714120c",
+      "base": "66394a7495d9ce9bb9defe27185358d402cef8d2",
+      "base_adjusted": true
+    },
+    {
+      "task": "71434604b2fe89a3",
+      "repo": "ollama/ollama",
+      "status": "available",
+      "supplied_base": "92b96d54efd6b49322b7cf046f9a0dc16b00cd0a",
+      "head": "b6002f6b6c69370f8c18a9e6c1cafa8463273a6b",
+      "base": "17a023f34b9ec81afd39aca36f3dcd488c4d48ea",
+      "base_adjusted": true
+    },
+    {
+      "task": "729eb509a159dff8",
+      "repo": "astral-sh/uv",
+      "status": "available",
+      "supplied_base": "041c7a5e63d5559ce5571a30e177c072b1b357b2",
+      "head": "61b521f4e9a1e8bdba760394740814f25cc108c2",
+      "base": "041c7a5e63d5559ce5571a30e177c072b1b357b2",
+      "base_adjusted": false
+    },
+    {
+      "task": "75adb80d60c07f96",
+      "repo": "FreeCAD/FreeCAD",
+      "status": "available",
+      "supplied_base": "01241245a1d92a8db69fab0db4c2053b5e1227c1",
+      "head": "870d7f5385af5d377994479ce6ad017465bdad3d",
+      "base": "d84d9c9bd19eff174a6a5de29282be5808ff1be4",
+      "base_adjusted": true
+    },
+    {
+      "task": "7698bb3dcea682c5",
+      "repo": "electron/electron",
+      "status": "available",
+      "supplied_base": "d6f4982522efd5917b44d1ceed418e4a0ee7824e",
+      "head": "2cc56562e22cd36c70f0b632c3297d62c3c58b06",
+      "base": "22b7403cd1beb2aa95bec223ddd6f328c18b7f8c",
+      "base_adjusted": true
+    },
+    {
+      "task": "77dc69e8e8d25055",
+      "repo": "opencv/opencv",
+      "status": "available",
+      "supplied_base": "868fc5c581228f8f47bf4bc3ee84427acc99226a",
+      "head": "79afad939ecfaa332af0541db473fa94f8f425b6",
+      "base": "4ad4bd5dc09b343b2be6c8137b563f143d68584d",
+      "base_adjusted": true
+    },
+    {
+      "task": "77e5d8f48ddb34c3",
+      "repo": "dotnet/aspnetcore",
+      "status": "available",
+      "supplied_base": "8bb2b2067815996d9a8224ee38aa80a79f797827",
+      "head": "742f022e92563bd6fb87d1c752f25fd14e1b2a43",
+      "base": "1b5d54eb39283b0d028841bd4a73fe8ebaa4abd7",
+      "base_adjusted": true
+    },
+    {
+      "task": "7c4df3c2314bbdc1",
+      "repo": "kestra-io/kestra",
+      "status": "available",
+      "supplied_base": "a716094a9d3c3522fb40ea988b3dab2763d7519c",
+      "head": "3c2a2765fcd06d7fe127e362ddc9a706d4073047",
+      "base": "dc64d81dd0f1d9832df6e69883a33c95dff5398d",
+      "base_adjusted": true
+    },
+    {
+      "task": "7c54856903d0659a",
+      "repo": "ollama/ollama",
+      "status": "available",
+      "supplied_base": "c2f5d6662ba696b94455eaaa298a797d56fdca5c",
+      "head": "0b52f186fb4af8fa7d4f6a71967f922eb6b69cdc",
+      "base": "16fca86c4a6c43e2752062e7f82d20f00d9fd292",
+      "base_adjusted": true
+    },
+    {
+      "task": "7c58a597bb004536",
+      "repo": "valkey-io/valkey",
+      "status": "available",
+      "supplied_base": "23fb9f2b5162752fbf42d892c6ff311a346565b8",
+      "head": "866fa4a4c9635bae6f0a6b59a78954083ff5ff1a",
+      "base": "374718b2a365ca69f715d542709b7d71540b1387",
+      "base_adjusted": true
+    },
+    {
+      "task": "7d8f86ad79b6ae2e",
+      "repo": "immich-app/immich",
+      "status": "available",
+      "supplied_base": "584e5894bfd4fe356e790fa9781ccee4e5224874",
+      "head": "5f4759196534661bd332085514878d0efbb7ce84",
+      "base": "92f0973a46acd813fd595fb6fdbf8cf143992b51",
+      "base_adjusted": true
+    },
+    {
+      "task": "7dea1c2f8088b4c3",
+      "repo": "cline/cline",
+      "status": "available",
+      "supplied_base": "07d20574868b2ebb51c95c30a7a81b3793f0f07e",
+      "head": "7d18fb9df620c61420c6939df22fb6f7af836bb2",
+      "base": "23a0d4164651f039da6c730dac07a4a47689513e",
+      "base_adjusted": true
+    },
+    {
+      "task": "7f1cf29cd3f22367",
+      "repo": "symfony/symfony",
+      "status": "available",
+      "supplied_base": "0b4d21c3f91dd2cd2cc49739ab31a1457cf001ea",
+      "head": "2b9721f04744fb213808f754ac98cd563384b3e5",
+      "base": "47745f322e3a6c36b57f6ba686dfca9db6eae7e2",
+      "base_adjusted": true
+    },
+    {
+      "task": "8032dfa4f9fd2ad4",
+      "repo": "cline/cline",
+      "status": "available",
+      "supplied_base": "398bc87a64800e021966868243be2f09be72e73c",
+      "head": "2195a689b787a963bdacc35d348f4590c30a2692",
+      "base": "0ec447c9922dd928c660470842a0236a0e385073",
+      "base_adjusted": true
+    },
+    {
+      "task": "8053eb23c7204432",
+      "repo": "PowerShell/PowerShell",
+      "status": "available",
+      "supplied_base": "2259f56c0786574cbde8624d031e778028352372",
+      "head": "ec952ce3b70c87885ed756ffca2bec128f07c51b",
+      "base": "311674b9a5e52091635d0e9d4bcfaec7aaa6e8f1",
+      "base_adjusted": true
+    },
+    {
+      "task": "8061a30a1b4fddae",
+      "repo": "gofr-dev/gofr",
+      "status": "available",
+      "supplied_base": "44e3eeb2786ad4d333dc1f528fb104236693d060",
+      "head": "dc0b3e630423b72cb9b2f273fdc18a5c11d12984",
+      "base": "30116f05e9b88763fabc862af0a0f3a8a83a0c5b",
+      "base_adjusted": true
+    },
+    {
+      "task": "8097b955e864be65",
+      "repo": "lvgl/lvgl",
+      "status": "available",
+      "supplied_base": "244b3b996e0b331468cf5967c937029535af569c",
+      "head": "e526b2a1faa4672eeb3610b466ecc25b1abb220b",
+      "base": "2e3e1ea29406128732c97ece9a92814843a051c1",
+      "base_adjusted": true
+    },
+    {
+      "task": "80e9d225d2c0e78b",
+      "repo": "kestra-io/kestra",
+      "status": "available",
+      "supplied_base": "01a77aff0422884ed7b18ba8d00a0495d0bab88e",
+      "head": "06e7c6e48e22420da5bb0bf3188bc00f73974c9a",
+      "base": "e36ee1d6ba2f99402ebd4a71e356e3e071f0557c",
+      "base_adjusted": true,
+      "diff_shortstat": "6 files changed, 237 insertions(+), 6 deletions(-)",
+      "changed_files": [
+        "core/src/main/java/io/kestra/core/models/property/Property.java",
+        "core/src/main/java/io/kestra/core/utils/TruthUtils.java",
+        "core/src/main/java/io/kestra/plugin/core/execution/Assert.java",
+        "core/src/main/java/io/kestra/plugin/core/output/OutputValues.java",
+        "core/src/test/java/io/kestra/plugin/core/execution/AssertTest.java",
+        "core/src/test/resources/flows/valids/assert.yaml"
+      ]
+    },
+    {
+      "task": "82805dd2e9f4b26e",
+      "repo": "microsoft/typescript-go",
+      "status": "available",
+      "supplied_base": "af2ba7365ad3e2f572ddb95a439b0220eccc06b1",
+      "head": "45c0de96a08812aff07974b859bc2327e7fe25ed",
+      "base": "a06d95b0fe0346851ada34b05d1af901b2e28ab3",
+      "base_adjusted": true
+    },
+    {
+      "task": "863b074324ce6e09",
+      "repo": "cline/cline",
+      "status": "available",
+      "supplied_base": "4d8bdf29458db722a2bce1dfacc50771959b32fa",
+      "head": "cb4d5c90460885942cbbae0298b95f4ee5682086",
+      "base": "283d7d6928755ce5f62827e25c437a7a77964549",
+      "base_adjusted": true
+    },
+    {
+      "task": "86800e33617adcec",
+      "repo": "n8n-io/n8n",
+      "status": "available",
+      "supplied_base": "aae55fe7ac77594444c3405161555a517902c68b",
+      "head": "93216919462181f52d6994f8f20a9a478716545f",
+      "base": "fa488f15619f798a0360c96492f2928ac661d9ee",
+      "base_adjusted": true
+    },
+    {
+      "task": "87026bdc664d71a1",
+      "repo": "appwrite/appwrite",
+      "status": "available",
+      "supplied_base": "d205ac457960f73d781547540cde1732f69076ac",
+      "head": "710b8bda565c411ecb23e8b670d0ba7f45d2b3f3",
+      "base": "e267283fa9981f6f1e7af73d77437ad0bec5a255",
+      "base_adjusted": true
+    },
+    {
+      "task": "88cb5bc4295afe4c",
+      "repo": "ppy/osu",
+      "status": "available",
+      "supplied_base": "19e9bffc11f026ebff2dc2831668e606c701f71f",
+      "head": "748ab3d4863f6ea4bf6a3fffccb50e5cd616937b",
+      "base": "366f2469efcddd825baef8c41e03099bab9e0acb",
+      "base_adjusted": true
+    },
+    {
+      "task": "8932f3d4838e5564",
+      "repo": "vllm-project/vllm",
+      "status": "available",
+      "supplied_base": "7a8987dac5f0ed0c798a73e8b4ec8f5e640bc63a",
+      "head": "075f1b5b8015e343f25b45d36ccff571cb39739b",
+      "base": "dd66fd2b01e1195b7ccc8ffcd4b5d49ff1946a56",
+      "base_adjusted": true
+    },
+    {
+      "task": "89815484f505ec09",
+      "repo": "FreeCAD/FreeCAD",
+      "status": "available",
+      "supplied_base": "ab225f5672cbe45404299437d1613c308b68900b",
+      "head": "82fef4a22503dd3affdd39e7120b6f71e9423f86",
+      "base": "f3e1e6cec065f0295e38d36a68e0390f1b977a32",
+      "base_adjusted": true
+    },
+    {
+      "task": "89eeb028ae0546c7",
+      "repo": "dotnet/aspnetcore",
+      "status": "available",
+      "supplied_base": "f83c97fa0b91f83bd20511d1abf235dc48b596e2",
+      "head": "0ce67cdee87e9fee014ba95c11e8e36b8913041c",
+      "base": "f83c97fa0b91f83bd20511d1abf235dc48b596e2",
+      "base_adjusted": false,
+      "diff_shortstat": "5 files changed, 50 insertions(+), 65 deletions(-)",
+      "changed_files": [
+        "src/Servers/HttpSys/src/NativeMethods.txt",
+        "src/Servers/IIS/IIS/src/NativeMethods.txt",
+        "src/Shared/HttpSys/NativeInterop/SocketAddress.cs",
+        "src/Shared/HttpSys/RequestProcessing/NativeRequestContext.cs",
+        "src/Shared/test/Shared.Tests/NativeMethods.txt"
+      ]
+    },
+    {
+      "task": "9341e77586112144",
+      "repo": "FreeCAD/FreeCAD",
+      "status": "available",
+      "supplied_base": "730e07db5d2acafe7723eb89c83641375c375bc3",
+      "head": "f8cd64328c49510285490dfd9872253ce7a53040",
+      "base": "730e07db5d2acafe7723eb89c83641375c375bc3",
+      "base_adjusted": false
+    },
+    {
+      "task": "935f1975a1682c91",
+      "repo": "ClickHouse/ClickHouse",
+      "status": "unavailable",
+      "error": "Cannot resolve pinned merge base: gh: Not Found (HTTP 404)\n"
+    },
+    {
+      "task": "93b4576e8dd873b3",
+      "repo": "elastic/elasticsearch",
+      "status": "available",
+      "supplied_base": "078f7ff9f7134a9c3011106e7b742a9fd8f04d56",
+      "head": "e38d20c726cffb1ef9563d3146951a5356596464",
+      "base": "930b4ab9957ed4a6376bcac7ba17f7bb2e82d125",
+      "base_adjusted": true
+    },
+    {
+      "task": "9439e011d63cda67",
+      "repo": "cline/cline",
+      "status": "available",
+      "supplied_base": "a1bf1f95a30ca95581d9811488636aec42dd2f80",
+      "head": "419534ccd4241fc11827741eb0d76ba0c9d21277",
+      "base": "a1bf1f95a30ca95581d9811488636aec42dd2f80",
+      "base_adjusted": false
+    },
+    {
+      "task": "944e06f5c89922f8",
+      "repo": "langflow-ai/langflow",
+      "status": "available",
+      "supplied_base": "5bcf4d001f1174ed9e63b7115f10e5dbe1bcca9f",
+      "head": "bcfe6f9ded091cd360b3212b6e9f5a58cbcdac5e",
+      "base": "e15fddd3aaac4b1773ea09f60d63b81591894f7a",
+      "base_adjusted": true
+    },
+    {
+      "task": "95478d066b58047b",
+      "repo": "langflow-ai/langflow",
+      "status": "available",
+      "supplied_base": "d035e41e631f0da97bdc0e93e7afdae78d5e94da",
+      "head": "9513d152197e5336fbc00eb6b891f1ffb25ad62d",
+      "base": "22e24fa718a511e657c7c120721fa129f3c3b677",
+      "base_adjusted": true
+    },
+    {
+      "task": "981fde547b92b65e",
+      "repo": "FreeCAD/FreeCAD",
+      "status": "available",
+      "supplied_base": "382720b82e4c6c81f7e1cdd3a33272047d7a3642",
+      "head": "699b45c086f53858897aa8c688bbedaf570c644f",
+      "base": "53c4c2ef50870fd7a540b9511548b97a73f399b2",
+      "base_adjusted": true
+    },
+    {
+      "task": "9837306c399a6d56",
+      "repo": "immich-app/immich",
+      "status": "available",
+      "supplied_base": "55f4e93456ab7415082e342af9ad5cabd52562a6",
+      "head": "9032c7e021872a913e28de2e79bd9ab9806e7413",
+      "base": "15d431ba6a9caf6ba8f4a97ea357bfcd00c7245b",
+      "base_adjusted": true
+    },
+    {
+      "task": "98864545daf787ab",
+      "repo": "mpv-player/mpv",
+      "status": "available",
+      "supplied_base": "5ba7ee513751dd005379a06fb627303e6fe1b3dd",
+      "head": "ff45a8103e3c5ec3e786b950b4852c2750de936f",
+      "base": "a55ae5d6cdba0f96968b56e91a3999db40e31e61",
+      "base_adjusted": true
+    },
+    {
+      "task": "9b4502d6a1afe3d3",
+      "repo": "elastic/elasticsearch",
+      "status": "available",
+      "supplied_base": "edb3818ecc0ff0c34a63dcac533f51cfee4c4443",
+      "head": "902352ac82dfa1d0b0a54ef7f0d86d6733691ba5",
+      "base": "dbbcb09244cd65b52c13f78e500deb5fdcd3edd9",
+      "base_adjusted": true
+    },
+    {
+      "task": "9cd71aaa1fee3c8c",
+      "repo": "unionlabs/union",
+      "status": "available",
+      "supplied_base": "efab2bedc6beb4e1bb01906cba9e0dabd3072f13",
+      "head": "d840723278f1d4cecc02ac540385725a1c54ca84",
+      "base": "1d8a1fee19472dc91a17a453fe463cfe3337dd8e",
+      "base_adjusted": true
+    },
+    {
+      "task": "9cda1fae85d74492",
+      "repo": "elastic/elasticsearch",
+      "status": "available",
+      "supplied_base": "3594ade2a9ce3dac2abda77add51cc88990ce43a",
+      "head": "2adcb2d510ac8667f771842572c4b2c8bcaf2992",
+      "base": "b8d741765f1a38d07bb503a6129899ac13242222",
+      "base_adjusted": true
+    },
+    {
+      "task": "9d959530c070f99b",
+      "repo": "elastic/elasticsearch",
+      "status": "available",
+      "supplied_base": "fdfe63eb372a01b91a5b43eb5555c52731a69687",
+      "head": "e355340162f24705db5e48ea2cf0a867490ae001",
+      "base": "a2b0d96778589ce5478f3a2870341e899d138545",
+      "base_adjusted": true
+    },
+    {
+      "task": "9e8488293cc299b0",
+      "repo": "timescale/timescaledb",
+      "status": "available",
+      "supplied_base": "9382a90adac7a889c1df0d821a12ba1d29c8dcba",
+      "head": "5ab9b1295e6bdce4834005e3738074b3a844eeb4",
+      "base": "8479ba738aa1d4848c3efef06c4cfc8d7a95802c",
+      "base_adjusted": true
+    },
+    {
+      "task": "9f0beb9234d40bcc",
+      "repo": "sveltejs/svelte",
+      "status": "available",
+      "supplied_base": "e4987d2a9f36b33f3934725723f9c4cc998ef278",
+      "head": "4bf1f915d3374721f8a1655b1a151c1c423b1a3c",
+      "base": "c4d4349d0a89c9588e06c8ccc142ef2063582f55",
+      "base_adjusted": true
+    },
+    {
+      "task": "a0471dcf4ebbddfd",
+      "repo": "elastic/elasticsearch",
+      "status": "available",
+      "supplied_base": "4ac8d55ff7c5612413e4a45e14a2b39f3e85f3a9",
+      "head": "a3bac5f2d4020183019a47d8d64c08123f7ec25d",
+      "base": "4ac8d55ff7c5612413e4a45e14a2b39f3e85f3a9",
+      "base_adjusted": false
+    },
+    {
+      "task": "a0f0681c2df50933",
+      "repo": "mrdoob/three.js",
+      "status": "available",
+      "supplied_base": "1fc010cb7bd1e17d94c1a33ba8dacdf9e34193cb",
+      "head": "7388f600209ce8a98f7211cd0e93a170b6e98d61",
+      "base": "1fc010cb7bd1e17d94c1a33ba8dacdf9e34193cb",
+      "base_adjusted": false
+    },
+    {
+      "task": "a2b03f11da370899",
+      "repo": "vllm-project/vllm",
+      "status": "available",
+      "supplied_base": "5e125e74d1b9739025ccb81106e28ce9b0dd4ea5",
+      "head": "a800045d0e2473ce173865edb83967cd210dec4c",
+      "base": "5e125e74d1b9739025ccb81106e28ce9b0dd4ea5",
+      "base_adjusted": false
+    },
+    {
+      "task": "a2b73b302dcff231",
+      "repo": "google-gemini/gemini-cli",
+      "status": "available",
+      "supplied_base": "809b933d8150c29154062e4d596cd916258022fc",
+      "head": "c6e624883852318b71baa2a060c933bb5de591ef",
+      "base": "570b0086b606d2a6d55a2bdcd08b8a91c8092c8d",
+      "base_adjusted": true
+    },
+    {
+      "task": "a3179e8a861a5573",
+      "repo": "sveltejs/svelte",
+      "status": "available",
+      "supplied_base": "2af7ba21563f1b7f011ffa9f0c08e4acb473eef3",
+      "head": "44bec4c8b172a47ff300f754463555bbb694bb05",
+      "base": "2af7ba21563f1b7f011ffa9f0c08e4acb473eef3",
+      "base_adjusted": false
+    },
+    {
+      "task": "a3208e4cdc1c6e9c",
+      "repo": "elastic/elasticsearch",
+      "status": "available",
+      "supplied_base": "fcf040857f04ef064a06d80191fca112d0ba8f04",
+      "head": "5e318eba16c2327289af2e96b9c099ec7469acfa",
+      "base": "63258f49bfc4a9895f40fac8da7ae676a1840aeb",
+      "base_adjusted": true
+    },
+    {
+      "task": "a3f16759bdb8115f",
+      "repo": "mrdoob/three.js",
+      "status": "available",
+      "supplied_base": "de413e2112ff1ae80599f145b101354a1476976c",
+      "head": "b55b9e97f6d0f5829e4d8fc364949e72b0d9e98c",
+      "base": "de413e2112ff1ae80599f145b101354a1476976c",
+      "base_adjusted": false
+    },
+    {
+      "task": "a48f8dcdd92cacec",
+      "repo": "vllm-project/vllm",
+      "status": "available",
+      "supplied_base": "f4962a6d55a340ebb569d377c842deff7611d8f7",
+      "head": "6217b0c46176fa51196d862e02e1b3722eefa4de",
+      "base": "f4962a6d55a340ebb569d377c842deff7611d8f7",
+      "base_adjusted": false
+    },
+    {
+      "task": "ab37a6684e36bd14",
+      "repo": "infiniflow/ragflow",
+      "status": "available",
+      "supplied_base": "469460483665000f522b6c9a6583bb34f17a954b",
+      "head": "2d06022b78536bd22a0fd83f38804f39aa34cce8",
+      "base": "409310aae90c12ad8a85320c4a71b2108485edc9",
+      "base_adjusted": true
+    },
+    {
+      "task": "abd77020b7e456a1",
+      "repo": "linera-io/linera-protocol",
+      "status": "available",
+      "supplied_base": "ad508025a9d05552a1c8ac1ba4e71a0062ebb556",
+      "head": "8fb32bb8a463a3b19e291426f83833027739f868",
+      "base": "1468fa524c9d9cdada5334c599252212573f5154",
+      "base_adjusted": true
+    },
+    {
+      "task": "addb1ff5f49e8794",
+      "repo": "lvgl/lvgl",
+      "status": "available",
+      "supplied_base": "d2ed41dda1618049a037df2639b9d28578847195",
+      "head": "4a57db33476f1caf3e85726a6b1e189c68c1f36b",
+      "base": "e150297232acb283717f5d22e49e39c80ebb5667",
+      "base_adjusted": true
+    },
+    {
+      "task": "ae93964091cc499c",
+      "repo": "vllm-project/vllm",
+      "status": "available",
+      "supplied_base": "c3bf9bad11193ee684ed6083b6692d0b5bf2bac7",
+      "head": "3fe18934d7f33b98812d7402463fe171c24efc77",
+      "base": "ca94d7fa007d113f2daf74e2f2278c03be676e93",
+      "base_adjusted": true
+    },
+    {
+      "task": "b05e00584be12528",
+      "repo": "ClickHouse/ClickHouse",
+      "status": "unavailable",
+      "error": "Cannot resolve pinned merge base: gh: Not Found (HTTP 404)\n"
+    },
+    {
+      "task": "b250acbddca9034a",
+      "repo": "n8n-io/n8n",
+      "status": "available",
+      "supplied_base": "ef550104cdceb8113381c24fabb63d7e0f6fa6a4",
+      "head": "f523897785e1a45484b31c9bb16e66e060553601",
+      "base": "4c0e19f637821ac4f2a734c74f7e593ee7951694",
+      "base_adjusted": true
+    },
+    {
+      "task": "b446c09b6805b919",
+      "repo": "nextcloud/server",
+      "status": "available",
+      "supplied_base": "4aa4972550bec08faf477113f223475f7fb3e5d2",
+      "head": "51b5ea92ccb5f4683b0f52840a01031e1ed0baa3",
+      "base": "c3ddd1da46c9f75071f61d3cf7381570297a74d6",
+      "base_adjusted": true
+    },
+    {
+      "task": "b45d0c7b942e1398",
+      "repo": "comfyanonymous/ComfyUI",
+      "status": "available",
+      "supplied_base": "c7b25784b141a298d8ee5f0d830a29da6e8a3d54",
+      "head": "4dcd698e489da69294ee01de0350a9a02e3e4b41",
+      "base": "c7b25784b141a298d8ee5f0d830a29da6e8a3d54",
+      "base_adjusted": false
+    },
+    {
+      "task": "b587c4cd499f60c5",
+      "repo": "laravel/framework",
+      "status": "available",
+      "supplied_base": "2e5054a19ba55b335bf8df43a8ae7e032244f671",
+      "head": "180c25ff94ae2dff26d2ca5f8bf779af1e8fc8c2",
+      "base": "1472088e7026f8d87d3c38dfc1bc7e023329a039",
+      "base_adjusted": true
+    },
+    {
+      "task": "b8f5489c04e3f26e",
+      "repo": "gofr-dev/gofr",
+      "status": "available",
+      "supplied_base": "7f1760b083ea23ffd95fdf83467bdfa21735df81",
+      "head": "b9cdcbb2b9fc78499d15d51ffbb7c861592b0efe",
+      "base": "567a9ca6e318ed76523533cdfc47c6199f1e5ac6",
+      "base_adjusted": true
+    },
+    {
+      "task": "b9273812d2887c6e",
+      "repo": "keycloak/keycloak",
+      "status": "unavailable",
+      "error": "Cannot resolve pinned merge base: gh: Not Found (HTTP 404)\n"
+    },
+    {
+      "task": "b99cf4ec894c7841",
+      "repo": "valkey-io/valkey",
+      "status": "available",
+      "supplied_base": "78bcc0a2cfb33ec940bfb14cb12ea10efa3af93a",
+      "head": "ecb3abd53e891861ce996506689336b6442ec8fb",
+      "base": "12ec3d59327166e112cd8e4650cbdf978adbaaf2",
+      "base_adjusted": true
+    },
+    {
+      "task": "b9fbd8e6d3ac15f1",
+      "repo": "keycloak/keycloak",
+      "status": "available",
+      "supplied_base": "ad511cbc538f1d9727d17cc423420abc50367af4",
+      "head": "04ad5d530007517b60e2bf8706542556078d17f7",
+      "base": "00d556d747d61d20bbc92185e9d63da20bb85200",
+      "base_adjusted": true
+    },
+    {
+      "task": "bbca4fc2d4422bd8",
+      "repo": "microsoft/typescript-go",
+      "status": "available",
+      "supplied_base": "da4e121142cd3f891785b573a194b9caaaa01d55",
+      "head": "1a84d8d5705df98fd1e1f81d9d3115a7a203509d",
+      "base": "da4e121142cd3f891785b573a194b9caaaa01d55",
+      "base_adjusted": false
+    },
+    {
+      "task": "bc4e6ad70ab684e6",
+      "repo": "vllm-project/vllm",
+      "status": "available",
+      "supplied_base": "d8037867313eef09779b265ea4bace76d2d118ba",
+      "head": "134705b1474ddcfac234a0a01313874f7c8b59bc",
+      "base": "7489ec0bab2904dcc4001af59a942a16756fdbbc",
+      "base_adjusted": true
+    },
+    {
+      "task": "bcd78f35191278f1",
+      "repo": "ClickHouse/ClickHouse",
+      "status": "available",
+      "supplied_base": "80e66f08662739d8eaaccb40ef75c573572bb8ba",
+      "head": "73ecc7d809300ed1c29e1078712c531ebddcb181",
+      "base": "9e13a594de549fd477e1b90be9fbd57068889548",
+      "base_adjusted": true
+    },
+    {
+      "task": "bce8b8d58b00f62d",
+      "repo": "electron/electron",
+      "status": "available",
+      "supplied_base": "a42afaa8665b6d1b3a344918c60853184a97060e",
+      "head": "6084595c5608226e961d251bfb5ec138de8022ca",
+      "base": "2a51a997ebd60d9e093ecb58dfb791361e87c161",
+      "base_adjusted": true
+    },
+    {
+      "task": "bd5ef11ef1c179b0",
+      "repo": "ClickHouse/ClickHouse",
+      "status": "available",
+      "supplied_base": "1ac5c4a6a23b4742624d64db210f10ca95133b11",
+      "head": "3eee8866fb55acab61eaba6dc9eebd847f483913",
+      "base": "280ecea7c6e906888b0cb3bd3a84fa5c23a43cb9",
+      "base_adjusted": true
+    },
+    {
+      "task": "be5e2faf344d2794",
+      "repo": "comfyanonymous/ComfyUI",
+      "status": "available",
+      "supplied_base": "832e3f5ca3c357e527fdf811502357bd2798425e",
+      "head": "b55c2247654476fbc744e572ba7a834fd9378745",
+      "base": "fca304debf5a4e6c71f8def10ac41cf69519fde3",
+      "base_adjusted": true
+    },
+    {
+      "task": "c0afc85583834f7e",
+      "repo": "elastic/elasticsearch",
+      "status": "available",
+      "supplied_base": "4b868b0e11f4a59d608523c57d1a62b870ac8e0e",
+      "head": "bef908cb3aaf20210b267551df1210ad881722c5",
+      "base": "4f030efcd50781fe6e624dc08046b834786edb4a",
+      "base_adjusted": true
+    },
+    {
+      "task": "c44837d0411df0cc",
+      "repo": "symfony/symfony",
+      "status": "available",
+      "supplied_base": "e06b10c4f0088e2966c510d335531f7daed61915",
+      "head": "647870557cf275de666557e552e11e9a295b9d4a",
+      "base": "e06b10c4f0088e2966c510d335531f7daed61915",
+      "base_adjusted": false
+    },
+    {
+      "task": "c4b5bb13cbb47c8f",
+      "repo": "libsdl-org/SDL",
+      "status": "available",
+      "supplied_base": "71303b41bf89c4bb68dbe1bed12fd2ee1dc0dd41",
+      "head": "15267271865f73c996719238425f1604fc2fa205",
+      "base": "71303b41bf89c4bb68dbe1bed12fd2ee1dc0dd41",
+      "base_adjusted": false
+    },
+    {
+      "task": "c55d9da2f2e10e5a",
+      "repo": "valkey-io/valkey",
+      "status": "available",
+      "supplied_base": "ea2e48a807e1d4a1a5a684a2a699eda1934a0c6f",
+      "head": "36f37c0bafa72c091a9a3725b9a026a056130892",
+      "base": "06990c2e6360c90e5e0b1b5aa4e7708b13955851",
+      "base_adjusted": true
+    },
+    {
+      "task": "c5ece92e6c86005d",
+      "repo": "elastic/elasticsearch",
+      "status": "available",
+      "supplied_base": "3c264cff967750ff7cb581defa42b0d69bb31fc6",
+      "head": "dc8943ff2d735c9cd71adef644378ca2850db34f",
+      "base": "bede881840643d36010595d19db22803824723d0",
+      "base_adjusted": true
+    },
+    {
+      "task": "c6ddf849922615be",
+      "repo": "infiniflow/ragflow",
+      "status": "available",
+      "supplied_base": "8362ab405c35d260dd2328dc207aefcf30778f66",
+      "head": "f189316eae1c199a5891f7a8bc47d53bb1b5c818",
+      "base": "487aed419e393122558770b9df0c65e18412cc88",
+      "base_adjusted": true
+    },
+    {
+      "task": "c97771ac6d8caca5",
+      "repo": "langflow-ai/langflow",
+      "status": "available",
+      "supplied_base": "a8f6ee4af97fe594eb2c84b655abc549f6d7c741",
+      "head": "623929065f9ae45792afce2eb3185dad353df78e",
+      "base": "3d5c00c613cbeb162044778ec2ad15b3032e4d02",
+      "base_adjusted": true
+    },
+    {
+      "task": "cebdeb40c37e8f66",
+      "repo": "browser-use/browser-use",
+      "status": "available",
+      "supplied_base": "fa461585f1fc2d4a430e68e6c115a12f4936fe73",
+      "head": "0b21e50ca640581ecd46990475c8b223eaa05045",
+      "base": "b50bb2216721b82d81e0fda8fb50a31266e09ce4",
+      "base_adjusted": true
+    },
+    {
+      "task": "d09dc433580fa55d",
+      "repo": "lvgl/lvgl",
+      "status": "available",
+      "supplied_base": "344ba9fe99b487f7f5164900679d56acf2d8bff2",
+      "head": "9cce37c219f95701fecc44f74595aa9c6effbdba",
+      "base": "344ba9fe99b487f7f5164900679d56acf2d8bff2",
+      "base_adjusted": false
+    },
+    {
+      "task": "d2d23b56d8076131",
+      "repo": "laravel/framework",
+      "status": "available",
+      "supplied_base": "6d94b16fd5f4f72bb741f9b900b83179c8ab46c9",
+      "head": "0a5238acfc4ca99c363283bf3bb16e20905f2a39",
+      "base": "6d94b16fd5f4f72bb741f9b900b83179c8ab46c9",
+      "base_adjusted": false
+    },
+    {
+      "task": "d30fd555d1739be5",
+      "repo": "valkey-io/valkey",
+      "status": "available",
+      "supplied_base": "7fa784a27562940d2995fc6e3d6938940d81e4b6",
+      "head": "8b2137d6cd7c8b898352b8bcb035402958d92707",
+      "base": "980a80115908d19c97b241bb9d62ec4f4fb18b2d",
+      "base_adjusted": true
+    },
+    {
+      "task": "d4507196d6ca38b4",
+      "repo": "elastic/elasticsearch",
+      "status": "available",
+      "supplied_base": "7c46556e2137a92e7d92ddf40af0ae5388c1e888",
+      "head": "a9973f67256e21340a8b00039531e69b724d0856",
+      "base": "0cc08a9196f75b3bcd630a55331578b1fc335b74",
+      "base_adjusted": true
+    },
+    {
+      "task": "d572d2744dad8b38",
+      "repo": "dotnet/aspnetcore",
+      "status": "available",
+      "supplied_base": "7ba02e8ac71eeba562476953d5ff6030b8eda765",
+      "head": "8ac940ff581aa344ab8f859874f6d4c0ecaec6b6",
+      "base": "3fe06183a8d3ef32de0d16863d232d5652b1fe9b",
+      "base_adjusted": true
+    },
+    {
+      "task": "d603a43fd2c18f0c",
+      "repo": "juspay/hyperswitch",
+      "status": "available",
+      "supplied_base": "b26e845198407f3672a7f80d8eea670419858e0e",
+      "head": "0231de6ae6795ef7fa85e5ab87b6fe46a4955333",
+      "base": "24beaa224a08301b40ee18c617cbf116049eb3d5",
+      "base_adjusted": true
+    },
+    {
+      "task": "d6b4ed7860af5cab",
+      "repo": "keycloak/keycloak",
+      "status": "unavailable",
+      "error": "Cannot resolve pinned merge base: gh: Not Found (HTTP 404)\n"
+    },
+    {
+      "task": "d7207c2399d9e2ce",
+      "repo": "immich-app/immich",
+      "status": "available",
+      "supplied_base": "b845184c80295603e3a02dfad84ff2755d417aff",
+      "head": "b7a12558bc8e69c9c96b9a5b12f61f94689ea0e3",
+      "base": "d0014bdf94feecf84b375499a8e48bb9fa47a8b3",
+      "base_adjusted": true
+    },
+    {
+      "task": "d787edb36a7d49fc",
+      "repo": "microsoft/typescript-go",
+      "status": "available",
+      "supplied_base": "3a3ff237cf7ad91bcdb604271f6135762aed9365",
+      "head": "100dbc5127e723c4108efc02a179d9aec5fce32a",
+      "base": "8a218b02a52b13d0ca8264a4c897c6dbd0b2b4d5",
+      "base_adjusted": true
+    },
+    {
+      "task": "d89239d643297b33",
+      "repo": "dbeaver/dbeaver",
+      "status": "available",
+      "supplied_base": "24ad3c4030412df3d9c843c405e90a0b1e2ad5dd",
+      "head": "bc3ac7bb47092a934b344791d8aa3a1c41e6c8f7",
+      "base": "2125ab9048023375ae49aa66f65be384f128d4a3",
+      "base_adjusted": true
+    },
+    {
+      "task": "dc74ffae972c1a7d",
+      "repo": "gofr-dev/gofr",
+      "status": "available",
+      "supplied_base": "c2ab1eb3308afa4f29842f0a982751bf65c059d0",
+      "head": "2c0c0997cad66a1ee1e47f95db6a830394157c00",
+      "base": "ca741320534061d5e4550931949e27543b6c69bf",
+      "base_adjusted": true
+    },
+    {
+      "task": "de32d525ac90d992",
+      "repo": "openai/codex",
+      "status": "available",
+      "supplied_base": "d6182becbe155776b159270fe4a5e88d607f0c5e",
+      "head": "8c952af20fe791cc0c5d0a59089d3329968b4373",
+      "base": "3f40fbc0a886ef54f494a1ff5963971bc42c036a",
+      "base_adjusted": true
+    },
+    {
+      "task": "e8bc5e910d4098f4",
+      "repo": "google-gemini/gemini-cli",
+      "status": "available",
+      "supplied_base": "de968877895a8ae5f0edb83a43b37fa190cc8ec9",
+      "head": "77ea28a234023019ddda3f4a5f7a81b3514d3eb8",
+      "base": "273e74c09da89492d16fc076cfbff4d043eafa4c",
+      "base_adjusted": true
+    },
+    {
+      "task": "e906db6a681118f6",
+      "repo": "FreeCAD/FreeCAD",
+      "status": "available",
+      "supplied_base": "79008331b30d098b2c32e59752e24e0705b350bc",
+      "head": "ec3da2e93e3fd8f69f113ca14abf892dfb86c11b",
+      "base": "9a6a98f824436656cae242ae26b043f78411ebba",
+      "base_adjusted": true
+    },
+    {
+      "task": "eb00e58a1ca205dd",
+      "repo": "facebook/react",
+      "status": "available",
+      "supplied_base": "88b976740467f9dfabae03c79a8eff9033c35050",
+      "head": "be58f26f9a6e579d8df36d901a59249d9ac1393f",
+      "base": "8e9a5fc6c1a6252ca1727ab8fe0d4ee13f2568ec",
+      "base_adjusted": true
+    },
+    {
+      "task": "eb44ceb833a294a7",
+      "repo": "ppy/osu",
+      "status": "available",
+      "supplied_base": "605979e790eb0aabdf5e8d6c8a182974697bc3a9",
+      "head": "87697a72e333d1468a35d4a3fec388319cc16e2a",
+      "base": "78e9463f63873c6c2b2324f29f24a934242539de",
+      "base_adjusted": true
+    },
+    {
+      "task": "eb649bbe1dd54d81",
+      "repo": "alibaba/spring-ai-alibaba",
+      "status": "available",
+      "supplied_base": "76c06b58a4d9e8ee3fe3c0269a046987ad0502e5",
+      "head": "3555a95e7b888335d9f72e432eb4f9fb9640e8cd",
+      "base": "67d55b967da90edfc8ccfdab7f914454bb908e57",
+      "base_adjusted": true
+    },
+    {
+      "task": "ed016b1996ad862b",
+      "repo": "facebook/react",
+      "status": "available",
+      "supplied_base": "99563e91736e9de473c4865d5cb6fd9eb1a26bcb",
+      "head": "b045f18e378341876ee69e729fc855cab501c3cd",
+      "base": "2980f27779cf37a9656b25418a3c5cfca989e244",
+      "base_adjusted": true
+    },
+    {
+      "task": "ed1ef07d84a218b4",
+      "repo": "ClickHouse/ClickHouse",
+      "status": "available",
+      "supplied_base": "cb7d649b965c4049bf97942db7125cce1154ca38",
+      "head": "79224f240cf020f73a9f492ce293d046fc0b7949",
+      "base": "6a1676ef28d3522eb4f74ad3423ad09752c232dc",
+      "base_adjusted": true
+    },
+    {
+      "task": "ee92e2bdb779bd22",
+      "repo": "timescale/timescaledb",
+      "status": "available",
+      "supplied_base": "09513b064bc823c5525d82c242d9affe0a308e17",
+      "head": "f84194cb231ad14a2f03b5ead75e99d64826972f",
+      "base": "709131f3d5aafb41493ab142c4fc7d8b06715391",
+      "base_adjusted": true
+    },
+    {
+      "task": "f039eb337b1c575e",
+      "repo": "comfyanonymous/ComfyUI",
+      "status": "unavailable",
+      "error": "Cannot resolve pinned merge base: gh: Not Found (HTTP 404)\n"
+    },
+    {
+      "task": "f07798370c971769",
+      "repo": "google-gemini/gemini-cli",
+      "status": "available",
+      "supplied_base": "6e4236bf7681b2a2cba5630a8dd0a0d5a200a0df",
+      "head": "d64b61ef89f01ecdc0e095a995d47522245a0065",
+      "base": "0534ca74d4e67b00ed51e9f8bf568efc3ecaf834",
+      "base_adjusted": true
+    },
+    {
+      "task": "f1b1ddb9e6fdd30f",
+      "repo": "gofr-dev/gofr",
+      "status": "available",
+      "supplied_base": "ba0316277a22f508ed645951705f53d151552916",
+      "head": "49ab39432cf4892ee84569099b8065dfe45fae92",
+      "base": "4d679f47e1525868cfeee249f981b18f054a1824",
+      "base_adjusted": true,
+      "diff_shortstat": "4 files changed, 322 insertions(+), 170 deletions(-)",
+      "changed_files": [
+        "pkg/gofr/datasource/pubsub/nats/client.go",
+        "pkg/gofr/datasource/pubsub/nats/client_test.go",
+        "pkg/gofr/datasource/pubsub/nats/connection_manager.go",
+        "pkg/gofr/datasource/pubsub/nats/connection_manager_test.go"
+      ]
+    },
+    {
+      "task": "f29d49a7c08aafb2",
+      "repo": "keycloak/keycloak",
+      "status": "unavailable",
+      "error": "Cannot resolve pinned merge base: gh: Not Found (HTTP 404)\n"
+    },
+    {
+      "task": "f413dc83e52cdc4a",
+      "repo": "mudler/LocalAI",
+      "status": "available",
+      "supplied_base": "78533d7230bdb5e352e325c15d0d53f38428b08e",
+      "head": "e466450c007539a2b1e4d2951c6756ff004a2b52",
+      "base": "20edd44463c15baa305d8cb988f05a5600baa13b",
+      "base_adjusted": true
+    },
+    {
+      "task": "f480b652d7e7e3cf",
+      "repo": "infiniflow/ragflow",
+      "status": "available",
+      "supplied_base": "0a42e5777eb966b26aaf8f2a7d593ae99a4aa87a",
+      "head": "a63caa1087852ada98964678be26b7c4d8363af6",
+      "base": "e2b66628f4728aeda0c1db5aa8e75d5d6729f3db",
+      "base_adjusted": true
+    },
+    {
+      "task": "f4c250d28fe17c70",
+      "repo": "linera-io/linera-protocol",
+      "status": "available",
+      "supplied_base": "c4a8ac301274ccdfc8d0fc87871d557534a8405f",
+      "head": "024925dfbeff5daaecdd2cd733cda2825eff1bb7",
+      "base": "73816f6f8c07708c474394c610f4f32f88be0e7b",
+      "base_adjusted": true
+    },
+    {
+      "task": "f53ca8894f45bb66",
+      "repo": "microsoft/typescript-go",
+      "status": "available",
+      "supplied_base": "15def0236938e25ec7822755444f4d58c68045be",
+      "head": "ae447d3b2a6db00072941e1992a09981b6096061",
+      "base": "15def0236938e25ec7822755444f4d58c68045be",
+      "base_adjusted": false
+    },
+    {
+      "task": "f6a1ad1e552a8845",
+      "repo": "cline/cline",
+      "status": "available",
+      "supplied_base": "0262e13ac48bbbc29f6c76b6b9a72e7e2ed2eb4b",
+      "head": "d0a8db831cbe657faf792f00c0e3325de0b75fb4",
+      "base": "e84f2ff962f708a68390bc855cf9cd07228a3637",
+      "base_adjusted": true
+    },
+    {
+      "task": "f729140b3744eded",
+      "repo": "bluewave-labs/Checkmate",
+      "status": "available",
+      "supplied_base": "7c369e84052aaee15a6dedf8928b5af4c869037b",
+      "head": "29e03a6294edfe43b49eba20fe49099cef601d34",
+      "base": "7c369e84052aaee15a6dedf8928b5af4c869037b",
+      "base_adjusted": false,
+      "diff_shortstat": "3 files changed, 225 insertions(+)",
+      "changed_files": [
+        ".github/scripts/download-translations.js",
+        ".github/workflows/README.md",
+        ".github/workflows/poeditor-sync.yml"
+      ]
+    },
+    {
+      "task": "f884317ee1495aaf",
+      "repo": "wavetermdev/waveterm",
+      "status": "available",
+      "supplied_base": "3beb14aa6bdd9118c43cdd75adca32616619451b",
+      "head": "61b0fb4baec87c6fa91bdeadc43fab75fd29eb61",
+      "base": "07d07472db28fc6f4e3cd5cf71305cd9cffc0cef",
+      "base_adjusted": true
+    },
+    {
+      "task": "ff91f54b2024100d",
+      "repo": "google-gemini/gemini-cli",
+      "status": "available",
+      "supplied_base": "53f8617b249c9f0443f5082a293a30504a118030",
+      "head": "4c150ab4befb2a727b493d732d8d3d01f388e492",
+      "base": "0d65baf9283138da56cdf08b00058ab3cf8cbaf9",
+      "base_adjusted": true
+    },
+    {
+      "task": "ff97a40385025f97",
+      "repo": "dotnet/aspnetcore",
+      "status": "available",
+      "supplied_base": "e7d49f52363753a4faa2a22538eace7a923382ce",
+      "head": "2f372e8ff137aa24114269576fc1912f12ff5402",
+      "base": "e7d49f52363753a4faa2a22538eace7a923382ce",
+      "base_adjusted": false
+    },
+    {
+      "task": "ffd7321e992e2d23",
+      "repo": "libsdl-org/SDL",
+      "status": "available",
+      "supplied_base": "ab34ea5a2684766e510de1daf8ae44c41b6af704",
+      "head": "96dfef35c4b0b89f2f8d9c2ecc4f5e3a25d3e7a0",
+      "base": "ab34ea5a2684766e510de1daf8ae44c41b6af704",
+      "base_adjusted": false
+    }
+  ]
+}

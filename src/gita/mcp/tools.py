@@ -15,12 +15,10 @@ from ..context import (
     entity_diff,
     expand,
     expand_matches,
-    focus,
     normalize_entity_query,
     suggest_entities,
 )
 from ..context.answer import DEFAULT_BUDGET as ANSWER_BUDGET
-from ..context.answer import compose
 from ..context.rank import Intent
 from ..context.resolve import Ambiguous, resolve_entity
 from ..index.model import IndexContractError
@@ -78,26 +76,6 @@ def _open(repo_path: str, *revs: str | None) -> Repo:
     return repo
 
 
-def _suggestions(changeset, omitted: list[str] | None = None) -> list[dict[str, str]]:
-    """What an agent can usefully call next, targeting omitted entities first."""
-    material = changeset.material()
-    if omitted:
-        by_id = {c.entity.id: c for c in material}
-        out: list[dict[str, str]] = []
-        for entity_id in omitted[:_MAX_SUGGESTIONS]:
-            change = by_id.get(entity_id)
-            action = ("gita_expand" if change and change.entity.is_container
-                      else "gita_show")
-            out.append({"tool": action, "entity": entity_id})
-        return out
-    out = []
-    for change in material[:_MAX_SUGGESTIONS]:
-        entity = change.entity
-        action = "gita_expand" if entity.is_container else "gita_show"
-        out.append({"tool": action, "entity": entity.id})
-    return out
-
-
 @_guard
 def diff_tool(repo: str, base: str = DEFAULT_BASE, head: str | None = DEFAULT_HEAD,
               budget: int = DEFAULT_BUDGET, filter: str = "",
@@ -106,88 +84,23 @@ def diff_tool(repo: str, base: str = DEFAULT_BASE, head: str | None = DEFAULT_HE
               scope: str | None = None, generation: str | None = None) -> dict[str, Any]:
     """A complete answer in one call: summary, files, entities and the code.
 
-    Pass the task you are working on as ``intent`` -- the entities it names are
-    ranked first, and nothing is hidden by doing so.
-
     Returns `next` only when the budget forced something out; otherwise there is
     nothing left to drill into and a follow-up call would waste a whole turn.
     """
-    if (scope is not None or generation is not None) and not indexed:
-        raise ValueError("scope and generation require indexed=true")
-    if indexed or patch:
-        payload = api.diff(
-            repo, base=base, head=head, budget=budget, filter=filter,
-            interface_only=interface_only, brief=brief, intent=intent,
-            patch=patch, indexed=indexed, scope=scope, generation=generation,
-            surface="mcp",
+    payload = api.diff(
+        repo, base=base, head=head, budget=budget, filter=filter,
+        interface_only=interface_only, brief=brief, intent=intent,
+        patch=patch, indexed=indexed, scope=scope, generation=generation,
+        surface="mcp",
+    )
+    if not patch and "error" not in payload:
+        omitted = payload.get("omitted") or []
+        payload["next"] = (
+            [{"tool": "gita_show", "entity": entity_id}
+             for entity_id in omitted[:_MAX_SUGGESTIONS]]
+            if payload.get("truncated") else []
         )
-        if not patch and "error" not in payload:
-            omitted = payload.get("omitted") or []
-            payload["next"] = (
-                [{"tool": "gita_show", "entity": entity_id}
-                 for entity_id in omitted[:_MAX_SUGGESTIONS]]
-                if payload.get("truncated") else []
-            )
-        return payload
-    repository = _open(repo, base, head)
-    changeset = diff_revisions(repository, base, head)
-    selected = focus(changeset, filter, interface_only)
-    parsed = Intent.parse(intent)
-    all_material = changeset.material()
-    if (filter.strip() or interface_only) and not selected.material() and all_material:
-        changed_files = sorted({c.entity.path for c in all_material})
-        label = (f"filter '{filter.strip()}'" if filter.strip()
-                 else "interface_only=true")
-        if filter.strip() and interface_only:
-            label = f"filter '{filter.strip()}' with interface_only=true"
-        file_word = "file" if len(changed_files) == 1 else "files"
-        text = (f"no material changes matched {label} "
-                f"({len(all_material)} material changes across "
-                f"{len(changed_files)} {file_word})")
-        suggestions = (suggest_entities([c.entity.id for c in all_material], filter)
-                       if filter.strip() else [])
-        return {
-            "base": base,
-            "head": head,
-            "answer": text,
-            "tokens": count_tokens(text),
-            "budget": budget,
-            "truncated": False,
-            "detailed": [],
-            "omitted": [],
-            "capped_by_raw": False,
-            "intent_terms": list(parsed.terms),
-            "files_changed": changeset.files_changed,
-            "noise_filtered": len(changeset) - len(all_material),
-            "changes": [],
-            "next": [],
-            "available_files": changed_files[:20],
-            "suggestions": suggestions,
-        }
-
-    result = compose(repository, base, head, selected, budget=budget,
-                     detail=not brief, intent=parsed, surface="mcp")
-
-    return {
-        "base": base,
-        "head": head,
-        "answer": result.text,
-        "tokens": result.tokens,
-        "budget": budget,
-        "truncated": result.truncated,
-        "detailed": result.detailed,
-        "omitted": result.omitted,
-        "capped_by_raw": result.capped_by_raw,
-        "intent_terms": list(parsed.terms),
-        "files_changed": changeset.files_changed,
-        "noise_filtered": len(changeset) - len(all_material),
-        "changes": [
-            {"id": c.entity.id, "kind": c.kind.value,
-             "interface": c.affects_interface}
-            for c in selected.material()
-        ],
-        "next": _suggestions(selected, result.omitted) if result.truncated else [],
-    }
+    return payload
 
 
 @_guard
@@ -285,29 +198,27 @@ def history_tool(repo: str, entity: str | None = None, base: str | None = None,
 
 
 @_guard
-def id_tool(repo: str, entity: str, scope: str | None = None,
-            generation: str | None = None, at: str | None = None,
-            historical: bool = False, limit: int = 20, cursor: str | None = None,
-            budget: int = DEFAULT_BUDGET, provenance: bool = False) -> dict[str, Any]:
-    """Resolve a name, locator or identity prefix without guessing ambiguous matches."""
-    return api.resolve_id(
-        repo, entity, scope=scope, generation=generation, at=at,
-        historical=historical, limit=limit, cursor=cursor, budget=budget,
-        provenance=provenance,
-    )
-
-
-@_guard
-def entity_tool(repo: str, entity: str, scope: str | None = None,
-                generation: str | None = None, at: str | None = None,
-                historical: bool = False, include_source: bool = True,
-                limit: int = 20, budget: int = DEFAULT_BUDGET,
+def entity_tool(repo: str, entity: str | None = None, path: str | None = None,
+                scope: str | None = None, generation: str | None = None,
+                at: str | None = None, historical: bool = False,
+                include_source: bool = True, limit: int = 20,
+                cursor: str | None = None, budget: int = DEFAULT_BUDGET,
                 provenance: bool = False) -> dict[str, Any]:
-    """One-shot lookup: identity, lifecycle state, occurrence, and exact committed source.
+    """One-shot lookup for one entity (identity, state, location, exact source) or all entities in a file.
 
-    Accepts a bare name, ``path::name`` locator, ``eid1_``/``oeid1_`` prefix, or
-    short ``occ1_`` occurrence prefix. Ambiguity returns candidates without guessing.
+    Pass ``entity`` (bare name, ``path::name`` locator, ``eid1_``/``oeid1_`` prefix,
+    or short ``occ1_`` occurrence prefix) to inspect one entity, or pass ``path``
+    to list all indexed entities in a repository-relative file.
     """
+    if path is not None and entity is not None:
+        raise ValueError("Supply either entity or path, not both")
+    if path is not None:
+        return api.entities(
+            repo, path, at=at, scope=scope or "default", generation=generation,
+            limit=limit, cursor=cursor, budget=budget, provenance=provenance,
+        )
+    if not entity:
+        raise ValueError("Supply either entity or path")
     return api.entity(
         repo, entity, scope=scope, generation=generation, at=at,
         historical=historical, include_source=include_source, limit=limit,
@@ -335,142 +246,10 @@ def index_tool(repo: str, action: str = "status", scope: str | None = None,
     )
 
 
-@_guard
-def state_tool(repo: str, eid: str, at: str | None = None, scope: str = "default",
-               generation: str | None = None, budget: int = DEFAULT_BUDGET,
-               provenance: bool = False) -> dict[str, Any]:
-    """State of a full EID at a committed revision: present, removed, absent or unknown."""
-    return api.state(
-        repo, eid, at=at, scope=scope, generation=generation, budget=budget,
-        provenance=provenance,
-    )
-
-
-@_guard
-def entities_tool(repo: str, path: str, at: str | None = None, scope: str = "default",
-                  generation: str | None = None, limit: int = 20, cursor: str | None = None,
-                  budget: int = DEFAULT_BUDGET, provenance: bool = False) -> dict[str, Any]:
-    """Page exact occurrences in a repository-relative file at a pinned revision."""
-    return api.entities(
-        repo, path, at=at, scope=scope, generation=generation, limit=limit,
-        cursor=cursor, budget=budget, provenance=provenance,
-    )
-
-
-@_guard
-def source_tool(repo: str, occurrence: dict[str, Any] | str, at: str | None = None,
-                scope: str = "default", generation: str | None = None,
-                budget: int = DEFAULT_BUDGET, provenance: bool = False) -> dict[str, Any]:
-    """Retrieve exact committed bytes from a returned occurrence dict or short ``occ1_`` ID.
-
-    Content is UTF-8 text when lossless, otherwise base64. A budget error is
-    returned rather than truncating source. Occurrence dicts pin their generation.
-    """
-    return api.source(
-        repo, occurrence, at=at, scope=scope, generation=generation, budget=budget,
-        provenance=provenance,
-    )
-
-
-@_guard
-def related_tool(repo: str, entity: str, scope: str | None = None,
-                 generation: str | None = None, at: str | None = None,
-                 limit: int = 15, min_co_changes: int = 1,
-                 min_confidence: float = 0.0, max_commit_entities: int = 50,
-                 include_removed: bool = False, budget: int = DEFAULT_BUDGET,
-                 provenance: bool = False) -> dict[str, Any]:
-    """Top historically co-changed entities and tests for one resolved entity.
-
-    Mined from the indexed entity event log (historical co-change, not a static
-    call graph). Works across files and languages and survives entity renames.
-    """
-    return api.related(
-        repo, entity, scope=scope, generation=generation, at=at, limit=limit,
-        min_co_changes=min_co_changes, min_confidence=min_confidence,
-        max_commit_entities=max_commit_entities, include_removed=include_removed,
-        budget=budget, provenance=provenance,
-    )
-
-
-@_guard
-def impact_tool(repo: str, base: str = "HEAD", head: str | None = None,
-                scope: str | None = None, generation: str | None = None,
-                limit: int = 20, min_co_changes: int = 2,
-                min_confidence: float = 0.3, max_commit_entities: int = 50,
-                budget: int = DEFAULT_BUDGET, provenance: bool = False) -> dict[str, Any]:
-    """Historically coupled live entities NOT yet modified in ``base..head`` or worktree.
-
-    Pass base="HEAD", head=null (the default) to inspect uncommitted edits;
-    pass base/head (or base="main...HEAD") for a committed range. Evaluates
-    co-change strictly on history at or before the base commit (leakage-free).
-    """
-    return api.impact(
-        repo, base=base, head=head, scope=scope, generation=generation,
-        limit=limit, min_co_changes=min_co_changes,
-        min_confidence=min_confidence, max_commit_entities=max_commit_entities,
-        budget=budget, provenance=provenance,
-    )
-
-
-@_guard
-def hotspots_tool(repo: str, scope: str | None = None,
-                  generation: str | None = None, at: str | None = None,
-                  since: str | None = None, limit: int = 20,
-                  path_filter: str | None = None, category: str | None = None,
-                  include_removed: bool = False, max_commit_entities: int = 50,
-                  budget: int = DEFAULT_BUDGET, provenance: bool = False) -> dict[str, Any]:
-    """Rank repository entities by churn, recency, signature instability, and oscillations.
-
-    Supports time or commit windows via ``since`` (e.g., ``"30d"``, ``"90d"``,
-    ``"50"``, ``"2026-08-01"``, or a commit SHA), optional ``path_filter``
-    substring, and ``category`` (``code``, ``test``, ``config``, or ``doc``).
-    """
-    return api.hotspots(
-        repo, scope=scope, generation=generation, at=at, since=since,
-        limit=limit, path_filter=path_filter, category=category,
-        include_removed=include_removed, max_commit_entities=max_commit_entities,
-        budget=budget, provenance=provenance,
-    )
-
-
-@_guard
-def context_tool(repo: str, entity: str, scope: str | None = None,
-                 generation: str | None = None, at: str | None = None,
-                 history_limit: int = 5, related_limit: int = 8,
-                 include_source: bool = True, include_patches: bool = True,
-                 include_worktree: bool = True, max_source_lines: int = 160,
-                 max_patch_lines: int = 30, max_commit_entities: int = 50,
-                 budget: int = 3000, provenance: bool = False) -> dict[str, Any]:
-    """Flagship one-shot pre-edit briefing for one entity (< 3,000 tokens default).
-
-    Returns identity + span + source, live single-file working-tree delta (if
-    dirty), churn/oscillation/revert risk & repo percentile, last N material
-    commits with patches, and top historically coupled siblings & tests. Never
-    guesses on ambiguity; reports trimmed fields explicitly under ``budget``.
-    """
-    return api.context(
-        repo, entity, scope=scope, generation=generation, at=at,
-        history_limit=history_limit, related_limit=related_limit,
-        include_source=include_source, include_patches=include_patches,
-        include_worktree=include_worktree, max_source_lines=max_source_lines,
-        max_patch_lines=max_patch_lines, max_commit_entities=max_commit_entities,
-        budget=budget, provenance=provenance,
-    )
-
-
 TOOLS = {
     "gita_diff": diff_tool,
-    "gita_expand": expand_tool,
     "gita_show": show_tool,
     "gita_history": history_tool,
-    "gita_id": id_tool,
     "gita_entity": entity_tool,
-    "gita_context": context_tool,
-    "gita_hotspots": hotspots_tool,
-    "gita_related": related_tool,
-    "gita_impact": impact_tool,
     "gita_index": index_tool,
-    "gita_state": state_tool,
-    "gita_source": source_tool,
-    "gita_entities": entities_tool,
 }

@@ -1,0 +1,70 @@
+{
+  "at": "2026-09-19T06:14:40.521099+00:00",
+  "tasks": 10,
+  "comparisons": 95,
+  "agreement": 1.0,
+  "disagreements": [],
+  "score_changes": [],
+  "audited": [
+    {
+      "task": "1cf9d7e0166a13c1",
+      "pairs": 6,
+      "disagreements": 0,
+      "input_order_changed": false
+    },
+    {
+      "task": "1eda421ec8db4521",
+      "pairs": 8,
+      "disagreements": 0,
+      "input_order_changed": true
+    },
+    {
+      "task": "4079ebeedf390e37",
+      "pairs": 4,
+      "disagreements": 0,
+      "input_order_changed": true
+    },
+    {
+      "task": "4d712ab694dc0ada",
+      "pairs": 64,
+      "disagreements": 0,
+      "input_order_changed": true
+    },
+    {
+      "task": "58fe828a10272d3a",
+      "pairs": 0,
+      "disagreements": 0,
+      "input_order_changed": false
+    },
+    {
+      "task": "8032dfa4f9fd2ad4",
+      "pairs": 8,
+      "disagreements": 0,
+      "input_order_changed": true
+    },
+    {
+      "task": "89815484f505ec09",
+      "pairs": 0,
+      "disagreements": 0,
+      "input_order_changed": false
+    },
+    {
+      "task": "9b4502d6a1afe3d3",
+      "pairs": 0,
+      "disagreements": 0,
+      "input_order_changed": true
+    },
+    {
+      "task": "d603a43fd2c18f0c",
+      "pairs": 4,
+      "disagreements": 0,
+      "input_order_changed": false
+    },
+    {
+      "task": "ee92e2bdb779bd22",
+      "pairs": 1,
+      "disagreements": 0,
+      "input_order_changed": false
+    }
+  ]
+}

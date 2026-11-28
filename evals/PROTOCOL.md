@@ -1,9 +1,8 @@
 # Paired AACR review evaluation, v1
 
-This historical protocol was frozen before benchmark model calls. It evaluates code-review
+This protocol is frozen before benchmark model calls. It evaluates code-review
 issue detection, **not general coding task completion**. A good result is not
-assumed. The study used product revision `8b812d4`, not the current release.
-Recorded outcomes are summarized separately in [RESULTS.md](RESULTS.md).
+assumed. Product code remains at `8b812d4`.
 
 ## Dataset and selection
 
@@ -18,7 +17,8 @@ Recorded outcomes are summarized separately in [RESULTS.md](RESULTS.md).
   **Pre-confirmation amendment:** the source can be a divergent later base tip.
   Resolve and persist the merge base of the two pinned commits, then compare
   merge-base -> target (GitHub PR three-dot semantics). Preserve both supplied
-  SHAs and the effective SHA. Never substitute today's PR head.
+  SHAs and the effective SHA. Never substitute today's PR head. See the aborted
+  first smoke in [LIVE.md](LIVE.md).
 - Hash order with seed `gita-aacr-20260919-v1`, one pilot PR per language.
   Remaining PRs are confirmation. Pilot outcomes are never merged into the
   confirmation headline. Selection does not depend on gita compression,
@@ -116,7 +116,14 @@ bound on paired aggregate input-token reduction.
 
 ### Fixed independent final holdout (declared after the 40-case gate)
 
-The holdout plan required **all remaining 146 frozen non-pilot tasks**, with no optional
+The 40-case cohort produced 80 valid measured reviews, 100% gita adoption,
+21.0% lower input as a point estimate (95% CI -1.1% to 38.8%), and 13.6%
+lower reported credits (95% CI 1.3% to 24.5%). Macro annotation recall met the
+declared five-point non-inferiority margin. No model content was lost during
+reconciliation; three format failures remained visible.
+
+These results justify a precision/replication study, not a definitive input-token
+claim yet. Run **all remaining 146 frozen non-pilot tasks**, with no optional
 stopping based on interim outcomes. They were never used for tuning or inspection
 of model results. Use this disjoint holdout as the final inferential cohort.
 Keep the pilot, 40-case gate and 146-case holdout separate in the main report;

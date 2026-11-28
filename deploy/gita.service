@@ -1,0 +1,40 @@
+[Unit]
+Description=Gita repository viewer
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=exec
+User=gita
+Group=gita
+WorkingDirectory=/var/lib/gita
+Environment=HOME=/var/lib/gita
+Environment=PYTHONUTF8=1
+Environment=PYTHONIOENCODING=utf-8
+ExecStart=/opt/gita/venv/bin/python -m gita.web --repo /var/lib/gita/relay --scope relay --port 7357
+ExecStartPost=/usr/bin/curl --fail --silent --output /dev/null --retry 10 --retry-connrefused --retry-delay 1 --max-time 45 http://127.0.0.1:7357/api/bootstrap
+Restart=on-failure
+RestartSec=3
+TimeoutStartSec=120
+TimeoutStopSec=30
+KillMode=control-group
+StateDirectory=gita
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectHome=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/gita
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+CapabilityBoundingSet=
+MemoryMax=2G
+CPUQuota=100%
+TasksMax=128
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

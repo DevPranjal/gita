@@ -41,61 +41,11 @@ _LITERAL_NODES = frozenset({
 })
 
 
-_MAX_NAME_LEN = 80
-_JSON_ARRAY_ID_KEYS = ("name", "id", "key", "title", "ruleName", "displayName")
-_JSON_MAX_PAIR_DEPTH = 2
-_YAML_MAX_PAIR_DEPTH = 3
-
-
-def _sanitize_name(text: str) -> str:
-    """Collapse multi-line / excess whitespace and bound length so entity names stay single-line."""
-    collapsed = " ".join(text.split())
-    if len(collapsed) > _MAX_NAME_LEN:
-        return collapsed[:_MAX_NAME_LEN - 3].rstrip() + "..."
-    return collapsed
-
-
-def _format_callee(callee_node, read) -> str:
-    """Produce a compact, single-line label for a JS/TS/TSX/Go call_expression callee.
-
-    Simple identifiers and dotted member chains (`describe`, `items.map`) stay
-    verbatim; multi-line or chained call expressions (`trail.filter(...).map`)
-    collapse cleanly to `trail...map` or `.map`.
-    """
-    if callee_node is None:
-        return "call"
-    raw = read(callee_node)
-    if not raw:
-        return "call"
-    if "\n" not in raw and "\r" not in raw and len(raw) <= 60:
-        return raw
-    if callee_node.type == "member_expression":
-        prop = _sanitize_name(read(callee_node.child_by_field_name("property")))
-        if prop:
-            root = callee_node.child_by_field_name("object")
-            while root is not None:
-                if root.type in ("identifier", "this", "super"):
-                    root_name = _sanitize_name(read(root))
-                    if root_name:
-                        return f"{root_name}...{prop}"
-                    break
-                if root.type == "member_expression":
-                    root = root.child_by_field_name("object")
-                elif root.type == "call_expression":
-                    root = root.child_by_field_name("function")
-                elif root.type in ("parenthesized_expression", "await_expression", "non_null_expression"):
-                    root = next(iter(root.named_children), None)
-                else:
-                    break
-            return f".{prop}"
-    return _sanitize_name(raw)
-
-
 def _text(node) -> str:
     if node is None:
         return ""
     raw = node.text.decode("utf8", "replace").strip()
-    return _sanitize_name(raw) if raw else ""
+    return raw.splitlines()[0][:100] if raw else ""
 
 
 def _binding_name(node) -> str:
@@ -123,16 +73,13 @@ def _binding_name(node) -> str:
         if kind == "assignment_expression":
             return _text(parent.child_by_field_name("left")) or MODULE_ENTITY
         if kind == "call_expression":
-            callee = _format_callee(parent.child_by_field_name("function"),
-                                    lambda n: "" if n is None else n.text.decode("utf8", "replace").strip())
+            callee = _text(parent.child_by_field_name("function")) or "call"
             arguments = parent.child_by_field_name("arguments")
             if arguments is not None:
                 for argument in arguments.children:
                     if argument.type in ("string", "template_string"):
-                        arg = _text(argument)
-                        if arg:
-                            return _sanitize_name(f"{callee}({arg})")
-            return _sanitize_name(f"{callee}(fn)")
+                        return f"{callee}({_text(argument)})"
+            return f"{callee}(fn)"
 
         if kind not in _TRANSPARENT:
             break
@@ -181,64 +128,7 @@ def _cpp_callable(node) -> bool:
     return False
 
 
-def _json_array_identity_pair(node, read):
-    """Return the distinguishing `(pair_node, label)` for a top-level JSON array object, if any."""
-    candidates: dict[str, tuple[object, str]] = {}
-    for child in node.named_children:
-        if child.type != "pair":
-            continue
-        key = _clean(read(child.child_by_field_name("key")))
-        if key not in _JSON_ARRAY_ID_KEYS or key in candidates:
-            continue
-        value = child.child_by_field_name("value")
-        if value is not None and value.type in ("string", "number"):
-            val = _clean(read(value))
-            if val and val != "<anonymous>":
-                candidates[key] = (child, val)
-    for key in _JSON_ARRAY_ID_KEYS:
-        if key in candidates:
-            return candidates[key]
-    return None
-
-
-def _is_top_level_json_array_object(node) -> bool:
-    parent = node.parent
-    return (node.type == "object"
-            and parent is not None and parent.type == "array"
-            and parent.parent is not None and parent.parent.type == "document")
-
-
 def _entity_kind(node, spec: LanguageSpec):
-    if spec.name == "json":
-        if _is_top_level_json_array_object(node):
-            return EntityKind.SECTION
-        if node.type != "pair":
-            return None
-        depth = 1
-        parent = node.parent
-        while parent is not None:
-            if parent.type == "array":
-                return None
-            if parent.type == "pair":
-                depth += 1
-                if depth > _JSON_MAX_PAIR_DEPTH:
-                    return None
-            parent = parent.parent
-        return EntityKind.SECTION
-    if spec.name == "yaml":
-        if node.type != "block_mapping_pair":
-            return None
-        depth = 1
-        parent = node.parent
-        while parent is not None:
-            if parent.type == "block_sequence":
-                return None
-            if parent.type == "block_mapping_pair":
-                depth += 1
-                if depth > _YAML_MAX_PAIR_DEPTH:
-                    return None
-            parent = parent.parent
-        return EntityKind.SECTION
     if spec.name == "csharp":
         if node.type == "record_declaration" and any(child.type == "struct" for child in node.children):
             return EntityKind.STRUCT
@@ -266,16 +156,6 @@ def _entity_kind(node, spec: LanguageSpec):
 
 
 def _native_name(node, spec: LanguageSpec, read):
-    if spec.name == "json" and _is_top_level_json_array_object(node):
-        identified = _json_array_identity_pair(node, read)
-        if identified is not None:
-            return _sanitize_name(identified[1])
-        index = 0
-        for sibling in node.parent.named_children:
-            if sibling.id == node.id:
-                return f"[{index}]"
-            index += 1
-        return "[0]"
     namespace = _file_namespace(node, spec)
     if namespace is not None:
         return read(namespace.child_by_field_name("name"))
@@ -445,15 +325,6 @@ def _own_and_body(node, spec: LanguageSpec,
 
 
 def _body_nodes(node, spec: LanguageSpec) -> frozenset[int]:
-    if spec.name == "json" and _is_top_level_json_array_object(node):
-        identified = _json_array_identity_pair(
-            node, lambda n: "" if n is None else n.text.decode("utf8", "replace").strip(),
-        )
-        id_pair_id = None if identified is None else identified[0].id
-        return frozenset(
-            child.id for child in node.named_children
-            if child.type == "pair" and child.id != id_pair_id
-        )
     if _file_namespace(node, spec) is not None:
         return frozenset(child.id for child in node.children
                          if child.type != "file_scoped_namespace_declaration")

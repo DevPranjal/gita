@@ -9,14 +9,15 @@ from __future__ import annotations
 import base64
 import difflib
 import json
+import re
 import sqlite3
-from typing import Any, Literal
+from typing import Any, Callable, Literal
 
 from .context import count_tokens, entity_diff, focus, suggest_entities
 from .context.answer import DEFAULT_BUDGET, compose, material_patch
 from .context.patch import _absolute
 from .context.rank import Intent
-from .index import builder, context_pack, coupling, hooks, query, store as storage, verify
+from .index import builder, hooks, query, store as storage, verify
 from .index.compare import compare as indexed_compare, coverage_warning
 from .index.model import GitOid, IndexContractError
 from .index.query import QueryError
@@ -140,10 +141,6 @@ def compact_payload(payload: dict[str, Any]) -> dict[str, Any]:
         compact_cov["boundary"] = coverage["boundary"]
     if coverage.get("excluded"):
         compact_cov["excluded"] = coverage["excluded"]
-    if coverage.get("working_tree") and (
-        payload["command"] in ("impact", "context") or coverage.get("working_tree") != "out_of_scope"
-    ):
-        compact_cov["working_tree"] = coverage["working_tree"]
 
     out: dict[str, Any] = {
         "command": payload["command"],
@@ -156,9 +153,8 @@ def compact_payload(payload: dict[str, Any]) -> dict[str, Any]:
         "omitted": payload["omitted"],
         "error": payload["error"],
     }
-    for extra in ("range", "target", "analysis", "changed_entities"):
-        if payload.get(extra) is not None:
-            out[extra] = payload[extra]
+    if payload.get("range") is not None:
+        out["range"] = payload["range"]
     freshness = payload.get("freshness")
     if isinstance(freshness, dict):
         status = freshness.get("status")
@@ -198,6 +194,18 @@ def _metadata(payload: dict[str, Any], session: query.IndexSession, repository: 
     return selected
 
 
+def _validate_scope_gen(scope: str | None, generation: str | None) -> None:
+    if scope is not None:
+        if not scope or "\0" in scope:
+            raise QueryError("invalid_scope", "Select a nonempty scope name")
+        try:
+            scope.encode("utf-8", errors="strict")
+        except UnicodeEncodeError as error:
+            raise QueryError("invalid_scope", "Scope must be strict UTF-8") from error
+    if generation is not None and re.fullmatch(r"gen1_[0-9a-f]{32}", generation) is None:
+        raise QueryError("invalid_generation", "Expected a full generation ID")
+
+
 def _project(payload: dict[str, Any], provenance: bool) -> dict[str, Any]:
     return payload if provenance else compact_payload(payload)
 
@@ -206,9 +214,10 @@ def _budget_error(command: str, provenance: bool) -> dict[str, Any]:
     return _project(_failure(_envelope(command), "budget_too_small", "Budget cannot hold a complete answer."), provenance)
 
 
-def _finalize(payload: dict[str, Any], budget: int, provenance: bool) -> dict[str, Any]:
+def _finalize(payload: dict[str, Any], budget: int, provenance: bool,
+              measure: Callable[[dict[str, Any]], int] = _json_tokens) -> dict[str, Any]:
     projected = _project(payload, provenance)
-    if _json_tokens(projected) > budget:
+    if measure(projected) > budget:
         return _budget_error(payload["command"], provenance)
     return projected
 
@@ -243,7 +252,8 @@ def _event_patch(session: query.IndexSession, event: dict[str, Any]) -> dict[str
     return {"patch_status": "included", "patch": patch}
 
 
-def _apply_patches(payload: dict[str, Any], session: query.IndexSession, budget: int, provenance: bool) -> dict[str, Any]:
+def _apply_patches(payload: dict[str, Any], session: query.IndexSession, budget: int, provenance: bool,
+                   measure: Callable[[dict[str, Any]], int] = _json_tokens) -> dict[str, Any]:
     for position, event in enumerate(payload["results"]):
         if "patch_status" not in event:
             continue
@@ -254,7 +264,7 @@ def _apply_patches(payload: dict[str, Any], session: query.IndexSession, budget:
                 raise
             details = {"patch_status": f"unavailable:{error.code}"}
         payload["results"][position] = {**event, **details}
-        if _json_tokens(_project(payload, provenance)) > budget:
+        if measure(_project(payload, provenance)) > budget:
             payload["results"][position] = event
     return payload
 
@@ -274,7 +284,8 @@ def _page_payload(base: dict[str, Any], page: dict[str, Any], command: str, reas
 
 
 def _fit_page(base: dict[str, Any], fetch, *, limit: int, budget: int, provenance: bool,
-              session: query.IndexSession | None = None, brief: bool = False) -> dict[str, Any]:
+              session: query.IndexSession | None = None, brief: bool = False,
+              measure: Callable[[dict[str, Any]], int] = _json_tokens) -> dict[str, Any]:
     patches = session is not None and base["command"] == "history" and not brief
 
     def payload_for(size: int, reason: str) -> dict[str, Any]:
@@ -289,20 +300,20 @@ def _fit_page(base: dict[str, Any], fetch, *, limit: int, budget: int, provenanc
     def finish(payload: dict[str, Any]) -> dict[str, Any]:
         if patches:
             assert session is not None
-            _apply_patches(payload, session, budget, provenance)
-        return _finalize(payload, budget, provenance)
+            _apply_patches(payload, session, budget, provenance, measure=measure)
+        return _finalize(payload, budget, provenance, measure=measure)
 
-    if _json_tokens(_project(base, provenance)) > budget:
+    if measure(_project(base, provenance)) > budget:
         return _budget_error(base["command"], provenance)
     payload = payload_for(limit, "limit")
-    if _json_tokens(_project(payload, provenance)) <= budget:
+    if measure(_project(payload, provenance)) <= budget:
         return finish(payload)
     lower, upper = 1, min(limit - 1, len(payload["results"]) - 1)
     best = None
     while lower <= upper:
         mid = (lower + upper) // 2
         candidate = payload_for(mid, "budget")
-        if _json_tokens(_project(candidate, provenance)) <= budget:
+        if measure(_project(candidate, provenance)) <= budget:
             best, lower = candidate, mid + 1
         else:
             upper = mid - 1
@@ -316,14 +327,19 @@ def _decode_cursor(cursor: str | None, scope: str, allowed_actions: tuple[str, .
     if cursor is None:
         return None
     try:
-        if type(cursor) is not str or not 0 < len(cursor) <= 4096:
-            raise ValueError("Invalid cursor length")
+        if type(cursor) is not str or not 0 < len(cursor) <= 4096 or re.fullmatch(r"[A-Za-z0-9_-]+", cursor) is None:
+            raise ValueError("Invalid cursor encoding")
         fields = json.loads(base64.b64decode(cursor + "=" * (-len(cursor) % 4), altchars=b"-_", validate=True))
         if (type(fields) is not dict or set(fields) != {
             "version", "scope", "generation", "context", "action", "filter", "at", "order", "last",
-        } or fields["version"] != 1 or query.IndexSession._encode_cursor(fields) != cursor):
+        } or type(fields["version"]) is not int or fields["version"] != 1
+                or query.IndexSession._encode_cursor(fields) != cursor):
             raise ValueError("Invalid cursor fields")
-        if fields["scope"] != scope or fields["action"] not in allowed_actions:
+        for name, pattern in (("generation", r"gen1_[0-9a-f]{32}"), ("context", r"ctx1_[0-9a-f]{64}")):
+            if type(fields[name]) is not str or re.fullmatch(pattern, fields[name]) is None:
+                raise ValueError("Invalid cursor identity")
+        if (fields["scope"] != scope or type(fields["filter"]) is not dict or type(fields["last"]) is not list
+                or fields["action"] not in allowed_actions):
             raise ValueError("Cursor scope or action mismatch")
         if generation is not None and fields["generation"] != generation:
             raise ValueError("Cursor generation mismatch")
@@ -339,12 +355,13 @@ def _decode_cursor(cursor: str | None, scope: str, allowed_actions: tuple[str, .
         raise QueryError("invalid_cursor", "Malformed or mismatched continuation cursor") from error
 
 
-def _run_indexed(command: str, budget: int, provenance: bool, fn) -> dict[str, Any]:
+def _run_indexed(command: str, budget: int, provenance: bool, fn,
+                 measure: Callable[[dict[str, Any]], int] = _json_tokens) -> dict[str, Any]:
     payload = _envelope(command)
     try:
         if type(budget) is not int or budget < 0:
             raise QueryError("invalid_budget", "Budget must be a nonnegative integer")
-        if _json_tokens(_budget_error(command, provenance)) > budget:
+        if measure(_budget_error(command, provenance)) > budget:
             return _budget_error(command, provenance)
         return fn(payload)
     except (builder.BuildError, builder.EvidenceWorkerError, hooks.HookError, QueryError, IndexStoreError, IndexContractError, GitObjectError) as error:
@@ -367,12 +384,16 @@ def index(
     strict_parse: bool = False, checkpoint_every: int | None = 100,
     generation: str | None = None, source_check: bool = False,
     budget: int = DEFAULT_BUDGET, provenance: bool = False,
+    progress: Callable[[builder.BuildProgress], None] | None = None,
+    measure: Callable[[dict[str, Any]], int] | None = None,
 ) -> dict[str, Any]:
     """Inspect index status, manage auto-index hooks, or build/verify/collect a generation."""
     if action not in {"status", "build", "verify", "gc", "install_hook", "uninstall_hook"}:
         raise ValueError("action must be status, build, verify, gc, install_hook or uninstall_hook")
+    token_count = measure or _json_tokens
 
     def run(payload: dict[str, Any]) -> dict[str, Any]:
+        _validate_scope_gen(scope, generation)
         selected_scope = scope or "default"
         diagnostic = action in {"status", "verify", "gc", "install_hook", "uninstall_hook"}
         if diagnostic and (workers is not None or parse_timeout is not None or strict_parse):
@@ -472,10 +493,34 @@ def index(
                     except GitObjectError as error:
                         raise QueryError("boundary_unavailable", "Cannot resolve the explicit committed boundary") from error
                 path = IndexStore.locate(repo)
-                store = IndexStore.open_for_build(path, rebuild=rebuild)
+                if path.exists():
+                    store = IndexStore.open(path, read_only=False)
+                else:
+                    if since_hex is not None and since_hex != pinned.digest.hex():
+                        boundary = GitOid.from_hex(pinned.object_format, since_hex)
+                        shallow = repository.shallow_boundaries()
+                        current = pinned
+                        while current != boundary:
+                            if current in shallow:
+                                raise QueryError("boundary_unavailable", "Requested boundary is outside shallow history")
+                            try:
+                                committed = repository.commit(current)
+                            except GitObjectError as error:
+                                if error.code != "object_missing":
+                                    raise
+                                raise QueryError("boundary_unavailable", "First-parent history is unavailable locally") from error
+                            if not committed.parents:
+                                raise QueryError("boundary_unavailable", "Requested boundary is not reachable on the first-parent chain")
+                            current = committed.parents[0]
+                    try:
+                        store = IndexStore.create(path)
+                    except IndexStoreError as error:
+                        if error.code != "exists":
+                            raise
+                        store = IndexStore.open(path, read_only=False)
                 with store:
                     result = builder.build(repository, store, scope=selected_scope, ref=pinned.digest.hex(),
-                                           since=since_hex, rebuild=rebuild, limits=limits)
+                                           since=since_hex, rebuild=rebuild, limits=limits, progress=progress)
                 with query.open_index(repository, selected_scope, result.generation) as session:
                     _metadata(payload, session, repository, input_ref=target_ref)
                 payload["revision"]["requested"] = _oid(pinned)
@@ -490,18 +535,22 @@ def index(
         count = len(payload["results"])
         payload["page"].update(shown=count, total=count)
         payload["omitted"].update(count=0, count_known=True)
-        return _finalize(payload, budget, provenance)
+        return _finalize(payload, budget, provenance, measure=token_count)
 
-    return _run_indexed("index", budget, provenance, run)
+    return _run_indexed("index", budget, provenance, run, measure=token_count)
 
 
 def resolve_id(
     repo_path: str, entity: str, *, scope: str | None = None, generation: str | None = None,
     at: str | None = None, historical: bool = False, limit: int = 20,
     cursor: str | None = None, budget: int = DEFAULT_BUDGET, provenance: bool = False,
+    measure: Callable[[dict[str, Any]], int] | None = None,
 ) -> dict[str, Any]:
     """Resolve a name, locator, or EID prefix against a pinned generation."""
+    token_count = measure or _json_tokens
+
     def run(payload: dict[str, Any]) -> dict[str, Any]:
+        _validate_scope_gen(scope, generation)
         query.IndexSession._limit(limit)
         if not entity:
             raise QueryError("invalid_query", "An entity token is required")
@@ -513,27 +562,42 @@ def resolve_id(
             if fields is not None:
                 if target_at is None:
                     target_at = query._json_oid(fields["at"])
-                elif _oid(repository.resolve(target_at)) != fields["at"]:
-                    raise QueryError("invalid_cursor", "Cursor revision differs from at")
+                else:
+                    try:
+                        resolved_at = repository.resolve(target_at)
+                    except GitObjectError as error:
+                        raise QueryError("invalid_cursor", "Cursor revision is unavailable") from error
+                    if _oid(resolved_at) != fields["at"]:
+                        raise QueryError("invalid_cursor", "Cursor revision differs from at")
+                    target_at = resolved_at
             with query.open_index(repository, selected_scope, pinned_gen) as session:
-                selected = _metadata(payload, session, repository, target_at)
+                try:
+                    selected = _metadata(payload, session, repository, target_at)
+                except QueryError as error:
+                    if fields is not None and error.code == "outside_scope":
+                        raise QueryError("invalid_cursor", "Cursor revision is outside its generation") from error
+                    raise
                 return _fit_page(
                     payload,
                     lambda size: session.resolve(entity, at=selected, historical=historical,
                                                  cursor=cursor, limit=size),
-                    limit=limit, budget=budget, provenance=provenance,
+                    limit=limit, budget=budget, provenance=provenance, measure=token_count,
                 )
 
-    return _run_indexed("id", budget, provenance, run)
+    return _run_indexed("id", budget, provenance, run, measure=token_count)
 
 
 def entity(
     repo_path: str, token: str, *, scope: str | None = None, generation: str | None = None,
     at: str | None = None, historical: bool = False, include_source: bool = True,
     limit: int = 20, budget: int = DEFAULT_BUDGET, provenance: bool = False,
+    measure: Callable[[dict[str, Any]], int] | None = None,
 ) -> dict[str, Any]:
     """One-shot lookup returning identity, lifecycle state, occurrence, and exact source."""
+    token_count = measure or _json_tokens
+
     def run(payload: dict[str, Any]) -> dict[str, Any]:
+        _validate_scope_gen(scope, generation)
         query.IndexSession._limit(limit)
         if not token:
             raise QueryError("invalid_query", "An entity name, EID, or occ1_ identifier is required")
@@ -544,9 +608,9 @@ def entity(
                 page = session.entity(token, at=selected, historical=historical,
                                       include_source=include_source, limit=limit)
                 final = _page_payload(payload, page, "entity", "limit")
-                return _finalize(final, budget, provenance)
+                return _finalize(final, budget, provenance, measure=token_count)
 
-    return _run_indexed("entity", budget, provenance, run)
+    return _run_indexed("entity", budget, provenance, run, measure=token_count)
 
 
 def state(
@@ -593,87 +657,6 @@ def entities(
                 )
 
     return _run_indexed("entities", budget, provenance, run)
-
-
-def catalog(
-    repo_path: str, *, at: str | None = None, scope: str = "default",
-    generation: str | None = None, include_entities_up_to: int = 500,
-) -> dict[str, Any]:
-    """Return SQL-backed file summaries (and inline entities for small repos) at a revision."""
-    try:
-        with CommittedRepo(repo_path) as repository:
-            with query.open_index(repository, scope, generation) as session:
-                selected = repository.resolve(at) if isinstance(at, str) else (session.tip if at is None else at)
-                result = session.catalog(selected, include_entities_up_to=include_entities_up_to)
-                return {
-                    "status": "ok",
-                    "scope": session.scope,
-                    "generation": session.generation,
-                    "error": None,
-                    **result,
-                }
-    except (QueryError, IndexStoreError, IndexContractError, GitObjectError) as error:
-        return {"status": error.code, "error": {"code": error.code, "message": str(error)}}
-    except sqlite3.Error as error:
-        classified = storage._storage_error(error, None)
-        return {"status": classified.code, "error": {"code": classified.code, "message": str(classified)}}
-    except (OSError, GitError) as error:
-        code = "permission_denied" if isinstance(error, PermissionError) else "io_error"
-        return {"status": code, "error": {"code": code, "message": str(error)}}
-
-
-def file_entities(
-    repo_path: str, path: str, *, at: str | None = None, scope: str = "default",
-    generation: str | None = None, limit: int = 1000,
-) -> dict[str, Any]:
-    """Return named entities in one repository-relative file at a pinned revision."""
-    try:
-        with CommittedRepo(repo_path) as repository:
-            with query.open_index(repository, scope, generation) as session:
-                selected = repository.resolve(at) if isinstance(at, str) else (session.tip if at is None else at)
-                result = session.file_entities(path.encode("utf-8"), selected, limit=limit)
-                return {
-                    "status": "ok",
-                    "scope": session.scope,
-                    "generation": session.generation,
-                    "error": None,
-                    **result,
-                }
-    except (QueryError, IndexStoreError, IndexContractError, GitObjectError) as error:
-        return {"status": error.code, "error": {"code": error.code, "message": str(error)}}
-    except sqlite3.Error as error:
-        classified = storage._storage_error(error, None)
-        return {"status": classified.code, "error": {"code": classified.code, "message": str(classified)}}
-    except (OSError, GitError) as error:
-        code = "permission_denied" if isinstance(error, PermissionError) else "io_error"
-        return {"status": code, "error": {"code": code, "message": str(error)}}
-
-
-def search_entities(
-    repo_path: str, query_text: str, *, at: str | None = None, scope: str = "default",
-    generation: str | None = None, limit: int = 100,
-) -> dict[str, Any]:
-    """Search named entities across active indexed files at a pinned revision via SQL."""
-    try:
-        with CommittedRepo(repo_path) as repository:
-            with query.open_index(repository, scope, generation) as session:
-                selected = repository.resolve(at) if isinstance(at, str) else (session.tip if at is None else at)
-                result = session.search_entities(query_text, selected, limit=limit)
-                return {
-                    "status": "ok",
-                    "scope": session.scope,
-                    "generation": session.generation,
-                    "error": None,
-                    **result,
-                }
-    except (QueryError, IndexStoreError, IndexContractError, GitObjectError) as error:
-        return {"status": error.code, "error": {"code": error.code, "message": str(error)}}
-    except sqlite3.Error as error:
-        classified = storage._storage_error(error, None)
-        return {"status": classified.code, "error": {"code": classified.code, "message": str(classified)}}
-    except (OSError, GitError) as error:
-        code = "permission_denied" if isinstance(error, PermissionError) else "io_error"
-        return {"status": code, "error": {"code": code, "message": str(error)}}
 
 
 def source(
@@ -726,9 +709,11 @@ def history(
     generation: str | None = None, at: str | None = None, order: str | None = None,
     limit: int = 20, cursor: str | None = None, brief: bool = False,
     budget: int = DEFAULT_BUDGET, provenance: bool = False,
+    measure: Callable[[dict[str, Any]], int] | None = None,
 ) -> dict[str, Any]:
     """Trace one entity, or transitions across two explicit commits (indexed or derived)."""
-    if not entity and (base is None or head is None):
+    token_count = measure or _json_tokens
+    if not indexed and not entity and (base is None or head is None):
         raise ValueError("Select an entity or both base and head")
     if not indexed:
         from .history import entity_history as derived_entity_history, series as derived_series
@@ -768,16 +753,18 @@ def history(
         }
 
     def run(payload: dict[str, Any]) -> dict[str, Any]:
+        _validate_scope_gen(scope, generation)
         query.IndexSession._limit(limit)
         selected_scope = scope or "default"
         if not entity:
+            if not base or not head:
+                raise QueryError("invalid_query", "Select an entity or two explicit commits")
             if at is not None or order not in (None, "oldest"):
                 raise QueryError("invalid_options", "Range history uses chronological order and rejects at")
             fields = _decode_cursor(cursor, selected_scope, ("events_in",), generation)
             pinned_gen = generation if fields is None else fields["generation"]
             with CommittedRepo(repo_path) as repository:
                 try:
-                    assert base is not None and head is not None
                     base_oid = repository.resolve(base)
                     head_oid = repository.resolve(head)
                 except GitObjectError as error:
@@ -793,6 +780,7 @@ def history(
                         payload,
                         lambda size: session.events_in(base_oid, head_oid, limit=size, cursor=cursor),
                         limit=limit, budget=budget, provenance=provenance, session=session, brief=brief,
+                        measure=token_count,
                     )
         if base is not None or head is not None:
             raise QueryError("invalid_options", "Indexed entity history rejects base/head; use at")
@@ -803,10 +791,21 @@ def history(
             if fields is not None:
                 if target_at is None:
                     target_at = query._json_oid(fields["at"])
-                elif _oid(repository.resolve(target_at)) != fields["at"]:
-                    raise QueryError("invalid_cursor", "Cursor revision differs from at")
+                else:
+                    try:
+                        resolved_at = repository.resolve(target_at)
+                    except GitObjectError as error:
+                        raise QueryError("invalid_cursor", "Cursor revision is unavailable") from error
+                    if _oid(resolved_at) != fields["at"]:
+                        raise QueryError("invalid_cursor", "Cursor revision differs from at")
+                    target_at = resolved_at
             with query.open_index(repository, selected_scope, pinned_gen) as session:
-                selected = _metadata(payload, session, repository, target_at)
+                try:
+                    selected = _metadata(payload, session, repository, target_at)
+                except QueryError as error:
+                    if fields is not None and error.code == "outside_scope":
+                        raise QueryError("invalid_cursor", "Cursor revision is outside its generation") from error
+                    raise
                 resolving = fields is not None and fields["action"] == "resolve"
                 candidates = session.resolve(entity, at=selected, limit=limit,
                                              cursor=cursor if resolving else None)
@@ -818,6 +817,7 @@ def history(
                         lambda size: session.resolve(entity, at=selected, limit=size,
                                                      cursor=cursor if resolving else None),
                         limit=limit, budget=budget, provenance=provenance, session=session, brief=brief,
+                        measure=token_count,
                     )
                 if resolving:
                     raise QueryError("invalid_cursor", "A resolution cursor cannot page event history")
@@ -827,255 +827,10 @@ def history(
                     lambda size: session.history(eid, at=selected, order=order or "newest",
                                                  limit=size, cursor=cursor),
                     limit=limit, budget=budget, provenance=provenance, session=session, brief=brief,
+                    measure=token_count,
                 )
 
-    return _run_indexed("history", budget, provenance, run)
-
-
-def related(
-    repo_path: str, entity: str, *, scope: str | None = None,
-    generation: str | None = None, at: str | None = None,
-    limit: int = coupling.DEFAULT_RELATED_LIMIT,
-    min_co_changes: int = 1,
-    min_confidence: float = 0.0,
-    max_commit_entities: int = coupling.DEFAULT_MAX_COMMIT_ENTITIES,
-    include_removed: bool = False,
-    budget: int = DEFAULT_BUDGET, provenance: bool = False,
-) -> dict[str, Any]:
-    """Top historically co-changed entities and tests for one resolved entity."""
-    def run(payload: dict[str, Any]) -> dict[str, Any]:
-        if not entity:
-            raise QueryError("invalid_query", "An entity name, locator, or EID prefix is required")
-        coupling._validate_thresholds(
-            limit=limit, min_co_changes=min_co_changes,
-            min_confidence=min_confidence, max_commit_entities=max_commit_entities,
-        )
-        selected_scope = scope or "default"
-        with CommittedRepo(repo_path) as repository:
-            with query.open_index(repository, selected_scope, generation) as session:
-                selected = _metadata(payload, session, repository, at)
-                candidates = session.resolve(entity, at=selected, limit=limit)
-                if candidates["status"] != "unique":
-                    return _fit_page(
-                        payload,
-                        lambda size: session.resolve(entity, at=selected, limit=size),
-                        limit=limit, budget=budget, provenance=provenance,
-                    )
-                target_eid = candidates["results"][0]["eid"]
-                full = coupling.related_entities(
-                    session, target_eid, at=selected, limit=limit,
-                    min_co_changes=min_co_changes, min_confidence=min_confidence,
-                    max_commit_entities=max_commit_entities,
-                    include_removed=include_removed,
-                )
-                payload["target"] = full["target"]
-                payload["analysis"] = full["analysis"]
-                all_items = full["results"]
-                total = full["page"]["total"]
-
-                def slice_page(size: int) -> dict[str, Any]:
-                    shown = all_items[:size]
-                    return {
-                        "status": "ok",
-                        "results": shown,
-                        "page": {"shown": len(shown), "total": total, "next_cursor": None},
-                        "omitted": {"count": max(0, total - len(shown)), "count_known": True},
-                    }
-
-                return _fit_page(
-                    payload, slice_page, limit=limit, budget=budget, provenance=provenance,
-                )
-
-    return _run_indexed("related", budget, provenance, run)
-
-
-def impact(
-    repo_path: str, *, base: str = "HEAD", head: str | None = None,
-    scope: str | None = None, generation: str | None = None,
-    limit: int = coupling.DEFAULT_IMPACT_LIMIT,
-    min_co_changes: int = coupling.DEFAULT_IMPACT_MIN_CO_CHANGES,
-    min_confidence: float = coupling.DEFAULT_IMPACT_MIN_CONFIDENCE,
-    max_commit_entities: int = coupling.DEFAULT_MAX_COMMIT_ENTITIES,
-    budget: int = DEFAULT_BUDGET, provenance: bool = False,
-) -> dict[str, Any]:
-    """Historically coupled live entities NOT yet modified in ``base..head`` or worktree."""
-    def run(payload: dict[str, Any]) -> dict[str, Any]:
-        coupling._validate_thresholds(
-            limit=limit, min_co_changes=min_co_changes,
-            min_confidence=min_confidence, max_commit_entities=max_commit_entities,
-        )
-        selected_scope = scope or "default"
-        repo = Repo(repo_path)
-        with CommittedRepo(repo.root) as repository:
-            base_rev, head_rev = base, head
-            if head_rev is None and base_rev.count("...") == 1:
-                left, right = base_rev.split("...")
-                left = left or "HEAD"
-                right = right or "HEAD"
-                try:
-                    repository.resolve(left)
-                    repository.resolve(right)
-                    base_rev = repo.merge_base(left, right)
-                    head_rev = right
-                except (GitObjectError, GitError) as error:
-                    raise QueryError("invalid_revision", "Revisions must resolve to commits") from error
-            with query.open_index(repository, selected_scope, generation) as session:
-                try:
-                    base_oid = repository.resolve(base_rev)
-                    head_oid = None if head_rev is None else repository.resolve(head_rev)
-                except GitObjectError as error:
-                    raise QueryError("invalid_revision", "Revisions must resolve to commits") from error
-                _metadata(payload, session, repository, head_oid if head_oid is not None else base_oid)
-                payload["range"] = {
-                    "base": _oid(base_oid),
-                    "head": "working_tree" if head_oid is None else _oid(head_oid),
-                }
-                full = coupling.impact_analysis(
-                    repo, repository, session,
-                    base=base_rev, head=head_rev, limit=limit,
-                    min_co_changes=min_co_changes, min_confidence=min_confidence,
-                    max_commit_entities=max_commit_entities,
-                )
-                payload["coverage"].update(full["coverage"])
-                payload["changed_entities"] = full["changed_entities"]
-                payload["analysis"] = full["analysis"]
-                all_items = full["results"]
-                total = full["page"]["total"]
-
-                def slice_page(size: int) -> dict[str, Any]:
-                    shown = all_items[:size]
-                    return {
-                        "status": "ok",
-                        "results": shown,
-                        "page": {"shown": len(shown), "total": total, "next_cursor": None},
-                        "omitted": {"count": max(0, total - len(shown)), "count_known": True},
-                    }
-
-                return _fit_page(
-                    payload, slice_page, limit=limit, budget=budget, provenance=provenance,
-                )
-
-    return _run_indexed("impact", budget, provenance, run)
-
-
-def hotspots(
-    repo_path: str, *, scope: str | None = None, generation: str | None = None,
-    at: str | None = None, since: str | None = None,
-    limit: int = context_pack.DEFAULT_HOTSPOTS_LIMIT,
-    path_filter: str | None = None, category: str | None = None,
-    include_removed: bool = False,
-    max_commit_entities: int = coupling.DEFAULT_MAX_COMMIT_ENTITIES,
-    budget: int = DEFAULT_BUDGET, provenance: bool = False,
-) -> dict[str, Any]:
-    """Rank repository entities by churn, recency, signature instability, and oscillations."""
-    def run(payload: dict[str, Any]) -> dict[str, Any]:
-        selected_scope = scope or "default"
-        repo = Repo(repo_path)
-        with CommittedRepo(repo.root) as repository:
-            with query.open_index(repository, selected_scope, generation) as session:
-                selected = _metadata(payload, session, repository, at)
-                full = context_pack.hotspots(
-                    session,
-                    repo=repo,
-                    at=selected,
-                    since=since,
-                    limit=limit,
-                    path_filter=path_filter,
-                    category=category,
-                    include_removed=include_removed,
-                    max_commit_entities=max_commit_entities,
-                )
-                payload["analysis"] = full["analysis"]
-                all_items = full["results"]
-                total = full["page"]["total"]
-
-                def slice_page(size: int) -> dict[str, Any]:
-                    shown = all_items[:size]
-                    return {
-                        "status": "ok",
-                        "results": shown,
-                        "page": {"shown": len(shown), "total": total, "next_cursor": None},
-                        "omitted": {"count": max(0, total - len(shown)), "count_known": True},
-                    }
-
-                return _fit_page(
-                    payload, slice_page, limit=limit, budget=budget, provenance=provenance,
-                )
-
-    return _run_indexed("hotspots", budget, provenance, run)
-
-
-def context(
-    repo_path: str, entity: str, *, scope: str | None = None,
-    generation: str | None = None, at: str | None = None,
-    history_limit: int = context_pack.DEFAULT_CONTEXT_HISTORY_LIMIT,
-    related_limit: int = context_pack.DEFAULT_CONTEXT_RELATED_LIMIT,
-    include_source: bool = True,
-    include_patches: bool = True,
-    include_worktree: bool = True,
-    max_source_lines: int = context_pack.DEFAULT_MAX_SOURCE_LINES,
-    max_patch_lines: int = context_pack.DEFAULT_MAX_PATCH_LINES,
-    max_commit_entities: int = coupling.DEFAULT_MAX_COMMIT_ENTITIES,
-    budget: int = context_pack.DEFAULT_CONTEXT_BUDGET,
-    provenance: bool = False,
-) -> dict[str, Any]:
-    """One-shot pre-edit briefing for a single entity (source, worktree, history, churn, coupling)."""
-    def run(payload: dict[str, Any]) -> dict[str, Any]:
-        if not entity:
-            raise QueryError("invalid_query", "An entity name, locator, EID prefix, or occ1_ ID is required")
-        selected_scope = scope or "default"
-        repo = Repo(repo_path)
-        with CommittedRepo(repo.root) as repository:
-            with query.open_index(repository, selected_scope, generation) as session:
-                selected = _metadata(payload, session, repository, at)
-                # Leave room for envelope overhead when fitting inner pack to budget.
-                inner_budget = max(200, budget - 220) if budget >= 420 else budget
-                full = context_pack.entity_context(
-                    repo,
-                    repository,
-                    session,
-                    entity,
-                    at=None if at is None else selected,
-                    history_limit=history_limit,
-                    related_limit=related_limit,
-                    include_source=include_source,
-                    include_patches=include_patches,
-                    include_worktree=include_worktree,
-                    max_source_lines=max_source_lines,
-                    max_patch_lines=max_patch_lines,
-                    max_commit_entities=max_commit_entities,
-                    budget=inner_budget,
-                )
-                if full["status"] != "unique":
-                    # Honest ambiguity / not_found refusal from resolve()
-                    return _fit_page(
-                        payload,
-                        lambda size: {
-                            "status": full["status"],
-                            "results": full["results"][:size],
-                            "page": {
-                                "shown": min(size, len(full["results"])),
-                                "total": full["page"]["total"],
-                                "next_cursor": None,
-                            },
-                            "omitted": {
-                                "count": max(0, full["page"]["total"] - min(size, len(full["results"]))),
-                                "count_known": True,
-                            },
-                        },
-                        limit=max(1, len(full["results"])),
-                        budget=budget,
-                        provenance=provenance,
-                    )
-                if "working_tree" in full:
-                    payload["coverage"]["working_tree"] = full["working_tree"]
-                payload["status"] = "ok"
-                payload["results"] = full["results"]
-                payload["page"] = full["page"]
-                payload["omitted"] = full["omitted"]
-                return payload if provenance else compact_payload(payload)
-
-    return _run_indexed("context", budget, provenance, run)
+    return _run_indexed("history", budget, provenance, run, measure=token_count)
 
 
 def diff(

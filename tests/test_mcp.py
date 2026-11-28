@@ -5,17 +5,15 @@ from __future__ import annotations
 
 import pytest
 
+from gita import api
 from gita.mcp.tools import (
     TOOLS,
     diff_tool,
-    entities_tool,
+    entity_tool,
     expand_tool,
     history_tool,
-    id_tool,
     index_tool,
     show_tool,
-    source_tool,
-    state_tool,
 )
 
 
@@ -104,14 +102,12 @@ class TestServer:
 
         assert all(t.description for t in asyncio.run(server.list_tools()))
 
-    def test_exposes_the_complete_query_surface_and_diff_options(self, server):
+    def test_exposes_the_slim_five_tool_surface_and_diff_options(self, server):
         import asyncio
 
         registered = {tool.name: tool for tool in asyncio.run(server.list_tools())}
-        assert set(registered) == {"gita_diff", "gita_expand", "gita_show", "gita_history",
-                                   "gita_id", "gita_entity", "gita_context", "gita_hotspots",
-                                   "gita_related", "gita_impact",
-                                   "gita_index", "gita_state", "gita_source", "gita_entities"}
+        assert set(registered) == {"gita_diff", "gita_show", "gita_history",
+                                   "gita_entity", "gita_index"}
         result = asyncio.run(server.call_tool("gita_diff", {"brief": True, "intent": "handle"}))
         assert "handle" in str(result)
         assert "@@" not in str(result)
@@ -166,18 +162,18 @@ class TestIndexedTools:
     def test_missing_index_never_builds_on_read(self, repo):
         from gita.index.store import IndexStore
 
-        assert id_tool(str(repo.root), "handle")["error"]["code"] == "not_built"
+        assert entity_tool(str(repo.root), "handle")["error"]["code"] == "not_built"
         assert history_tool(str(repo.root), base="HEAD^", head="HEAD", indexed=True)["error"]["code"] == "not_built"
-        assert entities_tool(str(repo.root), "app.py")["error"]["code"] == "not_built"
+        assert entity_tool(str(repo.root), path="app.py")["error"]["code"] == "not_built"
         assert not IndexStore.locate(repo).exists()
 
     def test_identity_state_and_source_are_exact_committed_evidence(self, repo, built):
-        found = id_tool(str(repo.root), "handle")
+        found = api.resolve_id(str(repo.root), "handle")
         eid = found["results"][0]["eid"]
-        state = state_tool(str(repo.root), eid)
+        state = api.state(str(repo.root), eid)
         occurrence = state["results"][0]["occurrence"]
         (repo.root / "app.py").write_text("uncommitted replacement", encoding="utf-8")
-        source = source_tool(str(repo.root), occurrence)
+        source = api.source(str(repo.root), occurrence["id"])
         assert state["results"][0]["state"] == "present"
         assert source["results"][0]["content"] == "def handle(request, context):\n    total = 0\n    return total"
         assert source["results"][0]["encoding"] == "utf-8"
@@ -217,28 +213,28 @@ class TestIndexedTools:
         assert "@@" not in str(brief)
 
     def test_entities_pages_are_pinned_and_reject_wrong_paths(self, repo, built):
-        first = entities_tool(str(repo.root), "app.py", limit=1)
-        second = entities_tool(str(repo.root), "app.py", limit=1, cursor=first["page"]["next_cursor"])
+        first = entity_tool(str(repo.root), path="app.py", limit=1)
+        second = entity_tool(str(repo.root), path="app.py", limit=1, cursor=first["page"]["next_cursor"])
         assert first["results"][0]["id"] != second["results"][0]["id"]
         assert first["generation"] == second["generation"] == built["generation"]
-        wrong = entities_tool(str(repo.root), "test_app.py", cursor=first["page"]["next_cursor"])
+        wrong = entity_tool(str(repo.root), path="test_app.py", cursor=first["page"]["next_cursor"])
         assert wrong["error"]["code"] == "invalid_cursor"
 
     def test_source_rejects_tampered_occurrences(self, repo, built):
-        occurrence = id_tool(str(repo.root), "handle")["results"][0]["occurrence"]
+        occurrence = api.resolve_id(str(repo.root), "handle", provenance=True)["results"][0]["occurrence"]
         occurrence["span"]["end_byte"] += 1
-        result = source_tool(str(repo.root), occurrence)
+        result = api.source(str(repo.root), occurrence)
         assert result["error"] is not None
         assert result.get("results", []) == []
 
     def test_source_budget_never_returns_partial_code(self, repo, built):
-        occurrence = id_tool(str(repo.root), "handle")["results"][0]["occurrence"]
-        result = source_tool(str(repo.root), occurrence, budget=200)
+        occurrence = api.resolve_id(str(repo.root), "handle", provenance=True)["results"][0]["occurrence"]
+        result = api.source(str(repo.root), occurrence, budget=200)
         assert result["error"]["code"] == "budget_too_small"
         assert result.get("results", []) == []
 
     def test_entities_reject_malformed_cursor(self, repo, built):
-        result = entities_tool(str(repo.root), "app.py", cursor="not-a-cursor")
+        result = entity_tool(str(repo.root), path="app.py", cursor="not-a-cursor")
         assert result["error"]["code"] == "invalid_cursor"
 
     def test_indexed_diff_option_reads_the_selected_generation(self, repo, built):
@@ -264,20 +260,20 @@ class TestIndexedTools:
         assert checked["results"][0]["counts"]["slices_checked"] > 0
 
     def test_old_source_and_entity_cursor_survive_a_new_publication(self, repo, built):
-        first = entities_tool(str(repo.root), "app.py", limit=1)
-        occurrence = id_tool(str(repo.root), "handle")["results"][0]["occurrence"]
+        first = entity_tool(str(repo.root), path="app.py", limit=1)
+        occurrence = api.resolve_id(str(repo.root), "handle", provenance=True)["results"][0]["occurrence"]
         repo._run("commit", "--allow-empty", "-qm", "advance tip")
         updated = index_tool(str(repo.root), action="build", workers=1)
-        following = entities_tool(str(repo.root), "app.py", limit=1, cursor=first["page"]["next_cursor"])
-        source = source_tool(str(repo.root), occurrence)
+        following = entity_tool(str(repo.root), path="app.py", limit=1, cursor=first["page"]["next_cursor"])
+        source = api.source(str(repo.root), occurrence)
         assert updated["generation"] != built["generation"]
         assert following["generation"] == source["generation"] == built["generation"]
         assert source["error"] is None
 
     def test_named_scope_is_reused_for_identity_and_source(self, repo):
         built = index_tool(str(repo.root), action="build", scope="review", workers=1)
-        found = id_tool(str(repo.root), "handle", scope="review")
-        source = source_tool(str(repo.root), found["results"][0]["occurrence"], scope="review")
+        found = api.resolve_id(str(repo.root), "handle", scope="review", provenance=True)
+        source = api.source(str(repo.root), found["results"][0]["occurrence"], scope="review")
         assert source["generation"] == built["generation"]
         assert source["scope"]["name"] == "review"
         assert source["error"] is None
@@ -291,8 +287,6 @@ class TestIndexedTools:
         assert not IndexStore.locate(repo).exists()
 
     def test_entity_tool_returns_identity_state_and_source_in_one_call(self, repo, built):
-        from gita.mcp.tools import entity_tool
-
         (repo.root / "app.py").write_text("dirty uncommitted edit", encoding="utf-8")
         one_shot = entity_tool(str(repo.root), "handle")
         assert one_shot["error"] is None
@@ -310,8 +304,8 @@ class TestIndexedTools:
         assert by_occ["results"][0]["eid"] == item["eid"]
         assert by_occ["results"][0]["source"]["content"] == item["source"]["content"]
 
-        # source_tool also accepts a short occ1_ prefix directly.
-        src = source_tool(str(repo.root), short_occ)
+        # api.source also accepts a short occ1_ prefix directly.
+        src = api.source(str(repo.root), short_occ)
         assert src["error"] is None
         assert src["results"][0]["content"] == item["source"]["content"]
 
@@ -331,15 +325,14 @@ class TestIndexedTools:
 
     def test_mcp_tools_bypass_cli_arg_parsing(self, repo, built, monkeypatch):
         from gita import cli
-        from gita.mcp.tools import entity_tool
 
         def forbidden(*args, **kwargs):
             pytest.fail("MCP tools must call gita.api directly, not CLI arg parsing")
 
         monkeypatch.setattr(cli, "_parser", forbidden)
         assert history_tool(str(repo.root), entity="handle", indexed=True, brief=True)["error"] is None
-        assert id_tool(str(repo.root), "handle")["error"] is None
         assert entity_tool(str(repo.root), "handle")["error"] is None
+        assert entity_tool(str(repo.root), path="app.py")["error"] is None
         assert index_tool(str(repo.root), action="status")["error"] is None
         assert diff_tool(str(repo.root), indexed=True)["changes"]
 

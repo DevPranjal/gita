@@ -19,7 +19,7 @@ from .evidence import EvidenceBundle, EvidenceLimits
 from .model import (
 	ChangeEvent, EntityDefinition, EntityOccurrence, EntityVersion, GitOid, IdentityContext,
 	LineageLink, LineageSeed, LinkStatus, ParseResult, ParseStatus, SourceSpan,
-	canonical_encode, content_id, extract_representation_shingles, extract_version_representations,
+	canonical_encode, content_id,
 )
 from .store import IndexStore, _dump, _load
 from .worker import EvidenceWorker, EvidenceWorkerError
@@ -119,7 +119,7 @@ _POPULATION = """
 	container INTEGER NOT NULL, depth INTEGER NOT NULL,
 	locator BLOB NOT NULL, parent_locator BLOB,
 	own_payload BLOB, own_digest BLOB, body_payload BLOB, body_digest BLOB,
-	subtree_payload BLOB, subtree_digest BLOB, own_count INTEGER, body_count INTEGER, subtree_count INTEGER, sig_none INTEGER,
+	subtree_payload BLOB, subtree_digest BLOB, body_count INTEGER, subtree_count INTEGER,
 	blob_format TEXT NOT NULL, blob_digest BLOB NOT NULL, object_type TEXT NOT NULL,
 	mode INTEGER NOT NULL, eid TEXT, changed INTEGER NOT NULL, matched TEXT,
 	uncertain TEXT, seed_reason TEXT
@@ -143,7 +143,7 @@ class _Spool:
 					"UNIQUE(object_format, digest)")
 		self.create("f2_repr", "id TEXT PRIMARY KEY, language TEXT, own_payload BLOB, own_digest BLOB, "
 					"body_payload BLOB, body_digest BLOB, subtree_payload BLOB, subtree_digest BLOB, "
-					"own_count INTEGER, body_count INTEGER, subtree_count INTEGER, sig_none INTEGER")
+					"body_count INTEGER, subtree_count INTEGER")
 		self.create("f2_definfo", "id TEXT PRIMARY KEY, depth INTEGER, locator BLOB, parent_locator BLOB")
 		for side in ("before", "after"):
 			self.create("f2_files_" + side, _FILES)
@@ -152,10 +152,8 @@ class _Spool:
 				("path", "path"), ("parent", "parent_id"), ("eid", "eid"),
 				("locator", "locator"), ("names", "path, name, kind, language"),
 				("role", "language, kind, synthetic_root, container"),
-				("own", "own_digest, language, kind, synthetic_root, container"),
-				("body", "body_digest, language, kind, synthetic_root, container"),
-				("subtree", "subtree_digest, language, kind, synthetic_root, container"),
-				("depth", "depth, defkey"),
+				("own", "language, kind, own_digest"), ("body", "language, kind, body_digest"),
+				("subtree", "language, kind, subtree_digest"), ("depth", "depth, defkey"),
 			):
 				self.db.execute(f"CREATE INDEX f2_{side}_{suffix} ON f2_{side} ({columns})")
 			self.db.execute(f"CREATE INDEX f2_files_{side}_blob ON f2_files_{side} "
@@ -283,7 +281,7 @@ def _walk_suffix_plan(repository: CommittedRepo, store: IndexStore, tip: GitOid,
 	current = tip
 	while current != published_tip:
 		if store.connection.execute(
-			"SELECT 1 FROM effective_membership WHERE generation_id = ? AND commit_format = ? AND commit_digest = ?",
+			"SELECT 1 FROM membership WHERE generation_id = ? AND commit_format = ? AND commit_digest = ?",
 			(published, *current.fields()),
 		).fetchone() is not None:
 			raise BuildError("rebuild_required", "History diverges before the published first-parent tip")
@@ -321,7 +319,7 @@ def _ref_end(repository: CommittedRepo, ref: str, tip: GitOid) -> tuple[bool, Gi
 
 def _status_for(store: IndexStore, generation: str) -> str:
 	partial = store.connection.execute(
-		f"SELECT 1 FROM effective_coverage WHERE generation_id = ? AND {model.UNCOVERED_SQL} LIMIT 1", (generation,),
+		f"SELECT 1 FROM coverage WHERE generation_id = ? AND {model.UNCOVERED_SQL} LIMIT 1", (generation,),
 	).fetchone()
 	return "partial" if partial is not None else "ready"
 
@@ -356,7 +354,7 @@ def build(repository: CommittedRepo, store: IndexStore, *, scope: str = "default
 						(boundary_oid != context.anchor or context.boundary != "bounded"))):
 				raise BuildError("rebuild_required", "A different interpretation or boundary requires an explicit rebuild")
 			membership = store.connection.execute(
-				"SELECT count(*), min(sequence), max(sequence) FROM effective_membership WHERE generation_id = ?", (previous,),
+				"SELECT count(*), min(sequence), max(sequence) FROM membership WHERE generation_id = ?", (previous,),
 			).fetchone()
 			if membership is None or membership[0] == 0 or membership[1] != 0 or membership[2] != membership[0] - 1:
 				raise BuildError("corrupt", "Published membership is not contiguous")
@@ -373,7 +371,7 @@ def build(repository: CommittedRepo, store: IndexStore, *, scope: str = "default
 				return BuildResult(previous, scope, tip, context, _status_for(store, previous), prefix_count, 0, 0,
 								   moved, current)
 			if store.connection.execute(
-				"SELECT 1 FROM effective_membership WHERE generation_id = ? AND commit_format = ? AND commit_digest = ?",
+				"SELECT 1 FROM membership WHERE generation_id = ? AND commit_format = ? AND commit_digest = ?",
 				(previous, *tip.fields()),
 			).fetchone() is not None:
 				raise BuildError("rebuild_required", "A shorter published timeline requires an explicit rebuild")
@@ -404,8 +402,10 @@ def build(repository: CommittedRepo, store: IndexStore, *, scope: str = "default
 		final_status = "ready"
 
 		with ExitStack() as resources:
-			workers: list[EvidenceWorker] = []
-			executor_holder: list[ThreadPoolExecutor | None] = [None]
+			workers = [resources.enter_context(EvidenceWorker(limits.parse_timeout_seconds))
+					   for _ in range(limits.workers)]
+			executor = (resources.enter_context(ThreadPoolExecutor(max_workers=limits.workers))
+						if limits.workers > 1 else None)
 			for chunk_index, chunk in enumerate(chunks):
 				chunk_tip = chunk[-1][0]
 				is_last = chunk_index == len(chunks) - 1
@@ -418,9 +418,8 @@ def build(repository: CommittedRepo, store: IndexStore, *, scope: str = "default
 					store.put_interpretation("match", match_fp, manifest)
 					store.put_context(context)
 					generation = store.begin_generation(scope, context, chunk_tip, predecessor=current_predecessor)
-					builder = _Builder(repository, spool, None, generation, context, prefix_count=current_prefix,
-									   workers=workers, max_workers=limits.workers,
-									   executor_holder=executor_holder, resources=resources)
+					builder = _Builder(repository, spool, workers[0], generation, context, prefix_count=current_prefix,
+									   workers=workers, executor=executor, resources=resources)
 					batch: list[tuple[int, GitOid]] = []
 					for offset, (oid, _) in enumerate(chunk):
 						batch.append((current_prefix + offset, oid))
@@ -481,31 +480,21 @@ def build(repository: CommittedRepo, store: IndexStore, *, scope: str = "default
 
 
 class _Builder:
-	def __init__(self, repository: CommittedRepo, spool: _Spool, worker: EvidenceWorker | None,
+	def __init__(self, repository: CommittedRepo, spool: _Spool, worker: EvidenceWorker,
 				 generation: str, context: IdentityContext, *, prefix_count: int = 0,
 				 workers: list[EvidenceWorker] | tuple[EvidenceWorker, ...] = (),
-				 max_workers: int | None = None,
 				 executor: ThreadPoolExecutor | None = None,
-				 executor_holder: list[ThreadPoolExecutor | None] | None = None,
 				 resources: ExitStack | None = None) -> None:
 		self.repository = repository
 		self.spool = spool
 		self.db = spool.db
 		self.store = spool.store
 		self.limits = spool.limits
-		if isinstance(workers, list):
-			self.workers = workers
-		elif workers:
-			self.workers = list(workers)
-		elif worker is not None:
-			self.workers = [worker]
-		else:
-			self.workers = []
-		self.worker: EvidenceWorker | None = self.workers[0] if self.workers else worker
-		self._max_workers = max(1, max_workers if max_workers is not None else max(1, len(self.workers)))
-		self._executor_holder: list[ThreadPoolExecutor | None] = (
-			executor_holder if executor_holder is not None else [executor]
+		self.worker = worker
+		self.workers: list[EvidenceWorker] = (
+			workers if isinstance(workers, list) and workers else (list(workers) if workers else [worker])
 		)
+		self.executor = executor
 		self._resources = resources
 		self._free_workers: deque[int] = deque(range(len(self.workers)))
 		self._pending: dict[bytes, tuple[GitObjectInfo, GitObject, Future[EvidenceBundle], int]] = {}
@@ -523,11 +512,6 @@ class _Builder:
 		self.gaps: dict[str, bool] = {}
 		self._dirty_paths: set[bytes] = set()
 		self._synced = False
-		self._frontier_lazy = False
-		self._hydrated_paths: set[bytes] = set()
-		self._hydrated_languages: set[str] = set()
-		self._loaded_reprs: set[str] = set()
-		self._loaded_definfos: set[str] = set()
 		self._seed_occurrences: dict[str, str] = {}
 		self._count_cache: dict[tuple[str, str, str, str, int, int, bytes, bytes], int] = {}
 		self._shingle_cache: OrderedDict[str, frozenset[tuple[str, ...]] | None] = OrderedDict()
@@ -538,210 +522,60 @@ class _Builder:
 			self.commit = GitOid(member["commit_format"], member["commit_digest"])
 			self.parents = self.store._parents(self.commit)
 			self.parent = self.parents[0] if self.sequence else None
-			self._frontier_lazy = True
+			for row in self.spool.rows(
+				"SELECT DISTINCT state.parse_id FROM frontier JOIN file_state state ON state.id = frontier.file_state_id "
+				"WHERE frontier.generation_id = ? AND state.parse_id IS NOT NULL ORDER BY state.parse_id", (generation,),
+			):
+				result = self.store.get_parse(row["parse_id"])
+				if result is None:
+					raise BuildError("corrupt", "Stored frontier has no parse evidence")
+				self._metadata(result)
+				del result
 			self._load_frontier()
 
 	def _load_frontier(self) -> None:
-		"""Seed file-level frontier tables; entity rows hydrate lazily per touched language."""
+		"""Seed persistent temp population tables once from a resumed generation's frontier."""
 		self.db.execute(
 			"INSERT INTO f2_files_before SELECT state.path, state.blob_format, state.blob_digest, "
 			"state.object_type, state.mode, state.parse_id, state.binding_set_id, state.id, state.status, "
 			"(SELECT reason FROM coverage WHERE generation_id = state.generation_id "
 			"AND sequence = state.from_seq AND path = state.path AND category = 'extraction'), 0 "
-			"FROM effective_frontier ef JOIN file_state state ON state.id = ef.file_state_id "
-			"WHERE ef.generation_id = ?", (self.generation,),
+			"FROM frontier JOIN file_state state ON state.id = frontier.file_state_id "
+			"WHERE frontier.generation_id = ?", (self.generation,),
 		)
 		self.db.execute("INSERT INTO f2_files_after SELECT * FROM f2_files_before")
+		self.db.execute(
+			"INSERT INTO f2_before SELECT definition.id, files.path, definition.parse_id, definition.version_id, "
+			"definition.parent_id, definition.terminal_name, definition.kind, repr.language, definition.synthetic_root, "
+			"EXISTS(SELECT 1 FROM definition child WHERE child.parent_id = definition.id), info.depth, info.locator, "
+			"info.parent_locator, repr.own_payload, repr.own_digest, repr.body_payload, repr.body_digest, "
+			"repr.subtree_payload, repr.subtree_digest, repr.body_count, repr.subtree_count, files.blob_format, "
+			"files.blob_digest, files.object_type, files.mode, binding.eid, 0, definition.id, NULL, NULL "
+			"FROM f2_files_before files JOIN definition ON definition.parse_id = files.parse_id "
+			"JOIN version ON version.id = definition.version_id JOIN f2_repr repr ON repr.id = version.id "
+			"JOIN f2_definfo info ON info.id = definition.id LEFT JOIN binding "
+			"ON binding.binding_set_id = files.binding_set_id AND binding.definition_id = definition.id "
+			"WHERE files.status = 'present'",
+		)
+		self.db.execute("INSERT INTO f2_after SELECT * FROM f2_before")
 		self._synced = True
-
-	def _hydrate_frontier_rows(
-		self, rows: list[sqlite3.Row], *, include_after: bool, mark_changed: bool = False,
-	) -> None:
-		"""Bulk-load f2_repr/f2_definfo/f2_before (and optionally f2_after) for frontier paths."""
-		todo = [row for row in rows if row["path"] not in self._hydrated_paths]
-		if not todo:
-			return
-		parse_ids = sorted({row["parse_id"] for row in todo if row["parse_id"] is not None})
-		parse_meta: dict[str, tuple[bytes, str]] = {}
-		chunk_size = 500
-		for offset in range(0, len(parse_ids), chunk_size):
-			chunk = parse_ids[offset:offset + chunk_size]
-			placeholders = ",".join("?" for _ in chunk)
-			for prow in self.db.execute(
-				f"SELECT id, path, language FROM parse_result WHERE id IN ({placeholders})", chunk,
-			).fetchall():
-				parse_meta[prow["id"]] = (prow["path"], prow["language"])
-		if len(parse_meta) != len(parse_ids):
-			raise BuildError("corrupt", "Stored frontier has no parse evidence")
-
-		defs_by_parse: dict[str, list[sqlite3.Row]] = {}
-		missing_versions: set[str] = set()
-		for offset in range(0, len(parse_ids), chunk_size):
-			chunk = parse_ids[offset:offset + chunk_size]
-			placeholders = ",".join("?" for _ in chunk)
-			for drow in self.db.execute(
-				"SELECT id, parse_id, version_id, kind, terminal_name, parent_id, discriminator_json "
-				f"FROM definition WHERE parse_id IN ({placeholders})", chunk,
-			).fetchall():
-				defs_by_parse.setdefault(drow["parse_id"], []).append(drow)
-				if drow["version_id"] not in self._loaded_reprs:
-					missing_versions.add(drow["version_id"])
-
-		if missing_versions:
-			version_list = sorted(missing_versions)
-			repr_batch: list[tuple] = []
-			found_versions = 0
-			for offset in range(0, len(version_list), chunk_size):
-				chunk = version_list[offset:offset + chunk_size]
-				placeholders = ",".join("?" for _ in chunk)
-				for vrow in self.db.execute(
-					f"SELECT id, canonical_payload, repr_meta FROM version WHERE id IN ({placeholders})",
-					chunk,
-				).fetchall():
-					found_versions += 1
-					try:
-						v_language, own_p, own_c, body_p, body_c, sub_p, sub_c, sig_none = extract_version_representations(
-							vrow["canonical_payload"], vrow["repr_meta"],
-						)
-					except ValueError as error:
-						raise BuildError("corrupt", f"Corrupt stored version payload: {error}") from error
-					repr_batch.append((
-						vrow["id"], v_language,
-						own_p, matching.representation_digest(own_p),
-						body_p, matching.representation_digest(body_p),
-						sub_p, matching.representation_digest(sub_p),
-						own_c, body_c, sub_c, sig_none,
-					))
-					self._loaded_reprs.add(vrow["id"])
-			if found_versions != len(version_list):
-				raise BuildError("corrupt", "Stored definition has no version")
-			if repr_batch:
-				self.db.executemany(
-					"INSERT OR IGNORE INTO f2_repr VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", repr_batch,
-				)
-
-		definfo_batch: list[tuple] = []
-		for pid in parse_ids:
-			parse_path, parse_lang = parse_meta[pid]
-			drows = defs_by_parse.get(pid)
-			if not drows:
-				continue
-			if all(d["id"] in self._loaded_definfos for d in drows):
-				continue
-			drows.sort(key=lambda item: len(_load(item["discriminator_json"])))
-			locators: dict[str, bytes] = {}
-			for drow in drows:
-				did = drow["id"]
-				depth = len(_load(drow["discriminator_json"]))
-				parent_id = drow["parent_id"]
-				if parent_id is None:
-					parent_loc = None
-				else:
-					parent_loc = locators.get(parent_id)
-					if parent_loc is None:
-						parent_loc = self.spool.scalar("SELECT locator FROM f2_definfo WHERE id = ?", (parent_id,))
-						if parent_loc is None:
-							raise BuildError("invalid_record", "Definition parent was not prepared first")
-				locator = canonical_encode("structural-locator", (
-					parse_path, parse_lang, drow["kind"], drow["terminal_name"], parent_loc,
-				))
-				locators[did] = locator
-				if did not in self._loaded_definfos:
-					definfo_batch.append((did, depth, locator, parent_loc))
-					self._loaded_definfos.add(did)
-		if definfo_batch:
-			self.db.executemany("INSERT OR IGNORE INTO f2_definfo VALUES (?, ?, ?, ?)", definfo_batch)
-
-		changed_flag = 1 if mark_changed else 0
-		matched_expr = "NULL" if mark_changed else "definition.id"
-		paths = [row["path"] for row in todo]
-		for offset in range(0, len(paths), chunk_size):
-			chunk = paths[offset:offset + chunk_size]
-			placeholders = ",".join("?" for _ in chunk)
-			self.db.execute(
-				"INSERT INTO f2_before SELECT definition.id, files.path, definition.parse_id, definition.version_id, "
-				"definition.parent_id, definition.terminal_name, definition.kind, repr.language, definition.synthetic_root, "
-				"EXISTS(SELECT 1 FROM definition child WHERE child.parent_id = definition.id), info.depth, info.locator, "
-				"info.parent_locator, repr.own_payload, repr.own_digest, repr.body_payload, repr.body_digest, "
-				"repr.subtree_payload, repr.subtree_digest, repr.own_count, repr.body_count, repr.subtree_count, repr.sig_none, files.blob_format, "
-				f"files.blob_digest, files.object_type, files.mode, binding.eid, {changed_flag}, {matched_expr}, NULL, NULL "
-				"FROM f2_files_before files JOIN definition ON definition.parse_id = files.parse_id "
-				"JOIN f2_repr repr ON repr.id = definition.version_id "
-				"JOIN f2_definfo info ON info.id = definition.id LEFT JOIN binding "
-				"ON binding.binding_set_id = files.binding_set_id AND binding.definition_id = definition.id "
-				f"WHERE files.path IN ({placeholders}) AND files.status = 'present'",
-				chunk,
-			)
-		if include_after:
-			unchanged = [p for p in paths if p not in self._dirty_paths]
-			for offset in range(0, len(unchanged), chunk_size):
-				chunk = unchanged[offset:offset + chunk_size]
-				placeholders = ",".join("?" for _ in chunk)
-				self.db.execute(
-					f"INSERT INTO f2_after SELECT * FROM f2_before WHERE path IN ({placeholders})",
-					chunk,
-				)
-		self._hydrated_paths.update(paths)
-		self.spool.check()
-
-	def _hydrate_languages(self, languages: list[str]) -> None:
-		"""Hydrate unchanged frontier files only for languages that still have unmatched targets."""
-		if not self._frontier_lazy:
-			return
-		for language in languages:
-			if language in self._hydrated_languages:
-				continue
-			lang_rows = [
-				r for r in self.db.execute(
-					"SELECT f.path, f.parse_id, f.binding_set_id FROM f2_files_before f "
-					"JOIN parse_result pr ON pr.id = f.parse_id "
-					"WHERE f.status = 'present' AND f.changed = 0 AND pr.language = ?",
-					(language,),
-				).fetchall()
-				if r["path"] not in self._hydrated_paths
-			]
-			if lang_rows:
-				self._hydrate_frontier_rows(lang_rows, include_after=True, mark_changed=False)
-			self._hydrated_languages.add(language)
 
 	def _metadata(self, result: ParseResult, versions: tuple[EntityVersion, ...] = ()) -> None:
 		supplied = {version.id: version for version in versions}
 		for definition in sorted(result.definitions, key=lambda item: len(item.discriminator)):
-			if definition.version_id not in self._loaded_reprs and self.spool.one("SELECT 1 FROM f2_repr WHERE id = ?", (definition.version_id,)) is None:
-				version = supplied.get(definition.version_id)
-				if version is not None:
-					values = []
-					for part in (version.own, version.body, version.subtree):
-						payload = matching.representation_payload(part)
-						values.extend((payload, matching.representation_digest(payload)))
-					self.db.execute("INSERT INTO f2_repr VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-									(definition.version_id, version.language, *values,
-									 None if version.own is None else len(version.own),
-									 None if version.body is None else len(version.body),
-									 None if version.subtree is None else len(version.subtree),
-									 int(version.signature is None)))
-				else:
-					vrow = self.db.execute(
-						"SELECT canonical_payload, repr_meta FROM version WHERE id = ?", (definition.version_id,),
-					).fetchone()
-					if vrow is None:
-						raise BuildError("corrupt", "Stored definition has no version")
-					try:
-						v_language, own_p, own_c, body_p, body_c, sub_p, sub_c, sig_none = extract_version_representations(
-							vrow["canonical_payload"], vrow["repr_meta"],
-						)
-					except ValueError as error:
-						raise BuildError("corrupt", f"Corrupt stored version payload: {error}") from error
-					self.db.execute(
-						"INSERT INTO f2_repr VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-						(definition.version_id, v_language,
-						 own_p, matching.representation_digest(own_p),
-						 body_p, matching.representation_digest(body_p),
-						 sub_p, matching.representation_digest(sub_p),
-						 own_c, body_c, sub_c, sig_none),
-					)
-			self._loaded_reprs.add(definition.version_id)
-			if definition.id not in self._loaded_definfos and self.spool.one("SELECT 1 FROM f2_definfo WHERE id = ?", (definition.id,)) is None:
+			if self.spool.one("SELECT 1 FROM f2_repr WHERE id = ?", (definition.version_id,)) is None:
+				version = supplied.get(definition.version_id) or self.store.get_version(definition.version_id)
+				if version is None:
+					raise BuildError("corrupt", "Stored definition has no version")
+				values = []
+				for part in (version.own, version.body, version.subtree):
+					payload = matching.representation_payload(part)
+					values.extend((payload, matching.representation_digest(payload)))
+				self.db.execute("INSERT INTO f2_repr VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+								(definition.version_id, version.language, *values,
+								 None if version.body is None else len(version.body),
+								 None if version.subtree is None else len(version.subtree)))
+			if self.spool.one("SELECT 1 FROM f2_definfo WHERE id = ?", (definition.id,)) is None:
 				parent = None if definition.parent_id is None else self.spool.scalar(
 					"SELECT locator FROM f2_definfo WHERE id = ?", (definition.parent_id,),
 				)
@@ -752,28 +586,6 @@ class _Builder:
 				))
 				self.db.execute("INSERT INTO f2_definfo VALUES (?, ?, ?, ?)",
 								(definition.id, len(definition.discriminator), locator, parent))
-			self._loaded_definfos.add(definition.id)
-
-	def _ensure_worker(self, idx: int = 0) -> EvidenceWorker:
-		while len(self.workers) <= idx:
-			new_idx = len(self.workers)
-			created = EvidenceWorker(self.limits.parse_timeout_seconds)
-			if self._resources is not None:
-				self._resources.enter_context(created)
-			self.workers.append(created)
-			self._free_workers.append(new_idx)
-		if self.worker is None:
-			self.worker = self.workers[0]
-		return self.workers[idx]
-
-	def _ensure_executor(self) -> ThreadPoolExecutor:
-		executor = self._executor_holder[0]
-		if executor is None:
-			executor = ThreadPoolExecutor(max_workers=self._max_workers)
-			if self._resources is not None:
-				self._resources.enter_context(executor)
-			self._executor_holder[0] = executor
-		return executor
 
 	def _replace_worker(self, idx: int) -> None:
 		try:
@@ -842,7 +654,7 @@ class _Builder:
 			worker_idx = pending[3] if pending is not None else 0
 			try:
 				bundle = (pending[2].result() if pending is not None else
-						  self._ensure_worker(0).parse(source.data, entry.path, entry.oid.object_format, self.limits.parse_limits))
+						  self.worker.parse(source.data, entry.path, entry.oid.object_format, self.limits.parse_limits))
 			except EvidenceWorkerError as error:
 				if error.code == "resource_limit" and not self.limits.strict_parse:
 					self._replace_worker(worker_idx)
@@ -867,10 +679,8 @@ class _Builder:
 		return result, result.status.value
 
 	def _queue_prefetch(self, entry: GitTreeEntry) -> None:
-		if (self._max_workers <= 1
+		if (self.executor is None or not self._free_workers
 				or entry.object_type != "blob" or entry.mode not in (0o100644, 0o100755)):
-			return
-		if not self._free_workers and len(self.workers) >= self._max_workers:
 			return
 		parse_id = content_id("par1", (self.context.parse_fingerprint, entry.oid.fields(), entry.path))
 		if self.spool.one("SELECT 1 FROM parse_result WHERE id = ?", (parse_id,)) is not None:
@@ -879,13 +689,10 @@ class _Builder:
 		if info is not None and info.object_type == "blob" and info.size <= self.limits.parse_limits.max_blob_bytes:
 			source = self.repository.read_object(entry.oid)
 			if source is not None:
-				if not self._free_workers:
-					self._ensure_worker(len(self.workers))
 				worker_idx = self._free_workers.popleft()
 				worker = self.workers[worker_idx]
-				executor = self._ensure_executor()
-				future = executor.submit(worker.parse, source.data, entry.path,
-										 entry.oid.object_format, self.limits.parse_limits)
+				future = self.executor.submit(worker.parse, source.data, entry.path,
+											  entry.oid.object_format, self.limits.parse_limits)
 				self._pending[entry.path] = (info, source, future, worker_idx)
 
 	def _drain_pending(self) -> None:
@@ -901,7 +708,7 @@ class _Builder:
 		self._pending.clear()
 
 	def _prefetch(self, page: tuple[GitTreeEntry, ...]) -> Iterator[GitTreeEntry]:
-		if self._max_workers <= 1 or len(page) <= 1:
+		if self.executor is None:
 			yield from page
 			return
 		queued: deque[GitTreeEntry] = deque()
@@ -909,14 +716,14 @@ class _Builder:
 			for entry in page:
 				self._queue_prefetch(entry)
 				queued.append(entry)
-				if len(queued) >= self._max_workers:
+				if len(queued) >= len(self.workers):
 					yield queued.popleft()
 			yield from queued
 		finally:
 			self._drain_pending()
 
 	def _prefetch_changes(self, page: tuple[GitTreeChange, ...]) -> Iterator[GitTreeChange]:
-		if self._max_workers <= 1 or len(page) <= 1:
+		if self.executor is None:
 			yield from page
 			return
 		queued: deque[GitTreeChange] = deque()
@@ -925,7 +732,7 @@ class _Builder:
 				if change.after is not None:
 					self._queue_prefetch(change.after)
 				queued.append(change)
-				if len(queued) >= self._max_workers:
+				if len(queued) >= len(self.workers):
 					yield queued.popleft()
 			yield from queued
 		finally:
@@ -938,7 +745,7 @@ class _Builder:
 				"definition.parent_id, definition.terminal_name, definition.kind, repr.language, definition.synthetic_root, "
 				"EXISTS(SELECT 1 FROM definition child WHERE child.parent_id = definition.id), info.depth, info.locator, "
 				"info.parent_locator, repr.own_payload, repr.own_digest, repr.body_payload, repr.body_digest, "
-				"repr.subtree_payload, repr.subtree_digest, repr.own_count, repr.body_count, repr.subtree_count, repr.sig_none, files.blob_format, "
+				"repr.subtree_payload, repr.subtree_digest, repr.body_count, repr.subtree_count, files.blob_format, "
 				"files.blob_digest, files.object_type, files.mode, NULL, 1, NULL, NULL, NULL "
 				"FROM f2_files_after files JOIN definition ON definition.parse_id = files.parse_id "
 				"JOIN version ON version.id = definition.version_id JOIN f2_repr repr ON repr.id = version.id "
@@ -950,7 +757,7 @@ class _Builder:
 				"definition.parent_id, definition.terminal_name, definition.kind, repr.language, definition.synthetic_root, "
 				"EXISTS(SELECT 1 FROM definition child WHERE child.parent_id = definition.id), info.depth, info.locator, "
 				"info.parent_locator, repr.own_payload, repr.own_digest, repr.body_payload, repr.body_digest, "
-				"repr.subtree_payload, repr.subtree_digest, repr.own_count, repr.body_count, repr.subtree_count, repr.sig_none, files.blob_format, "
+				"repr.subtree_payload, repr.subtree_digest, repr.body_count, repr.subtree_count, files.blob_format, "
 				"files.blob_digest, files.object_type, files.mode, NULL, 1, NULL, NULL, NULL "
 				"FROM f2_files_after files JOIN definition ON definition.parse_id = files.parse_id "
 				"JOIN version ON version.id = definition.version_id JOIN f2_repr repr ON repr.id = version.id "
@@ -961,17 +768,7 @@ class _Builder:
 	def _apply_change(self, path: bytes, after: GitTreeEntry | None) -> None:
 		self._dirty_paths.add(path)
 		self.db.execute("UPDATE f2_files_before SET changed = 1 WHERE path = ?", (path,))
-		if self._frontier_lazy and path not in self._hydrated_paths:
-			before_file = self.db.execute(
-				"SELECT path, parse_id, binding_set_id FROM f2_files_before WHERE path = ? AND status = 'present'",
-				(path,),
-			).fetchone()
-			if before_file is not None:
-				self._hydrate_frontier_rows([before_file], include_after=False, mark_changed=True)
-			else:
-				self._hydrated_paths.add(path)
-		else:
-			self.db.execute("UPDATE f2_before SET changed = 1, matched = NULL WHERE path = ?", (path,))
+		self.db.execute("UPDATE f2_before SET changed = 1, matched = NULL WHERE path = ?", (path,))
 		self.db.execute("DELETE FROM f2_files_after WHERE path = ?", (path,))
 		self.db.execute("DELETE FROM f2_after WHERE path = ?", (path,))
 		if after is None:
@@ -1339,10 +1136,10 @@ class _Builder:
 
 	def _refusal(self, before: sqlite3.Row, after: sqlite3.Row, method: str, status: str,
 				 reason: str, old_count: int, new_count: int, ratio: tuple[int, int] | None = None,
-				 *, counted: bool = False) -> bool:
+				 *, counted: bool = False) -> None:
 		if not counted:
 			if not self._room(after["defkey"]):
-				return False
+				return
 			self.considered += 1
 		details = dict(self._evidence(before, after, method, old_count, new_count))
 		if reason == "module_blob_changed":
@@ -1352,26 +1149,20 @@ class _Builder:
 			)
 		if ratio is not None:
 			details.update(numerator=ratio[0], denominator=ratio[1], threshold=matching.SIMILARITY_THRESHOLD)
-		cur = self.db.execute("INSERT OR IGNORE INTO f2_decisions VALUES (?, ?, ?, ?, ?, ?)",
-							  (before["defkey"], after["defkey"], method, status, reason, _dump(tuple(sorted(details.items())))))
+		self.db.execute("INSERT OR IGNORE INTO f2_decisions VALUES (?, ?, ?, ?, ?, ?)",
+						(before["defkey"], after["defkey"], method, status, reason, _dump(tuple(sorted(details.items())))))
 		unresolved = "kind_changed" if reason == "kind_changed" else "ambiguous" if status == "ambiguous" else "unmatched"
 		self._uncertain("before", before["defkey"], unresolved)
 		self._uncertain("after", after["defkey"], unresolved)
-		return cur.rowcount > 0
 
-	def _suggest(
-		self,
-		before: sqlite3.Row,
-		after: sqlite3.Row,
-		new_shingles_cache: list[frozenset[bytes] | None] | None = None,
-	) -> bool:
+	def _suggest(self, before: sqlite3.Row, after: sqlite3.Row) -> None:
 		if before["kind"] != after["kind"]:
 			if (before["path"], before["name"], before["parent_locator"]) == (
 				after["path"], after["name"], after["parent_locator"],
 			):
-				return self._refusal(before, after, "similarity", "ambiguous", "kind_changed",
-									 self._count("before", before, "own"), self._count("after", after, "own"), counted=True)
-			return False
+				self._refusal(before, after, "similarity", "ambiguous", "kind_changed",
+							  self._count("before", before, "own"), self._count("after", after, "own"), counted=True)
+			return
 		method = None
 		old_count = new_count = 0
 		if after["synthetic_root"]:
@@ -1404,7 +1195,8 @@ class _Builder:
 				reason = "stub"
 			elif self.spool.one("SELECT 1 FROM f2_after WHERE locator = ? LIMIT 1", (before["locator"],)) is not None:
 				status, reason = "ambiguous", "copy_or_swap"
-			return self._refusal(before, after, method, status, reason, old_count, new_count, counted=True)
+			self._refusal(before, after, method, status, reason, old_count, new_count, counted=True)
+			return
 		if after["synthetic_root"]:
 			if (before["matched"] is None and before["path"] != after["path"]
 					and before["subtree_payload"] is not None
@@ -1414,112 +1206,55 @@ class _Builder:
 									   (before["path"],)) is None
 					and self.spool.one("SELECT 1 FROM f2_files_before WHERE path = ? AND status != 'removed'",
 									   (after["path"],)) is None):
-				return self._refusal(before, after, "similarity", "candidate", "module_blob_changed",
-									 self._count("before", before, "subtree"), self._count("after", after, "subtree"),
-									 (1, 1), counted=True)
-			return False
-		if new_shingles_cache is not None:
-			if not new_shingles_cache:
-				new_shingles_cache.append(self._shingles(after["version_id"], after["own_payload"]))
-			new_shingles = new_shingles_cache[0]
+				self._refusal(before, after, "similarity", "candidate", "module_blob_changed",
+							  self._count("before", before, "subtree"), self._count("after", after, "subtree"),
+							  (1, 1), counted=True)
+			return
+		old_shingles = self._shingles(before["version_id"])
+		new_shingles = self._shingles(after["version_id"])
+		if old_shingles is None or new_shingles is None:
+			numerator, denominator = 0, 0
 		else:
-			new_shingles = self._shingles(after["version_id"], after["own_payload"])
-		if not new_shingles:
-			return False
-		old_count = before["own_count"]
-		if old_count is None:
-			return False
-		max_old = old_count - matching.SHINGLE_WIDTH + 1
-		if max_old <= 0 or 5 * max_old < 3 * len(new_shingles):
-			return False
-		old_shingles = self._shingles(before["version_id"], before["own_payload"])
-		if not old_shingles:
-			return False
-		numerator = len(old_shingles & new_shingles)
-		denominator = len(old_shingles | new_shingles)
+			numerator = len(old_shingles & new_shingles)
+			denominator = len(old_shingles | new_shingles)
 		if denominator and 5 * numerator >= 3 * denominator:
-			return self._refusal(before, after, "similarity", "candidate", "normalized_token_similarity",
-								 self._count("before", before, "own"), self._count("after", after, "own"),
-								 (numerator, denominator), counted=True)
-		return False
+			self._refusal(before, after, "similarity", "candidate", "normalized_token_similarity",
+						  self._count("before", before, "own"), self._count("after", after, "own"),
+						  (numerator, denominator), counted=True)
 
-	def _shingles(self, version_id: str, own_payload: bytes | None = None) -> frozenset[bytes] | None:
+	def _shingles(self, version_id: str) -> frozenset[tuple[str, ...]] | None:
 		if version_id in self._shingle_cache:
 			self._shingle_cache.move_to_end(version_id)
 			return self._shingle_cache[version_id]
-		if own_payload is None:
-			row = self.spool.one("SELECT own_payload FROM f2_repr WHERE id = ?", (version_id,))
-			if row is not None:
-				own_payload = row["own_payload"]
-				if own_payload is None:
-					self._shingle_cache[version_id] = None
-					if len(self._shingle_cache) > 4096:
-						self._shingle_cache.popitem(last=False)
-					return None
-		if own_payload is None:
-			version = self.store.get_version(version_id)
-			if version is None:
-				raise BuildError("corrupt", "Candidate representation is unavailable")
-			own_payload = None if version.own is None else canonical_encode("representation", (version.own,))
-		if own_payload is None:
-			value = None
-		else:
-			try:
-				value = extract_representation_shingles(own_payload, matching.SHINGLE_WIDTH)
-			except ValueError as error:
-				raise BuildError("corrupt", f"Candidate representation is corrupt: {error}") from error
+		version = self.store.get_version(version_id)
+		if version is None:
+			raise BuildError("corrupt", "Candidate representation is unavailable")
+		own = version.own
+		value = None if own is None else frozenset(
+			own[index:index + matching.SHINGLE_WIDTH]
+			for index in range(len(own) - matching.SHINGLE_WIDTH + 1)
+		)
 		self._shingle_cache[version_id] = value
 		if len(self._shingle_cache) > 4096:
 			self._shingle_cache.popitem(last=False)
 		return value
 
 	def _suggestions(self) -> None:
-		max_pairs = self.limits.max_pairs
-		max_candidates = self.limits.max_candidates
-		targets = self.db.execute("SELECT * FROM f2_after WHERE eid IS NULL ORDER BY locator, defkey").fetchall()
-		same_kind_cache: dict[tuple[str, str, int], list[sqlite3.Row]] = {}
-		for after in targets:
-			after_key = after["defkey"]
-			existing_sources: set[str] = set()
-			retained = 0
-			for d_source, d_status in self.db.execute(
-				"SELECT source, status FROM f2_decisions WHERE destination = ?", (after_key,),
-			):
-				existing_sources.add(d_source)
-				if d_status != "accepted":
-					retained += 1
-			new_shingles_cache: list[frozenset[bytes] | None] = []
-			group_key = (after["language"], after["kind"], after["synthetic_root"])
-			same_kind = same_kind_cache.get(group_key)
-			if same_kind is None:
-				same_kind = self.db.execute(
-					"SELECT * FROM f2_before WHERE language = ? AND kind = ? AND synthetic_root = ? "
-					"ORDER BY locator, defkey",
-					group_key,
-				).fetchall()
-				same_kind_cache[group_key] = same_kind
-			diff_kind = self.db.execute(
-				"SELECT * FROM f2_before WHERE path = ? AND name = ? AND language = ? "
-				"AND synthetic_root = ? AND kind != ? ORDER BY locator, defkey",
-				(after["path"], after["name"], after["language"], after["synthetic_root"], after["kind"]),
-			).fetchall()
-			sources = (
-				same_kind
-				if not diff_kind
-				else sorted(same_kind + diff_kind, key=lambda r: (r["locator"], r["defkey"]))
-			)
-			for before in sources:
-				src_key = before["defkey"]
-				if src_key in existing_sources:
-					continue
-				if self.considered >= max_pairs or retained >= max_candidates:
-					self._limit()
-					break
-				self.considered += 1
-				if self._suggest(before, after, new_shingles_cache):
-					existing_sources.add(src_key)
-					retained += 1
-					same_kind_cache.pop(group_key, None)
+		for target in self.spool.rows("SELECT defkey FROM f2_after WHERE eid IS NULL ORDER BY locator, defkey"):
+			after = self._entity("after", target[0])
+			with closing(self.spool.rows(
+				"SELECT defkey FROM f2_before WHERE language = ? AND synthetic_root = ? "
+				"AND (kind = ? OR (path = ? AND name = ?)) ORDER BY locator, defkey",
+				(after["language"], after["synthetic_root"], after["kind"], after["path"], after["name"]),
+			)) as sources:
+				for source in sources:
+					if self.spool.one("SELECT 1 FROM f2_decisions WHERE source = ? AND destination = ?",
+									  (source[0], after["defkey"])) is not None:
+						continue
+					if not self._room(after["defkey"]):
+						break
+					self.considered += 1
+					self._suggest(self._entity("before", source[0]), after)
 		self.db.execute(
 			"UPDATE f2_decisions AS decision SET status = 'ambiguous', reason = 'competing_candidates' "
 			"WHERE status = 'candidate' AND ((SELECT count(DISTINCT destination) FROM f2_decisions other "
@@ -1540,7 +1275,7 @@ class _Builder:
 		if len(self.parents) > 1:
 			return "side_parent_origin_unresolved"
 		last_status = self.spool.scalar(
-			"SELECT status FROM effective_file_state WHERE generation_id = ? AND path = ? AND status != 'removed' "
+			"SELECT status FROM file_state WHERE generation_id = ? AND path = ? AND status != 'removed' "
 			"ORDER BY from_seq DESC LIMIT 1", (self.generation, row["path"]),
 		)
 		if last_status == "unknown" or self._gap(row["language"]):
@@ -1583,7 +1318,7 @@ class _Builder:
 		if source is None or source.object_type != "blob" or len(source.data) != info.size:
 			return None
 		try:
-			bundle = self._ensure_worker(0).parse(
+			bundle = self.worker.parse(
 				source.data, entry.path, entry.oid.object_format, self.limits.parse_limits,
 			)
 		except EvidenceWorkerError as error:
@@ -1846,29 +1581,15 @@ class _Builder:
 			self.store.put_link(link)
 			self.store.attach_link(self.generation, link.id)
 			if link.status is LinkStatus.ACCEPTED:
-				if before["version_id"] == after["version_id"]:
-					same_flags: list[str] = []
-					if before["name"] != after["name"]:
-						same_flags.append("renamed")
-					if before["path"] != after["path"] or source_parent != destination_parent:
-						same_flags.append("moved")
-					if before["mode"] != after["mode"]:
-						same_flags.append("mode_changed")
-					if (before["own_count"] is None or before["body_count"] is None
-							or before["subtree_count"] is None
-							or (not before["synthetic_root"] and before["sig_none"])):
-						same_flags.append("representation_unknown")
-					flags = tuple(sorted(same_flags))
-				else:
-					before_version = self.store.get_version(before["version_id"])
-					after_version = self.store.get_version(after["version_id"])
-					if before_version is None or after_version is None:
-						raise BuildError("corrupt", "Accepted endpoint has no stored version")
-					flags = matching.classify_transition(
-						source, destination, self._definition(before["defkey"]), self._definition(after["defkey"]),
-						before_version, after_version, source_parent_identity=source_parent,
-						destination_parent_identity=destination_parent,
-					)
+				before_version = self.store.get_version(before["version_id"])
+				after_version = self.store.get_version(after["version_id"])
+				if before_version is None or after_version is None:
+					raise BuildError("corrupt", "Accepted endpoint has no stored version")
+				flags = matching.classify_transition(
+					source, destination, self._definition(before["defkey"]), self._definition(after["defkey"]),
+					before_version, after_version, source_parent_identity=source_parent,
+					destination_parent_identity=destination_parent,
+				)
 				self._event(before["eid"], source.id, destination.id, flags, link.id)
 
 	def _births_and_departures(self) -> None:
@@ -1949,19 +1670,11 @@ class _Builder:
 		self._inventory()
 		if sequence:
 			self._structural()
-			unmatched_langs = [
-				r[0] for r in self.db.execute(
-					"SELECT DISTINCT language FROM f2_after WHERE eid IS NULL AND language IS NOT NULL",
-				).fetchall()
-			]
-			if unmatched_langs or self.spool.one("SELECT 1 FROM f2_after WHERE eid IS NULL LIMIT 1") is not None:
-				if unmatched_langs:
-					self._hydrate_languages(unmatched_langs)
-				self._modules()
-				self._exact("subtree", 1)
-				self._exact("own", 0)
-				self._exact("body", 0)
-				self._suggestions()
+			self._modules()
+			self._exact("subtree", 1)
+			self._exact("own", 0)
+			self._exact("body", 0)
+			self._suggestions()
 		self._seeds()
 		self._states()
 		self._links()

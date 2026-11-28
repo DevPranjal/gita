@@ -206,7 +206,7 @@ class TestHealthyVerification:
             "--scope", "bounded", "--generation", generation, expected=0,
         )
         assert payload["status"] == "verified"
-        assert payload["boundary"]["kind"] == "bounded"
+        assert payload["coverage"]["boundary"] == "bounded"
         assert payload["results"][0]["counts"]["commits"] == 3
         assert payload["results"][0]["checks"]["source_check"] == "pass"
 
@@ -243,18 +243,18 @@ class TestHealthyVerification:
 
 
 class TestFaultInjection:
-    def test_detects_tampered_version_canonical_payload_byte(self, tmp_path):
+    def test_detects_tampered_version_source_digest(self, tmp_path):
         repo, _ = _init_repo(tmp_path)
         _, db_path = _build_index(repo)
 
         conn = sqlite3.connect(db_path)
-        row = conn.execute("SELECT id, canonical_payload FROM version LIMIT 1").fetchone()
+        row = conn.execute("SELECT id, source_digest FROM version LIMIT 1").fetchone()
         conn.close()
         assert row is not None
-        ver_id, payload_bytes = row
-        flipped = bytearray(payload_bytes)
+        ver_id, digest_bytes = row
+        flipped = bytearray(digest_bytes)
         flipped[-1] ^= 0x01
-        _tamper_db(db_path, "UPDATE version SET canonical_payload = ? WHERE id = ?", (bytes(flipped), ver_id))
+        _tamper_db(db_path, "UPDATE version SET source_digest = ? WHERE id = ?", (bytes(flipped), ver_id))
 
         result = _cli_json(repo, "index", "--verify", expected=5)
         assert result["status"] == "verification_failed"
@@ -263,44 +263,18 @@ class TestFaultInjection:
         assert report["checks"]["canonical_records"] == "fail"
         assert any(f["table"] == "version" and f["record_id"] == ver_id for f in report["findings"])
 
-    def test_detects_tampered_version_repr_meta(self, tmp_path):
-        from gita.index.store import IndexStoreError
-
+    def test_detects_tampered_parse_result_byte_length(self, tmp_path):
         repo, _ = _init_repo(tmp_path)
         _, db_path = _build_index(repo)
 
         conn = sqlite3.connect(db_path)
-        row = conn.execute("SELECT id, repr_meta FROM version LIMIT 1").fetchone()
+        row = conn.execute("SELECT id, blob_digest FROM parse_result LIMIT 1").fetchone()
         conn.close()
         assert row is not None
-        ver_id, meta_bytes = row
-        flipped = bytearray(meta_bytes)
-        flipped[0] ^= 0x01
-        _tamper_db(db_path, "UPDATE version SET repr_meta = ? WHERE id = ?", (bytes(flipped), ver_id))
-
-        with IndexStore.open(db_path) as store:
-            with pytest.raises(IndexStoreError) as exc:
-                store.get_version(ver_id)
-            assert exc.value.code == "corrupt"
-
-        result = _cli_json(repo, "index", "--verify", expected=5)
-        assert result["status"] == "verification_failed"
-        report = result["results"][0]
-        assert report["checks"]["canonical_records"] == "fail"
-        assert any(f["table"] == "version" and f["record_id"] == ver_id for f in report["findings"])
-
-    def test_detects_tampered_parse_result_canonical_payload(self, tmp_path):
-        repo, _ = _init_repo(tmp_path)
-        _, db_path = _build_index(repo)
-
-        conn = sqlite3.connect(db_path)
-        row = conn.execute("SELECT id, canonical_payload FROM parse_result LIMIT 1").fetchone()
-        conn.close()
-        assert row is not None
-        parse_id, payload_bytes = row
-        flipped = bytearray(payload_bytes)
+        parse_id, blob_bytes = row
+        flipped = bytearray(blob_bytes)
         flipped[0] ^= 0xFF
-        _tamper_db(db_path, "UPDATE parse_result SET canonical_payload = ? WHERE id = ?", (bytes(flipped), parse_id))
+        _tamper_db(db_path, "UPDATE parse_result SET blob_digest = ? WHERE id = ?", (bytes(flipped), parse_id))
 
         result = _cli_json(repo, "index", "--verify", expected=5)
         assert result["error"]["code"] == "verification_failed"
@@ -308,22 +282,16 @@ class TestFaultInjection:
         assert any(f["table"] == "parse_result" and f["record_id"] == parse_id
                    for f in result["results"][0]["findings"])
 
-    def test_detects_tampered_event_canonical_payload(self, tmp_path):
-        from gita.index.model import canonical_encode, compress_payload, decode_stored_fields
-
+    def test_detects_tampered_event_materiality(self, tmp_path):
         repo, _ = _init_repo(tmp_path)
         _, db_path = _build_index(repo)
 
         conn = sqlite3.connect(db_path)
-        row = conn.execute("SELECT id, canonical_payload FROM event LIMIT 1").fetchone()
+        row = conn.execute("SELECT id, material FROM event LIMIT 1").fetchone()
         conn.close()
         assert row is not None
-        event_id, payload = row
-        _, fields = decode_stored_fields(payload, "evt1")
-        tampered = list(fields)
-        tampered[7] = 0 if tampered[7] else 1
-        tampered_blob = compress_payload(canonical_encode("evt1", tuple(tampered)))
-        _tamper_db(db_path, "UPDATE event SET canonical_payload = ? WHERE id = ?", (tampered_blob, event_id))
+        event_id, material = row
+        _tamper_db(db_path, "UPDATE event SET material = ? WHERE id = ?", (1 - material, event_id))
 
         result = _cli_json(repo, "index", "--verify", expected=5)
         assert result["error"]["code"] == "verification_failed"
@@ -500,13 +468,13 @@ class TestErrorAndSurfaceContracts:
         assert ok_mcp["error"] is None
         assert ok_mcp["results"][0]["checks"]["source_check"] == "pass"
 
-        # Tamper a version canonical payload and verify both Python API & MCP surface findings
+        # Tamper a version source_digest and verify both Python API & MCP surface findings
         conn = sqlite3.connect(db_path)
-        ver_id, raw = conn.execute("SELECT id, canonical_payload FROM version LIMIT 1").fetchone()
+        ver_id, raw = conn.execute("SELECT id, source_digest FROM version LIMIT 1").fetchone()
         conn.close()
         bad = bytearray(raw)
         bad[0] ^= 0x55
-        _tamper_db(db_path, "UPDATE version SET canonical_payload = ? WHERE id = ?", (bytes(bad), ver_id))
+        _tamper_db(db_path, "UPDATE version SET source_digest = ? WHERE id = ?", (bytes(bad), ver_id))
 
         api_res = api.index(str(repo.root), action="verify")
         assert api_res["status"] == "verification_failed"

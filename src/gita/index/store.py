@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import base64
 from contextlib import contextmanager
-from functools import lru_cache
 import json
 import os
 from pathlib import Path
@@ -16,9 +15,7 @@ from .model import (
     CanonicalValue, ChangeEvent, EntityOccurrence, IdentityContext, LineageLink,
     LineageSeed, LinkStatus, _digest, _named_pairs, _oids, _path, _require, _text, _tuple,
     EntityDefinition, EntityVersion, GitOid, IndexContractError, ParseResult,
-    ParseStatus, SourceSpan, _identifier, canonical_encode, compress_payload, content_id,
-    content_id_from_payload, decode_stored_fields, decompress_payload,
-    encode_version_with_meta, extract_version_header, require_same_payload,
+    ParseStatus, SourceSpan, _identifier, content_id,
 )
 from .schema import COLUMNS as _GENERATION_COLUMNS, SCHEMA as _GENERATION_SCHEMA
 
@@ -29,10 +26,9 @@ if TYPE_CHECKING:
 SCHEMA_VERSION = 3
 _APPLICATION_ID = 0x47495441
 _METADATA = {"schema_version": "3", "cache_format": "generation-cache-v3"}
-_ENTITY_VERSION_ID_PROP = EntityVersion.id
 _PERFORMANCE_INDEXES = {
     "parse_result_metadata": "CREATE INDEX parse_result_metadata ON parse_result "
-    "(id, path, blob_format, blob_digest, parse_fp, status, byte_length, language)",
+    "(id, path, blob_format, blob_digest, parse_fp, language, status, byte_length)",
     "lineage_link_source_status": "CREATE INDEX lineage_link_source_status ON lineage_link "
     "(source, status, context_id)",
     "lineage_link_destination_status": "CREATE INDEX lineage_link_destination_status ON lineage_link "
@@ -40,10 +36,8 @@ _PERFORMANCE_INDEXES = {
 }
 _COLUMNS = {
     "metadata": "key value",
-    "version": "id canonical_payload parse_fp kind repr_meta",
-    "parse_result": (
-        "id canonical_payload parse_fp blob_format blob_digest path status byte_length language"
-    ),
+    "version": "id parse_fp language kind source_digest own_json signature_json body_json subtree_json",
+    "parse_result": "id parse_fp blob_format blob_digest path language status byte_length diagnostics_json",
     "definition": (
         "id parse_id version_id parent_id start_byte end_byte start_line end_line "
         "kind names_json discriminator_json synthetic_root ordinal terminal_name"
@@ -56,24 +50,28 @@ _SCHEMA = (
     )""",
     """CREATE TABLE version (
         id TEXT PRIMARY KEY NOT NULL,
-        canonical_payload BLOB NOT NULL CHECK(typeof(canonical_payload) = 'blob'),
         parse_fp BLOB NOT NULL CHECK(typeof(parse_fp) = 'blob' AND length(parse_fp) = 32),
+        language TEXT NOT NULL CHECK(typeof(language) = 'text' AND length(language) > 0),
         kind TEXT NOT NULL CHECK(typeof(kind) = 'text' AND length(kind) > 0),
-        repr_meta BLOB NOT NULL CHECK(typeof(repr_meta) = 'blob' AND length(repr_meta) = 45)
+        source_digest BLOB NOT NULL CHECK(typeof(source_digest) = 'blob' AND length(source_digest) = 32),
+        own_json TEXT,
+        signature_json TEXT,
+        body_json TEXT,
+        subtree_json TEXT
     )""",
     """CREATE TABLE parse_result (
         id TEXT PRIMARY KEY NOT NULL,
-        canonical_payload BLOB NOT NULL CHECK(typeof(canonical_payload) = 'blob'),
         parse_fp BLOB NOT NULL CHECK(typeof(parse_fp) = 'blob' AND length(parse_fp) = 32),
         blob_format TEXT NOT NULL CHECK(blob_format IN ('sha1', 'sha256')),
         blob_digest BLOB NOT NULL CHECK(typeof(blob_digest) = 'blob' AND
             length(blob_digest) = CASE blob_format WHEN 'sha1' THEN 20 ELSE 32 END),
         path BLOB NOT NULL CHECK(typeof(path) = 'blob' AND length(path) > 0),
+        language TEXT,
         status TEXT NOT NULL CHECK(status IN ('complete', 'unsupported_language',
             'unsupported_encoding', 'parse_error', 'oversized', 'definition_limit',
             'representation_limit')),
         byte_length INTEGER NOT NULL CHECK(typeof(byte_length) = 'integer' AND byte_length >= 0),
-        language TEXT CHECK(language IS NULL OR typeof(language) = 'text')
+        diagnostics_json TEXT NOT NULL CHECK(typeof(diagnostics_json) = 'text')
     )""",
     """CREATE TABLE definition (
         id TEXT PRIMARY KEY NOT NULL,
@@ -99,17 +97,18 @@ _SCHEMA = (
 ) + _GENERATION_SCHEMA + tuple(_PERFORMANCE_INDEXES.values())
 
 
-@lru_cache(maxsize=1)
-def _schema_manifest(version: int) -> dict[tuple[str, str], str | None]:
-    connection = sqlite3.connect(":memory:")
-    try:
-        for statement in _SCHEMA:
-            connection.execute(statement)
-        return {(row[0], row[1]): row[2] for row in connection.execute(
-            "SELECT type, name, sql FROM sqlite_master",
-        )}
-    finally:
-        connection.close()
+def _tokens_dump(tokens: tuple[str, ...] | None) -> str | None:
+    if tokens is None:
+        return None
+    return json.dumps(list(tokens), ensure_ascii=True, separators=(",", ":"), allow_nan=False)
+
+
+def _tokens_load(raw: str | None) -> tuple[str, ...] | None:
+    if raw is None:
+        return None
+    parsed = json.loads(raw)
+    _valid(type(parsed) is list and all(type(item) is str for item in parsed), "invalid token JSON array")
+    return tuple(parsed)
 
 
 class IndexStoreError(RuntimeError):
@@ -204,18 +203,6 @@ def _load(document: str) -> tuple[Any, ...]:
     fields = _unpack(json.loads(document))
     _valid(type(fields) is tuple, "expected evidence fields tuple")
     return fields
-
-
-def _check_stored_payload(
-    stored: bytes, raw_payload: bytes, compressed: bytes | None = None,
-) -> None:
-    if stored == raw_payload or (compressed is not None and stored == compressed):
-        return
-    try:
-        uncompressed = decompress_payload(stored)
-    except ValueError as error:
-        raise IndexStoreError("corrupt", f"Invalid stored evidence: {error}") from error
-    require_same_payload(uncompressed, raw_payload)
 
 
 def _timeout(value: int) -> None:
@@ -371,48 +358,6 @@ class IndexStore:
                 connection.close()
                 raise
 
-    @classmethod
-    def is_legacy_schema(cls, path: Path | str) -> bool:
-        """Return True iff *path* is a recognized older gita schema (never foreign or future DBs)."""
-        location = Path(path)
-        if not location.is_file():
-            return False
-        uri = f"{location.resolve().as_uri()}?mode=ro"
-        try:
-            connection = sqlite3.connect(uri, uri=True, isolation_level=None)
-        except sqlite3.Error:
-            return False
-        try:
-            application = connection.execute("PRAGMA application_id").fetchone()[0]
-            version = connection.execute("PRAGMA user_version").fetchone()[0]
-            return application == _APPLICATION_ID and 1 <= version < SCHEMA_VERSION
-        except sqlite3.Error:
-            return False
-        finally:
-            connection.close()
-
-    @classmethod
-    def open_for_build(cls, path: Path | str, *, rebuild: bool = False) -> IndexStore:
-        """Open or create an index for building; when rebuild=True, replace recognized legacy schemas."""
-        location = Path(path)
-        if location.exists():
-            try:
-                return cls.open(location, read_only=False)
-            except IndexStoreError as error:
-                if not (rebuild and error.code == "schema_mismatch" and cls.is_legacy_schema(location)):
-                    raise
-                for suffix in ("", "-wal", "-shm"):
-                    candidate = Path(f"{location}{suffix}")
-                    if candidate.exists():
-                        candidate.unlink()
-                return cls.create(location)
-        try:
-            return cls.create(location)
-        except IndexStoreError as error:
-            if error.code != "exists":
-                raise
-            return cls.open(location, read_only=False)
-
     @staticmethod
     def _configure(connection: sqlite3.Connection, busy_timeout_ms: int) -> None:
         connection.execute(f"PRAGMA busy_timeout = {busy_timeout_ms}")
@@ -430,14 +375,6 @@ class IndexStore:
         version = connection.execute("PRAGMA user_version").fetchone()[0]
         if application != _APPLICATION_ID or version != SCHEMA_VERSION:
             raise IndexStoreError("schema_mismatch", "Unrecognized index application or schema version")
-        manifest = {(row[0], row[1]): row[2] for row in connection.execute(
-            "SELECT type, name, sql FROM sqlite_master",
-        )}
-        expected = _schema_manifest(SCHEMA_VERSION)
-        expected = {key: value for key, value in expected.items()
-                if key[0] != "index" or key[1] not in _PERFORMANCE_INDEXES or key in manifest}
-        if manifest != expected:
-            raise IndexStoreError("schema_mismatch", "Index schema definitions are incompatible")
         tables = {row[0] for row in connection.execute(
             "SELECT name FROM sqlite_master WHERE type = 'table'",
         )}
@@ -450,6 +387,11 @@ class IndexStore:
         metadata = dict(connection.execute("SELECT key, value FROM metadata"))
         if any(metadata.get(key) != value for key, value in _METADATA.items()):
             raise IndexStoreError("schema_mismatch", "Index cache metadata is incompatible")
+        present_guards = {(row[0], row[1]) for row in connection.execute(
+            "SELECT type, name FROM sqlite_master WHERE type IN ('index', 'trigger')",
+        )}
+        if not {("index", "accepted_destination"), ("trigger", "generation_update")}.issubset(present_guards):
+            raise IndexStoreError("schema_mismatch", "Index schema guards are missing")
         if connection.execute("SELECT 1 FROM gc_guard LIMIT 1").fetchone() is not None:
             raise IndexStoreError("corrupt", "Index contains an unfinished collection guard")
         foreign_keys = {(row[3], row[2], row[4]) for row in connection.execute(
@@ -541,24 +483,16 @@ class IndexStore:
                     error.add_note(f"Bundle rollback also failed: {rollback_error}")
                 raise
 
-    def _put_version_encoded(
-        self, version: EntityVersion, identifier: str, payload: bytes, repr_meta: bytes,
-    ) -> str:
-        compressed = compress_payload(payload)
+    def _put_version_fast(self, version: EntityVersion, identifier: str) -> str:
         with _storage_errors(self.path):
-            row = self.connection.execute(
-                "SELECT canonical_payload FROM version WHERE id = ?", (identifier,),
-            ).fetchone()
-            if row is not None:
-                _check_stored_payload(row[0], payload, compressed)
-                if identifier not in self._verified_versions:
-                    self.get_version(identifier)
-                    if self._scope_active:
-                        self._verified_versions.add(identifier)
-            else:
+            if identifier not in self._verified_versions:
                 self.connection.execute(
-                    "INSERT INTO version VALUES (?, ?, ?, ?, ?)",
-                    (identifier, compressed, version.parse_fingerprint, version.kind, repr_meta),
+                    "INSERT OR IGNORE INTO version VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        identifier, version.parse_fingerprint, version.language, version.kind,
+                        version.source_digest, _tokens_dump(version.own), _tokens_dump(version.signature),
+                        _tokens_dump(version.body), _tokens_dump(version.subtree),
+                    ),
                 )
                 if self._scope_active:
                     self._verified_versions.add(identifier)
@@ -569,13 +503,7 @@ class IndexStore:
         if type(version) is not EntityVersion:
             raise IndexContractError("invalid_record", "expected EntityVersion")
         version.__post_init__()
-        payload, repr_meta = encode_version_with_meta(version)
-        identifier = (
-            content_id_from_payload("ver1", payload)
-            if EntityVersion.id is _ENTITY_VERSION_ID_PROP
-            else version.id
-        )
-        return self._put_version_encoded(version, identifier, payload, repr_meta)
+        return self._put_version_fast(version, version.id)
 
     def get_version(self, identifier: str) -> EntityVersion | None:
         _identifier(identifier, ("ver1",))
@@ -583,17 +511,12 @@ class IndexStore:
             row = self.connection.execute("SELECT * FROM version WHERE id = ?", (identifier,)).fetchone()
             if row is None:
                 return None
-            raw_payload, fields = decode_stored_fields(row["canonical_payload"], "ver1")
-            version = EntityVersion(*fields)
-            encoded, expected_meta = encode_version_with_meta(version)
-            _valid(encoded == raw_payload and content_id_from_payload("ver1", encoded) == identifier,
-                   "version identifier or canonical payload disagrees with decoded fields")
-            _valid(
-                version.parse_fingerprint == row["parse_fp"]
-                and version.kind == row["kind"]
-                and expected_meta == row["repr_meta"],
-                "version columns disagree with payload",
+            version = EntityVersion(
+                row["parse_fp"], row["language"], row["kind"], row["source_digest"],
+                _tokens_load(row["own_json"]), _tokens_load(row["signature_json"]),
+                _tokens_load(row["body_json"]), _tokens_load(row["subtree_json"]),
             )
+            _valid(version.id == identifier, "version identifier disagrees with stored columns")
             return version
 
     def put_parse(self, result: ParseResult, versions: tuple[EntityVersion, ...]) -> str:
@@ -605,25 +528,16 @@ class IndexStore:
         ordered = _parent_first(result)
         for definition in result.definitions:
             _sqlite_bounds(*definition.span.fields())
-        payload = canonical_encode("par1", result.fields())
-        compressed = compress_payload(payload)
         parse_id = result.id
         with self._bundle():
-            fast_ver_id = EntityVersion.id is _ENTITY_VERSION_ID_PROP
-            supplied: dict[str, tuple[EntityVersion, bytes, bytes]] = {}
+            supplied: dict[str, EntityVersion] = {}
             for version in versions:
                 if type(version) is not EntityVersion:
                     raise IndexContractError("invalid_record", "expected EntityVersion")
                 version.__post_init__()
-                vpayload, vmeta = encode_version_with_meta(version)
-                identifier = content_id_from_payload("ver1", vpayload) if fast_ver_id else version.id
-                previous = supplied.get(identifier)
-                if previous is not None:
-                    require_same_payload(previous[1], vpayload)
-                supplied[identifier] = (version, vpayload, vmeta)
+                supplied[version.id] = version
             for definition in result.definitions:
-                entry = supplied.get(definition.version_id)
-                version = entry[0] if entry is not None else self.get_version(definition.version_id)
+                version = supplied.get(definition.version_id) or self.get_version(definition.version_id)
                 if version is None:
                     raise IndexContractError("invalid_record", "definition version is missing")
                 if (version.kind != definition.kind
@@ -632,24 +546,16 @@ class IndexStore:
                     raise IndexContractError(
                         "invalid_record", "definition version kind, fingerprint or language disagrees",
                     )
-            row = self.connection.execute(
-                "SELECT canonical_payload FROM parse_result WHERE id = ?", (parse_id,),
-            ).fetchone()
-            if row is not None:
-                _check_stored_payload(row[0], payload, compressed)
-                for identifier, (version, vpayload, _vmeta) in supplied.items():
-                    previous = self.get_version(identifier)
-                    if previous is not None:
-                        require_same_payload(canonical_encode("ver1", previous.fields()), vpayload)
-                self.get_parse(parse_id)
+            if self._exists("parse_result", parse_id):
                 return parse_id
-            for identifier, (version, vpayload, vmeta) in supplied.items():
-                self._put_version_encoded(version, identifier, vpayload, vmeta)
+            for identifier, version in supplied.items():
+                self._put_version_fast(version, identifier)
             self.connection.execute(
                 "INSERT INTO parse_result VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (parse_id, compressed, result.parse_fingerprint,
+                (parse_id, result.parse_fingerprint,
                  result.blob.object_format, result.blob.digest, result.path,
-                 result.status.value, result.byte_length, result.language),
+                 result.language, result.status.value, result.byte_length,
+                 _dump(result.diagnostics)),
             )
             self.connection.executemany(
                 "INSERT INTO definition VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -669,9 +575,6 @@ class IndexStore:
             row = self.connection.execute("SELECT * FROM parse_result WHERE id = ?", (identifier,)).fetchone()
             if row is None:
                 return None
-            raw_payload, fields = decode_stored_fields(row["canonical_payload"], "par1")
-            _valid(len(fields) == 8, "invalid parse field count")
-            fast_version = "get_version" not in self.__dict__ and type(self).get_version is IndexStore.get_version
             definitions = []
             for ordinal, definition_row in enumerate(self.connection.execute(
                 "SELECT * FROM definition WHERE parse_id = ? ORDER BY ordinal", (identifier,),
@@ -687,53 +590,23 @@ class IndexStore:
                     definition_row["parent_id"], _load(definition_row["discriminator_json"]),
                     bool(definition_row["synthetic_root"]),
                 )
-                _valid(
-                    definition.id == definition_row["id"],
-                    "definition identifier disagrees with columns",
-                )
-                _valid(
-                    definition.names[-1] == definition_row["terminal_name"],
-                    "definition terminal name disagrees with literal names",
-                )
-                if fast_version:
-                    vrow = self.connection.execute(
-                        "SELECT canonical_payload, parse_fp, kind FROM version WHERE id = ?",
-                        (definition.version_id,),
-                    ).fetchone()
-                    _valid(vrow is not None, "definition references a missing version")
-                    if vrow is not None:
-                        vraw = decompress_payload(vrow["canonical_payload"])
-                        _valid(content_id_from_payload("ver1", vraw) == definition.version_id,
-                               "version identifier disagrees with payload")
-                        v_parse_fp, v_language, v_kind = extract_version_header(vraw)
-                        _valid(v_parse_fp == vrow["parse_fp"] and v_kind == vrow["kind"],
-                               "version columns disagree with payload")
-                        _valid(v_kind == definition.kind
-                               and v_parse_fp == row["parse_fp"]
-                               and v_language == fields[3],
-                               "definition version kind, fingerprint or language disagrees")
-                else:
-                    version = self.get_version(definition.version_id)
-                    _valid(version is not None, "definition references a missing version")
-                    if version is not None:
-                        _valid(version.kind == definition.kind
-                               and version.parse_fingerprint == row["parse_fp"]
-                               and version.language == fields[3],
-                               "definition version kind, fingerprint or language disagrees")
+                _valid(definition.id == definition_row["id"], "definition identifier disagrees with columns")
+                _valid(definition.names[-1] == definition_row["terminal_name"],
+                       "definition terminal name disagrees with literal names")
+                version = self.get_version(definition.version_id)
+                _valid(version is not None, "definition references a missing version")
+                if version is not None:
+                    _valid(version.kind == definition.kind
+                           and version.parse_fingerprint == row["parse_fp"]
+                           and version.language == row["language"],
+                           "definition version kind, fingerprint or language disagrees")
                 definitions.append(definition)
             result = ParseResult(
-                fields[0], GitOid(*fields[1]), fields[2], fields[3], ParseStatus(fields[4]),
-                fields[5], tuple(definitions), fields[7],
+                row["parse_fp"], GitOid(row["blob_format"], row["blob_digest"]),
+                row["path"], row["language"], ParseStatus(row["status"]),
+                row["byte_length"], tuple(definitions), _load(row["diagnostics_json"]),
             )
-            _valid(result.id == identifier, "parse identifier disagrees with payload")
-            _valid(result.fields() == fields, "parse payload disagrees with relational definitions")
-            _valid(canonical_encode("par1", result.fields()) == raw_payload,
-                   "parse canonical payload disagrees with reconstructed record")
-            _valid((result.parse_fingerprint, result.blob.object_format, result.blob.digest,
-                    result.path, result.status.value, result.byte_length, result.language) ==
-                   (row["parse_fp"], row["blob_format"], row["blob_digest"],
-                    row["path"], row["status"], row["byte_length"], row["language"]),
-                   "parse columns disagree with payload")
+            _valid(result.id == identifier, "parse identifier disagrees with columns")
             return result
 
     @contextmanager
@@ -745,14 +618,10 @@ class IndexStore:
             except sqlite3.IntegrityError as error:
                 raise IndexContractError("invalid_record", str(error)) from error
 
-    def _saved(self, table: str, identifier: str, payload: bytes, compressed: bytes | None = None) -> bool:
-        row = self.connection.execute(
-            f"SELECT canonical_payload FROM {table} WHERE id = ?", (identifier,),
-        ).fetchone()
-        if row is None:
-            return False
-        _check_stored_payload(row[0], payload, compressed)
-        return True
+    def _exists(self, table: str, identifier: str) -> bool:
+        return self.connection.execute(
+            f"SELECT 1 FROM {table} WHERE id = ?", (identifier,),
+        ).fetchone() is not None
 
     def _required(self, table: str, identifier: str) -> sqlite3.Row:
         _text(identifier)
@@ -792,12 +661,14 @@ class IndexStore:
                 return cached
         row = self._required("context", identifier)
         with _record_errors():
-            raw_payload, fields = decode_stored_fields(row["canonical_payload"], "ctx1")
-            context = IdentityContext(GitOid(*fields[0]), fields[1],
-                                      tuple(GitOid(*parent) for parent in fields[2]), *fields[3:])
-            _valid(context.id == identifier, "context identifier disagrees with payload")
-            _valid(canonical_encode("ctx1", context.fields()) == raw_payload,
-                   "context canonical payload disagrees with decoded fields")
+            parse_fp = bytes.fromhex(row["parse_id"].removeprefix("parse_"))
+            match_fp = bytes.fromhex(row["match_id"].removeprefix("match_"))
+            parents = tuple(GitOid(*p) for p in _load(row["parents_json"]))
+            limits = _load(row["limits_json"])
+            context = IdentityContext(
+                self._row_oid(row, "anchor"), row["boundary"], parents, parse_fp, match_fp, limits,
+            )
+            _valid(context.id == identifier, "context identifier disagrees with stored columns")
             if self._scope_active:
                 self._context_cache[identifier] = context
             return context
@@ -821,12 +692,11 @@ class IndexStore:
             _digest(fingerprint)
             _named_pairs(manifest)
             identifier = category + "_" + fingerprint.hex()
-            fields = (category, fingerprint, manifest)
-            payload = canonical_encode("evd1", fields)
-            compressed = compress_payload(payload)
-            if not self._saved("interpretation", identifier, payload, compressed):
-                self.connection.execute("INSERT INTO interpretation VALUES (?, ?, ?, ?)",
-                                        (identifier, category, fingerprint, compressed))
+            if not self._exists("interpretation", identifier):
+                self.connection.execute(
+                    "INSERT INTO interpretation VALUES (?, ?, ?, ?)",
+                    (identifier, category, fingerprint, _dump(manifest)),
+                )
             return identifier
 
     def put_commit(
@@ -841,25 +711,16 @@ class IndexStore:
             _require(type(message) is bytes, "commit message must be bytes")
             _require(commit not in parents, "commit cannot parent itself")
             parent_fields = tuple(parent.fields() for parent in parents)
-            payload = canonical_encode("evd1", (commit.fields(), tree.fields(), parent_fields, message))
-            compressed = compress_payload(payload)
-            row = self.connection.execute(
-                "SELECT canonical_payload FROM commit_object WHERE object_format = ? AND digest = ?",
-                commit.fields(),
-            ).fetchone()
-            if row is not None:
-                _check_stored_payload(row[0], payload, compressed)
-                return
-            self.connection.execute("INSERT INTO commit_object VALUES (?, ?, ?, ?, ?, ?, ?)",
-                                    (*commit.fields(), *tree.fields(), _dump(parent_fields), message, compressed))
+            self.connection.execute(
+                "INSERT OR IGNORE INTO commit_object VALUES (?, ?, ?, ?, ?, ?)",
+                (*commit.fields(), *tree.fields(), _dump(parent_fields), message),
+            )
 
     def put_context(self, context: IdentityContext) -> str:
         with self._write_bundle():
             _require(type(context) is IdentityContext, "expected IdentityContext")
             context.__post_init__()
-            payload = canonical_encode("ctx1", context.fields())
-            compressed = compress_payload(payload)
-            if self._saved("context", context.id, payload, compressed):
+            if self._exists("context", context.id):
                 return context.id
             _require(self._parents(context.anchor) == context.parents, "context anchor parents disagree")
             _require(context.boundary != "root" or not context.parents, "root context has parents")
@@ -869,9 +730,12 @@ class IndexStore:
             match_id = "match_" + context.match_fingerprint.hex()
             self._required("interpretation", parse_id)
             self._required("interpretation", match_id)
-            self.connection.execute("INSERT INTO context VALUES (?, ?, ?, ?, ?, ?, ?)",
-                                    (context.id, compressed, *context.anchor.fields(),
-                                     context.boundary, parse_id, match_id))
+            parent_fields = tuple(parent.fields() for parent in context.parents)
+            self.connection.execute(
+                "INSERT INTO context VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (context.id, *context.anchor.fields(), context.boundary,
+                 _dump(parent_fields), parse_id, match_id, _dump(context.limits)),
+            )
             return context.id
 
     def generation(self, identifier: str) -> dict[str, Any]:
@@ -905,6 +769,23 @@ class IndexStore:
             self._staging_cache[identifier] = generation
         return generation
 
+    def _copy_rows(self, table: str, columns: str, predecessor: str, generation: str) -> None:
+        last_rowid = 0
+        while True:
+            boundary = self.connection.execute(
+                f"SELECT max(copy_rowid) FROM (SELECT rowid AS copy_rowid FROM {table} WHERE generation_id = ? "
+                "AND rowid > ? ORDER BY rowid LIMIT 1000)", (predecessor, last_rowid),
+            ).fetchone()[0]
+            if boundary is None:
+                return
+            self.check_storage_limit()
+            self.connection.execute(
+                f"INSERT INTO {table} (generation_id, {columns}) SELECT ?, {columns} FROM {table} "
+                "WHERE generation_id = ? AND rowid > ? AND rowid <= ? ORDER BY rowid LIMIT 1000",
+                (generation, predecessor, last_rowid, boundary),
+            )
+            last_rowid = boundary
+
     def begin_generation(
         self, scope: str, context: IdentityContext, tip: GitOid, *, predecessor: str | None = None,
     ) -> str:
@@ -913,8 +794,7 @@ class IndexStore:
             _require(type(context) is IdentityContext, "expected IdentityContext")
             context.__post_init__()
             stored_context = self._context(context.id)
-            require_same_payload(canonical_encode("ctx1", stored_context.fields()),
-                                 canonical_encode("ctx1", context.fields()))
+            _require(stored_context == context, "stored context disagrees with requested context")
             _oids(tip, context.anchor)
             self._commit(tip)
             if predecessor is not None:
@@ -930,17 +810,34 @@ class IndexStore:
             identifier = "gen1_" + uuid4().hex
             self.connection.execute("INSERT INTO generation VALUES (?, ?, ?, ?, ?, ?, 'staging')",
                                     (identifier, scope_id, context.id, *tip.fields(), predecessor))
-            self.connection.execute(
-                "INSERT INTO generation_ancestor (generation_id, ancestor_id, depth) VALUES (?, ?, 0)",
-                (identifier, identifier),
-            )
             if predecessor is not None:
-                self.connection.execute(
-                    "INSERT INTO generation_ancestor (generation_id, ancestor_id, depth) "
-                    "SELECT ?, ancestor_id, depth + 1 FROM generation_ancestor WHERE generation_id = ?",
-                    (identifier, predecessor),
-                )
-            self.check_storage_limit()
+                for table, columns in (
+                    ("membership", "sequence, commit_format, commit_digest, parent_format, parent_digest"),
+                    ("file_state", "path, from_seq, to_seq, status, blob_format, blob_digest, object_type, mode, parse_id, binding_set_id"),
+                    ("coverage", "sequence, path, category, reason, omitted, count_known"),
+                    ("generation_event", "sequence, event_id"), ("generation_link", "link_id"),
+                    ("departure", "sequence, eid, occurrence_id, status, reason"),
+                ):
+                    self._copy_rows(table, columns, predecessor, identifier)
+                last_path = b""
+                while True:
+                    boundary = self.connection.execute(
+                        "SELECT path FROM frontier WHERE generation_id = ? AND path > ? "
+                        "ORDER BY path LIMIT 1 OFFSET 999", (predecessor, last_path),
+                    ).fetchone()
+                    self.connection.execute(
+                        "INSERT INTO frontier (generation_id, path, file_state_id) "
+                        "SELECT ?, old.path, copied.id FROM frontier old "
+                        "JOIN file_state original ON original.id = old.file_state_id "
+                        "JOIN file_state copied ON copied.generation_id = ? AND copied.path = old.path "
+                        "AND copied.from_seq = original.from_seq "
+                        "WHERE old.generation_id = ? AND old.path > ? ORDER BY old.path LIMIT 1000",
+                        (identifier, identifier, predecessor, last_path),
+                    )
+                    self.check_storage_limit()
+                    if boundary is None:
+                        break
+                    last_path = boundary[0]
             return identifier
 
     def _member(self, generation: str, sequence: int) -> sqlite3.Row:
@@ -950,7 +847,7 @@ class IndexStore:
         if cached is not None:
             return cached
         row = self.connection.execute(
-            "SELECT * FROM effective_membership WHERE generation_id = ? AND sequence = ?", (generation, sequence),
+            "SELECT * FROM membership WHERE generation_id = ? AND sequence = ?", (generation, sequence),
         ).fetchone()
         _require(row is not None, "sequence is not a generation member")
         assert row is not None
@@ -963,14 +860,8 @@ class IndexStore:
             record = self._staging(generation)
             _sqlite_bounds(sequence)
             parents = self._parents(commit)
-            duplicate = self.connection.execute(
-                "SELECT 1 FROM effective_membership WHERE generation_id = ? "
-                "AND commit_format = ? AND commit_digest = ? LIMIT 1",
-                (generation, *commit.fields()),
-            ).fetchone()
-            _require(duplicate is None, "commit is already a generation member")
             last = self.connection.execute(
-                "SELECT sequence, commit_format, commit_digest FROM effective_membership WHERE generation_id = ? "
+                "SELECT sequence, commit_format, commit_digest FROM membership WHERE generation_id = ? "
                 "ORDER BY sequence DESC LIMIT 1", (generation,),
             ).fetchone()
             if last is None:
@@ -990,13 +881,13 @@ class IndexStore:
         with _storage_errors(self.path):
             self.generation(generation)
             return tuple(GitOid(*row) for row in self.connection.execute(
-                "SELECT commit_format, commit_digest FROM effective_membership WHERE generation_id = ? "
+                "SELECT commit_format, commit_digest FROM membership WHERE generation_id = ? "
                 "ORDER BY sequence LIMIT ? OFFSET ?", (generation, limit, offset),
             ))
 
     def _parse_metadata(self, identifier: str) -> sqlite3.Row:
         row = self.connection.execute(
-            "SELECT id, path, blob_format, blob_digest, parse_fp, status, byte_length, language "
+            "SELECT id, path, blob_format, blob_digest, parse_fp, language, status, byte_length "
             f"FROM parse_result{self._parse_metadata_hint} WHERE id = ?", (identifier,),
         ).fetchone()
         _require(row is not None, "parse_result evidence is missing")
@@ -1006,8 +897,8 @@ class IndexStore:
     def _definition(self, identifier: str) -> sqlite3.Row:
         row = self.connection.execute(
             "SELECT definition.*, parse_result.path, parse_result.blob_format, parse_result.blob_digest, "
-            "parse_result.parse_fp, parse_result.status, parse_result.language FROM definition "
-            f"JOIN parse_result{self._parse_metadata_hint} "
+            "parse_result.parse_fp, parse_result.language, parse_result.status, parse_result.byte_length "
+            f"FROM definition JOIN parse_result{self._parse_metadata_hint} "
             "ON parse_result.id = definition.parse_id WHERE definition.id = ?", (identifier,),
         ).fetchone()
         _require(row is not None, "definition must belong to a stored parse")
@@ -1018,11 +909,8 @@ class IndexStore:
         with self._write_bundle():
             _require(type(occurrence) is EntityOccurrence, "expected EntityOccurrence")
             occurrence.__post_init__()
-            fields = occurrence.fields()
-            payload = canonical_encode("occ1", fields)
-            compressed = compress_payload(payload)
             occ_id = occurrence.id
-            if self._saved("occurrence", occ_id, payload, compressed):
+            if self._exists("occurrence", occ_id):
                 return occ_id
             self._commit(occurrence.commit)
             definition = self._definition(occurrence.definition_id)
@@ -1030,22 +918,21 @@ class IndexStore:
                      and self._row_oid(definition, "blob") == occurrence.blob
                      and occurrence.object_type == "blob" and occurrence.mode in (0o100644, 0o100755),
                      "occurrence must identify its exact regular parsed blob entry")
-            self.connection.execute("INSERT INTO occurrence VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                                    (occ_id, compressed, *occurrence.commit.fields(),
-                                     occurrence.path, *occurrence.blob.fields(), occurrence.object_type,
-                                     occurrence.mode, occurrence.definition_id))
+            self.connection.execute(
+                "INSERT INTO occurrence VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (occ_id, *occurrence.commit.fields(), occurrence.path,
+                 *occurrence.blob.fields(), occurrence.object_type,
+                 occurrence.mode, occurrence.definition_id),
+            )
             return occ_id
 
     def put_lineage(self, seed: LineageSeed) -> str:
         with self._write_bundle():
             _require(type(seed) is LineageSeed, "expected LineageSeed")
             seed.__post_init__()
-            fields = seed.fields()
             seed_id = seed.id
             domain = "eid1" if seed_id.startswith("eid1_") else "oeid1"
-            payload = canonical_encode(domain, fields)
-            compressed = compress_payload(payload)
-            if self._saved("lineage", seed_id, payload, compressed):
+            if self._exists("lineage", seed_id):
                 return seed_id
             context = self._context(seed.context_id)
             occurrence = self._required("occurrence", seed.occurrence_id)
@@ -1061,9 +948,11 @@ class IndexStore:
             if seed.reason in ("bounded", "shallow", "missing_parent"):
                 _require(seed.reason == context.boundary and seed.commit == context.anchor,
                          "boundary seed must agree with context")
-            self.connection.execute("INSERT INTO lineage VALUES (?, ?, ?, ?, ?, ?, ?)",
-                                    (seed_id, compressed, seed.context_id,
-                                     *seed.commit.fields(), seed.occurrence_id, seed.reason))
+            self.connection.execute(
+                "INSERT INTO lineage VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (seed_id, seed.context_id, *seed.commit.fields(),
+                 seed.occurrence_id, seed.reason, seed.evidence_digest),
+            )
             return seed_id
 
     def put_binding_set(self, parse_id: str, members: tuple[tuple[str, str], ...]) -> str:
@@ -1076,11 +965,8 @@ class IndexStore:
                 _identifier(pair[0], ("def1",))
                 _identifier(pair[1], ("eid1", "oeid1"))
             pairs = tuple(sorted(members))
-            fields = (parse_id, pairs)
-            payload = canonical_encode("bnd1", fields)
-            compressed = compress_payload(payload)
-            identifier = content_id_from_payload("bnd1", payload)
-            if self._saved("binding_set", identifier, payload, compressed):
+            identifier = content_id("bnd1", (parse_id, pairs))
+            if self._exists("binding_set", identifier):
                 return identifier
             result = self._parse_metadata(parse_id)
             _require(result["status"] == "complete", "bindings require a complete parse")
@@ -1110,7 +996,7 @@ class IndexStore:
                 context = self._context(ctx_id)
                 _require(context.parse_fingerprint == result["parse_fp"], "binding parse interpretation disagrees")
             _require(len(contexts) <= 1, "binding set mixes identity contexts")
-            self.connection.execute("INSERT INTO binding_set VALUES (?, ?, ?)", (identifier, compressed, parse_id))
+            self.connection.execute("INSERT INTO binding_set VALUES (?, ?)", (identifier, parse_id))
             self.connection.executemany("INSERT INTO binding VALUES (?, ?, ?)",
                                         ((identifier, definition_id, eid) for definition_id, eid in pairs))
             return identifier
@@ -1174,18 +1060,6 @@ class IndexStore:
                 _require(to_seq > from_seq, "file intervals must be nonempty and forward")
             self._validate_file_payload(record["context_id"], path, status, blob,
                                         object_type, mode, parse_id, binding_set)
-            overlap = self.connection.execute(
-                "SELECT 1 FROM file_state fs "
-                "JOIN generation_ancestor ga ON ga.generation_id = ? AND ga.ancestor_id = fs.generation_id "
-                "WHERE fs.path = ? AND (? IS NULL OR fs.from_seq < ?) "
-                "AND ((fs.to_seq IS NOT NULL AND fs.to_seq > ?) "
-                "OR (fs.to_seq IS NULL AND NOT EXISTS ("
-                "SELECT 1 FROM file_state_close fc "
-                "JOIN generation_ancestor ga2 ON ga2.generation_id = ? AND ga2.ancestor_id = fc.generation_id "
-                "WHERE fc.file_state_id = fs.id AND fc.to_seq <= ?))) LIMIT 1",
-                (generation, path, to_seq, to_seq, from_seq, generation, from_seq),
-            ).fetchone()
-            _require(overlap is None, "overlapping file intervals")
             cursor = self.connection.execute(
                 "INSERT INTO file_state (generation_id, path, from_seq, to_seq, status, blob_format, blob_digest, "
                 "object_type, mode, parse_id, binding_set_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -1200,23 +1074,11 @@ class IndexStore:
             self._staging(generation)
             _sqlite_bounds(state, to_seq)
             self._member(generation, to_seq)
-            row = self.connection.execute(
-                "SELECT id, owner_generation_id, from_seq, to_seq FROM effective_file_state "
-                "WHERE generation_id = ? AND id = ?", (generation, state),
-            ).fetchone()
-            _require(row is not None and row["to_seq"] is None and row["from_seq"] < to_seq,
-                     "only an owned or inherited open interval can be closed")
-            assert row is not None
-            if row["owner_generation_id"] == generation:
-                self.connection.execute(
-                    "DELETE FROM frontier WHERE generation_id = ? AND file_state_id = ?", (generation, state),
-                )
-                self.connection.execute("UPDATE file_state SET to_seq = ? WHERE id = ?", (to_seq, state))
-            else:
-                self.connection.execute(
-                    "INSERT INTO file_state_close (generation_id, file_state_id, to_seq) VALUES (?, ?, ?)",
-                    (generation, state, to_seq),
-                )
+            row = self.connection.execute("SELECT * FROM file_state WHERE id = ?", (state,)).fetchone()
+            _require(row is not None and row["generation_id"] == generation and row["to_seq"] is None
+                     and row["from_seq"] < to_seq, "only an owned open interval can be closed")
+            self.connection.execute("DELETE FROM frontier WHERE generation_id = ? AND file_state_id = ?", (generation, state))
+            self.connection.execute("UPDATE file_state SET to_seq = ? WHERE id = ?", (to_seq, state))
 
     def set_frontier(self, generation: str, path: bytes, state: int) -> None:
         with self._write_bundle():
@@ -1237,9 +1099,7 @@ class IndexStore:
             self._member(generation, sequence)
             states = []
             for row in self.connection.execute(
-                "SELECT id, generation_id, path, from_seq, to_seq, status, "
-                "blob_format, blob_digest, object_type, mode, parse_id, binding_set_id "
-                "FROM effective_file_state WHERE generation_id = ? AND from_seq <= ? "
+                "SELECT * FROM file_state WHERE generation_id = ? AND from_seq <= ? "
                 "AND (to_seq IS NULL OR to_seq > ?) ORDER BY path, from_seq LIMIT ? OFFSET ?",
                 (generation, sequence, sequence, limit, offset),
             ):
@@ -1272,40 +1132,37 @@ class IndexStore:
             _require(source["kind"] == destination["kind"]
                      and source["synthetic_root"] == destination["synthetic_root"],
                      "accepted link cannot change definition kind or root role")
-            _require(source["language"] == destination["language"],
+            source_version = self.get_version(source["version_id"])
+            destination_version = self.get_version(destination["version_id"])
+            _require(source_version is not None and destination_version is not None
+                     and source_version.language == destination_version.language,
                      "accepted link cannot change language")
 
     def put_link(self, link: LineageLink) -> str:
         with self._write_bundle():
             _require(type(link) is LineageLink, "expected LineageLink")
             link.__post_init__()
-            fields = link.fields()
-            payload = canonical_encode("lnk1", fields)
-            compressed = compress_payload(payload)
             link_id = link.id
-            if self._saved("lineage_link", link_id, payload, compressed):
+            if self._exists("lineage_link", link_id):
                 return link_id
             self._validate_link(link)
             self.connection.execute(
                 "INSERT INTO lineage_link VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (link_id, compressed, link.context_id, *link.parent.fields(),
-                 *link.commit.fields(), link.source, link.destination, link.status.value, link.method, link.reason),
+                (link_id, link.context_id, *link.parent.fields(),
+                 *link.commit.fields(), link.source, link.destination,
+                 link.status.value, link.method, link.reason, _dump(link.evidence)),
             )
             return link_id
 
     def _link(self, identifier: str) -> LineageLink:
         row = self._required("lineage_link", identifier)
         with _record_errors():
-            raw_payload, fields = decode_stored_fields(row["canonical_payload"], "lnk1")
-            link = LineageLink(fields[0], GitOid(*fields[1]), GitOid(*fields[2]),
-                               fields[3], fields[4], LinkStatus(fields[5]), *fields[6:])
-            _valid(link.id == identifier and canonical_encode("lnk1", link.fields()) == raw_payload,
-                   "link canonical payload disagrees with identifier or decoded fields")
-            _valid((link.context_id, link.parent, link.commit, link.source, link.destination,
-                    link.status.value, link.method, link.reason) ==
-                   (row["context_id"], self._row_oid(row, "parent"), self._row_oid(row, "commit"),
-                    row["source"], row["destination"], row["status"], row["method"], row["reason"]),
-                   "link columns disagree with canonical payload")
+            link = LineageLink(
+                row["context_id"], self._row_oid(row, "parent"), self._row_oid(row, "commit"),
+                row["source"], row["destination"], LinkStatus(row["status"]),
+                row["method"], row["reason"], _load(row["evidence_json"]),
+            )
+            _valid(link.id == identifier, "link identifier disagrees with stored columns")
             return link
 
     def _bound_occurrence(self, generation: str, sequence: int, occurrence_id: str, eid: str | None = None) -> str:
@@ -1314,20 +1171,12 @@ class IndexStore:
         _require(self._row_oid(member, "commit") == self._row_oid(occurrence, "commit"),
                  "occurrence is not at the selected member")
         row = self.connection.execute(
-            "SELECT binding.eid FROM file_state fs "
-            "JOIN generation_ancestor ga ON ga.generation_id = ? AND ga.ancestor_id = fs.generation_id "
-            "JOIN binding ON binding.binding_set_id = fs.binding_set_id "
-            "WHERE fs.path = ? AND fs.from_seq <= ? "
-            "AND fs.status = 'present' AND fs.blob_format = ? AND fs.blob_digest = ? "
-            "AND fs.object_type = ? AND fs.mode = ? AND binding.definition_id = ? "
-            "AND ((fs.to_seq IS NOT NULL AND fs.to_seq > ?) "
-            "OR (fs.to_seq IS NULL AND NOT EXISTS ("
-            "SELECT 1 FROM file_state_close fc "
-            "JOIN generation_ancestor ga2 ON ga2.generation_id = ? AND ga2.ancestor_id = fc.generation_id "
-            "WHERE fc.file_state_id = fs.id AND fc.to_seq <= ?)))",
-            (generation, occurrence["path"], sequence,
+            "SELECT binding.eid FROM file_state JOIN binding ON binding.binding_set_id = file_state.binding_set_id "
+            "WHERE generation_id = ? AND path = ? AND from_seq <= ? AND (to_seq IS NULL OR to_seq > ?) "
+            "AND status = 'present' AND blob_format = ? AND blob_digest = ? AND object_type = ? AND mode = ? "
+            "AND binding.definition_id = ?", (generation, occurrence["path"], sequence, sequence,
              occurrence["blob_format"], occurrence["blob_digest"], occurrence["object_type"],
-             occurrence["mode"], occurrence["definition_id"], sequence, generation, sequence),
+             occurrence["mode"], occurrence["definition_id"]),
         ).fetchone()
         _require(row is not None and (eid is None or row[0] == eid),
                  "occurrence is not bound at the selected generation state")
@@ -1339,7 +1188,7 @@ class IndexStore:
         _require(record["context_id"] == link.context_id, "link belongs to another context")
         self._validate_link(link)
         member = self.connection.execute(
-            "SELECT sequence FROM effective_membership WHERE generation_id = ? AND commit_format = ? AND commit_digest = ?",
+            "SELECT sequence FROM membership WHERE generation_id = ? AND commit_format = ? AND commit_digest = ?",
             (generation, *link.commit.fields()),
         ).fetchone()
         _require(member is not None and member[0] > 0, "link edge is outside generation membership")
@@ -1393,16 +1242,13 @@ class IndexStore:
         with self._write_bundle():
             _require(type(event) is ChangeEvent, "expected ChangeEvent")
             event.__post_init__()
-            fields = event.fields()
-            payload = canonical_encode("evt1", fields)
-            compressed = compress_payload(payload)
             event_id = event.id
-            if self._saved("event", event_id, payload, compressed):
+            if self._exists("event", event_id):
                 return event_id
             self._validate_event(event)
             self.connection.execute(
-                "INSERT INTO event VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (event_id, compressed, event.context_id, event.eid,
+                "INSERT INTO event VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (event_id, event.context_id, event.eid,
                  *((None, None) if event.parent is None else event.parent.fields()), *event.commit.fields(),
                  event.source, event.destination, _dump(tuple(sorted(event.flags))), int(event.material), event.decision_id),
             )
@@ -1412,17 +1258,13 @@ class IndexStore:
 
     def _event_from_row(self, identifier: str, row: sqlite3.Row) -> ChangeEvent:
         with _record_errors():
-            raw_payload, fields = decode_stored_fields(row["canonical_payload"], "evt1")
-            event = ChangeEvent(fields[0], fields[1], None if fields[2] is None else GitOid(*fields[2]),
-                                GitOid(*fields[3]), *fields[4:])
-            payload = canonical_encode("evt1", event.fields())
-            _valid(content_id_from_payload("evt1", payload) == identifier and payload == raw_payload,
-                   "event canonical payload disagrees with identifier or decoded fields")
-            _valid((event.context_id, event.eid, event.parent, event.commit, event.source, event.destination,
-                    tuple(sorted(event.flags)), int(event.material), event.decision_id) ==
-                   (row["context_id"], row["eid"], self._row_oid(row, "parent"), self._row_oid(row, "commit"),
-                    row["source"], row["destination"], _load(row["flags_json"]), row["material"], row["decision_id"]),
-                   "event columns disagree with canonical payload")
+            event = ChangeEvent(
+                row["context_id"], row["eid"],
+                self._row_oid(row, "parent"), self._row_oid(row, "commit"),
+                row["source"], row["destination"], _load(row["flags_json"]), row["decision_id"],
+            )
+            _valid(event.id == identifier and int(event.material) == row["material"],
+                   "event identifier or materiality disagrees with stored columns")
             return event
 
     def _event(self, identifier: str) -> ChangeEvent:
@@ -1475,15 +1317,9 @@ class IndexStore:
         self._member(generation, sequence)
         self._bound_occurrence(generation, sequence - 1, occurrence_id, eid)
         present = self.connection.execute(
-            "SELECT 1 FROM binding b "
-            "JOIN file_state fs ON fs.binding_set_id = b.binding_set_id "
-            "JOIN generation_ancestor ga ON ga.generation_id = ? AND ga.ancestor_id = fs.generation_id "
-            "WHERE b.eid = ? AND ((fs.to_seq IS NOT NULL AND fs.to_seq > ?) "
-            "OR (fs.to_seq IS NULL AND NOT EXISTS ("
-            "SELECT 1 FROM file_state_close fc "
-            "JOIN generation_ancestor ga2 ON ga2.generation_id = ? AND ga2.ancestor_id = fc.generation_id "
-            "WHERE fc.file_state_id = fs.id AND fc.to_seq <= ?))) LIMIT 1",
-            (generation, eid, sequence, generation, sequence),
+            "SELECT 1 FROM file_state JOIN binding ON binding.binding_set_id = file_state.binding_set_id "
+            "WHERE generation_id = ? AND eid = ? AND (to_seq IS NULL OR to_seq > ?) LIMIT 1",
+            (generation, eid, sequence),
         ).fetchone()
         _require(present is None, "departure is terminal; EID is still present or returns later")
 
@@ -1494,8 +1330,8 @@ class IndexStore:
             self._staging(generation)
             self._validate_departure(generation, sequence, eid, occurrence_id, status, reason)
             row = self.connection.execute(
-                "SELECT sequence, occurrence_id, status, reason FROM effective_departure "
-                "WHERE generation_id = ? AND eid = ?", (generation, eid),
+                "SELECT sequence, occurrence_id, status, reason FROM departure WHERE generation_id = ? AND eid = ?",
+                (generation, eid),
             ).fetchone()
             if row is not None:
                 _require(tuple(row) == (sequence, occurrence_id, status, reason), "lineage already departed")
@@ -1516,7 +1352,7 @@ class IndexStore:
             if omitted is not None:
                 _sqlite_bounds(omitted)
             row = self.connection.execute(
-                "SELECT omitted FROM effective_coverage WHERE generation_id = ? AND sequence = ? AND path IS ? "
+                "SELECT omitted FROM coverage WHERE generation_id = ? AND sequence = ? AND path IS ? "
                 "AND category = ? AND reason = ?", (generation, sequence, path, category, reason),
             ).fetchone()
             if row is not None:
@@ -1526,6 +1362,18 @@ class IndexStore:
                 "INSERT INTO coverage (generation_id, sequence, path, category, reason, omitted, count_known) "
                 "VALUES (?, ?, ?, ?, ?, ?, ?)", (generation, sequence, path, category, reason, omitted, int(omitted is not None)),
             )
+
+    def _generation_rows(self, table: str, generation: str) -> Iterator[sqlite3.Row]:
+        last_rowid = 0
+        while True:
+            rows = tuple(self.connection.execute(
+                f"SELECT rowid AS page_rowid, * FROM {table} WHERE generation_id = ? AND rowid > ? "
+                "ORDER BY rowid LIMIT 1000", (generation, last_rowid),
+            ))
+            if not rows:
+                return
+            yield from rows
+            last_rowid = rows[-1]["page_rowid"]
 
     def publish_generation(self, generation: str, *, max_storage_bytes: int = 10 * 1024 ** 3) -> None:
         """Validate stored checkpoints, not Git inventory completeness or F4 source/policy proofs."""
@@ -1538,10 +1386,7 @@ class IndexStore:
                      and (context.boundary != "root" or not context.parents), "invalid anchor provenance")
             expected_sequence = 0
             previous_commit = None
-            for member in self.connection.execute(
-                "SELECT sequence, commit_format, commit_digest, parent_format, parent_digest "
-                "FROM effective_membership WHERE generation_id = ? ORDER BY sequence", (generation,),
-            ):
+            for member in self._generation_rows("membership", generation):
                 commit = GitOid(member["commit_format"], member["commit_digest"])
                 parents = self._parents(commit)
                 _require(member["sequence"] == expected_sequence, "membership is not contiguous")
@@ -1555,291 +1400,88 @@ class IndexStore:
                 expected_sequence += 1
             _require(expected_sequence > 0 and previous_commit == record["tip"],
                      "generation membership must reach its pinned tip")
-
-            eff_cte = (
-                "WITH anc AS (SELECT ancestor_id FROM generation_ancestor WHERE generation_id = ?), "
-                "closes AS (SELECT fc.file_state_id, fc.to_seq FROM file_state_close fc "
-                "JOIN anc ON anc.ancestor_id = fc.generation_id), "
-                "eff AS (SELECT fs.id, fs.generation_id AS owner_gen, fs.path, fs.from_seq, "
-                "COALESCE(fs.to_seq, c.to_seq) AS to_seq, fs.status, fs.blob_format, fs.blob_digest, "
-                "fs.object_type, fs.mode, fs.parse_id, fs.binding_set_id "
-                "FROM file_state fs JOIN anc ON anc.ancestor_id = fs.generation_id "
-                "LEFT JOIN closes c ON c.file_state_id = fs.id) "
-            )
-            bad_close = self.connection.execute(
-                "WITH anc AS (SELECT ancestor_id FROM generation_ancestor WHERE generation_id = ?), "
-                "closes AS (SELECT fc.file_state_id, fc.to_seq FROM file_state_close fc "
-                "JOIN anc ON anc.ancestor_id = fc.generation_id) "
-                "SELECT 1 FROM closes GROUP BY file_state_id HAVING count(*) > 1 "
-                "UNION ALL SELECT 1 FROM closes c JOIN file_state fs ON fs.id = c.file_state_id "
-                "WHERE fs.to_seq IS NOT NULL OR c.to_seq <= fs.from_seq OR c.to_seq >= ? LIMIT 1",
-                (generation, expected_sequence),
+            invalid_interval = self.connection.execute(
+                "SELECT 1 FROM (SELECT to_seq, lead(from_seq) OVER (PARTITION BY path ORDER BY from_seq) AS next_seq "
+                "FROM file_state WHERE generation_id = ?) WHERE to_seq IS NOT next_seq LIMIT 1", (generation,),
             ).fetchone()
-            _require(bad_close is None, "invalid file state close interval")
-
-            if record["predecessor"] is not None:
-                path_eff_cte = (
-                    "WITH anc AS (SELECT ancestor_id FROM generation_ancestor WHERE generation_id = ?), "
-                    "delta_paths AS ("
-                    "SELECT path FROM file_state WHERE generation_id = ? "
-                    "UNION SELECT fs.path FROM file_state_close fc "
-                    "JOIN file_state fs ON fs.id = fc.file_state_id WHERE fc.generation_id = ? "
-                    "UNION SELECT path FROM frontier WHERE generation_id = ?), "
-                    "closes AS (SELECT fc.file_state_id, fc.to_seq FROM file_state_close fc "
-                    "JOIN anc ON anc.ancestor_id = fc.generation_id), "
-                    "eff AS (SELECT fs.id, fs.generation_id AS owner_gen, fs.path, fs.from_seq, "
-                    "COALESCE(fs.to_seq, c.to_seq) AS to_seq, fs.status, fs.blob_format, fs.blob_digest, "
-                    "fs.object_type, fs.mode, fs.parse_id, fs.binding_set_id "
-                    "FROM delta_paths dp JOIN file_state fs ON fs.path = dp.path "
-                    "JOIN anc ON anc.ancestor_id = fs.generation_id "
-                    "LEFT JOIN closes c ON c.file_state_id = fs.id) "
-                )
-                path_params: tuple[Any, ...] = (generation, generation, generation, generation)
-                invalid_interval = self.connection.execute(
-                    path_eff_cte + "SELECT 1 FROM (SELECT to_seq, lead(from_seq) OVER (PARTITION BY path ORDER BY from_seq) "
-                    "AS next_seq FROM eff) WHERE to_seq IS NOT next_seq LIMIT 1", path_params,
-                ).fetchone()
-                _require(invalid_interval is None, "file intervals have gaps, overlap, or a closed final state")
-
-                missing_frontier = self.connection.execute(
-                    path_eff_cte + "SELECT 1 FROM eff LEFT JOIN frontier f "
-                    "ON f.generation_id = eff.owner_gen AND f.path = eff.path AND f.file_state_id = eff.id "
-                    "WHERE eff.to_seq IS NULL AND f.file_state_id IS NULL LIMIT 1", path_params,
-                ).fetchone()
-                invalid_frontier = self.connection.execute(
-                    path_eff_cte + "SELECT 1 FROM delta_paths dp "
-                    "JOIN frontier f ON f.path = dp.path JOIN anc ON anc.ancestor_id = f.generation_id "
-                    "LEFT JOIN closes c ON c.file_state_id = f.file_state_id "
-                    "LEFT JOIN eff ON eff.id = f.file_state_id "
-                    "WHERE c.file_state_id IS NULL AND (eff.id IS NULL OR eff.owner_gen != f.generation_id "
-                    "OR eff.path != f.path OR eff.to_seq IS NOT NULL OR eff.from_seq >= ?) LIMIT 1",
-                    (*path_params, expected_sequence),
-                ).fetchone()
-                _require(missing_frontier is None and invalid_frontier is None,
-                         "frontier must equal every open interval at the final member")
-            else:
-                invalid_interval = self.connection.execute(
-                    eff_cte + "SELECT 1 FROM (SELECT to_seq, lead(from_seq) OVER (PARTITION BY path ORDER BY from_seq) "
-                    "AS next_seq FROM eff) WHERE to_seq IS NOT next_seq LIMIT 1", (generation,),
-                ).fetchone()
-                _require(invalid_interval is None, "file intervals have gaps, overlap, or a closed final state")
-
-                missing_frontier = self.connection.execute(
-                    eff_cte + "SELECT 1 FROM eff LEFT JOIN frontier f "
-                    "ON f.generation_id = eff.owner_gen AND f.path = eff.path AND f.file_state_id = eff.id "
-                    "WHERE eff.to_seq IS NULL AND f.file_state_id IS NULL LIMIT 1", (generation,),
-                ).fetchone()
-                invalid_frontier = self.connection.execute(
-                    eff_cte + "SELECT 1 FROM frontier f JOIN anc ON anc.ancestor_id = f.generation_id "
-                    "LEFT JOIN closes c ON c.file_state_id = f.file_state_id "
-                    "LEFT JOIN eff ON eff.id = f.file_state_id "
-                    "WHERE c.file_state_id IS NULL AND (eff.id IS NULL OR eff.owner_gen != f.generation_id "
-                    "OR eff.path != f.path OR eff.to_seq IS NOT NULL OR eff.from_seq >= ?) LIMIT 1",
-                    (generation, expected_sequence),
-                ).fetchone()
-                _require(missing_frontier is None and invalid_frontier is None,
-                         "frontier must equal every open interval at the final member")
-
+            _require(invalid_interval is None, "file intervals have gaps, overlap, or a closed final state")
+            missing_frontier = self.connection.execute(
+                "SELECT 1 FROM file_state LEFT JOIN frontier ON frontier.generation_id = file_state.generation_id "
+                "AND frontier.path = file_state.path AND frontier.file_state_id = file_state.id "
+                "WHERE file_state.generation_id = ? AND file_state.to_seq IS NULL "
+                "AND frontier.file_state_id IS NULL LIMIT 1", (generation,),
+            ).fetchone()
+            invalid_frontier = self.connection.execute(
+                "SELECT 1 FROM frontier LEFT JOIN file_state ON file_state.id = frontier.file_state_id "
+                "WHERE frontier.generation_id = ? AND (file_state.id IS NULL OR file_state.generation_id != ? "
+                "OR file_state.path != frontier.path OR file_state.to_seq IS NOT NULL OR file_state.from_seq >= ?) LIMIT 1",
+                (generation, generation, expected_sequence),
+            ).fetchone()
+            _require(missing_frontier is None and invalid_frontier is None,
+                     "frontier must equal every open interval at the final member")
             missing_coverage = self.connection.execute(
-                "WITH anc AS (SELECT ancestor_id FROM generation_ancestor WHERE generation_id = ?) "
-                "SELECT 1 FROM file_state fs WHERE fs.generation_id = ? AND NOT EXISTS ("
-                "SELECT 1 FROM coverage c JOIN anc ON anc.ancestor_id = c.generation_id "
-                "WHERE c.sequence = fs.from_seq AND c.path = fs.path AND c.category = 'extraction') LIMIT 1",
-                (generation, generation),
+                "SELECT 1 FROM file_state WHERE generation_id = ? AND NOT EXISTS (SELECT 1 FROM coverage "
+                "WHERE coverage.generation_id = file_state.generation_id AND coverage.sequence = file_state.from_seq "
+                "AND coverage.path = file_state.path AND category = 'extraction') LIMIT 1", (generation,),
             ).fetchone()
             _require(missing_coverage is None, "every file interval needs an extraction coverage outcome")
-
-            if record["predecessor"] is not None:
-                eid_cte = (
-                    eff_cte + ", touched AS ("
-                    "SELECT DISTINCT b.eid FROM file_state fs "
-                    "JOIN binding b ON b.binding_set_id = fs.binding_set_id "
-                    "WHERE fs.generation_id = ? AND fs.status = 'present' "
-                    "UNION SELECT DISTINCT b.eid FROM file_state_close fc "
-                    "JOIN file_state fs ON fs.id = fc.file_state_id "
-                    "JOIN binding b ON b.binding_set_id = fs.binding_set_id "
-                    "WHERE fc.generation_id = ? AND fs.status = 'present'), "
-                    "eid_intervals AS ("
-                    "SELECT b.eid, eff.id, eff.from_seq, eff.to_seq, eff.path, eff.blob_format, "
-                    "eff.blob_digest, eff.object_type, eff.mode, eff.binding_set_id "
-                    "FROM touched t JOIN binding b ON b.eid = t.eid "
-                    "JOIN eff ON eff.binding_set_id = b.binding_set_id AND eff.status = 'present') "
-                )
-                eid_params: tuple[Any, ...] = (generation, generation, generation)
-            else:
-                eid_cte = (
-                    eff_cte + ", eid_intervals AS ("
-                    "SELECT b.eid, eff.id, eff.from_seq, eff.to_seq, eff.path, eff.blob_format, "
-                    "eff.blob_digest, eff.object_type, eff.mode, eff.binding_set_id "
-                    "FROM eff JOIN binding b ON b.binding_set_id = eff.binding_set_id "
-                    "WHERE eff.status = 'present') "
-                )
-                eid_params = (generation,)
-
-            interval_anomaly = self.connection.execute(
-                eid_cte + "SELECT CASE WHEN prev_end IS NULL OR prev_end > from_seq THEN 'overlap' ELSE 'gap' END "
-                "FROM (SELECT from_seq, lag(to_seq, 1, from_seq) OVER (PARTITION BY eid ORDER BY from_seq, id) "
-                "AS prev_end FROM eid_intervals) WHERE prev_end IS NOT from_seq LIMIT 1", eid_params,
+            duplicate_eid = self.connection.execute(
+                "SELECT 1 FROM file_state earlier JOIN binding old_binding ON old_binding.binding_set_id = earlier.binding_set_id "
+                "JOIN binding new_binding ON new_binding.eid = old_binding.eid "
+                "JOIN file_state later ON later.binding_set_id = new_binding.binding_set_id "
+                "WHERE earlier.generation_id = ? AND later.generation_id = earlier.generation_id AND later.id > earlier.id "
+                "AND (earlier.to_seq IS NULL OR earlier.to_seq > later.from_seq) "
+                "AND (later.to_seq IS NULL OR later.to_seq > earlier.from_seq) LIMIT 1", (generation,),
             ).fetchone()
-            if interval_anomaly is not None:
-                _require(False, "one EID occupies multiple active locations"
-                         if interval_anomaly[0] == "overlap" else "lineage presence cannot resume after a gap")
-
+            _require(duplicate_eid is None, "one EID occupies multiple active locations")
             invalid_seed = self.connection.execute(
-                eid_cte + ", presence AS (SELECT eid, min(from_seq) AS first_seq FROM eid_intervals GROUP BY eid), "
-                "em AS (SELECT m.sequence, m.commit_format, m.commit_digest FROM membership m "
-                "JOIN anc ON anc.ancestor_id = m.generation_id) "
+                "WITH presence AS (SELECT binding.eid, min(file_state.from_seq) AS first_seq "
+                "FROM file_state JOIN binding ON binding.binding_set_id = file_state.binding_set_id "
+                "WHERE file_state.generation_id = ? AND file_state.status = 'present' GROUP BY binding.eid) "
                 "SELECT 1 FROM presence JOIN lineage seed ON seed.id = presence.eid "
-                "LEFT JOIN em ON em.commit_format = seed.commit_format AND em.commit_digest = seed.commit_digest "
-                "WHERE em.sequence IS NULL OR presence.first_seq != em.sequence OR NOT EXISTS ("
-                "SELECT 1 FROM occurrence occ JOIN eid_intervals ei ON ei.eid = seed.id "
-                "AND ei.path = occ.path AND ei.blob_format = occ.blob_format "
-                "AND ei.blob_digest = occ.blob_digest AND ei.object_type = occ.object_type AND ei.mode = occ.mode "
-                "JOIN binding b ON b.binding_set_id = ei.binding_set_id "
-                "AND b.definition_id = occ.definition_id AND b.eid = seed.id "
-                "WHERE occ.id = seed.occurrence_id AND occ.commit_format = em.commit_format "
-                "AND occ.commit_digest = em.commit_digest AND ei.from_seq <= em.sequence "
-                "AND (ei.to_seq IS NULL OR ei.to_seq > em.sequence)) LIMIT 1", eid_params,
+                "LEFT JOIN membership member ON member.generation_id = ? "
+                "AND member.commit_format = seed.commit_format AND member.commit_digest = seed.commit_digest "
+                "WHERE member.sequence IS NULL OR presence.first_seq != member.sequence OR NOT EXISTS ("
+                "SELECT 1 FROM occurrence JOIN file_state ON file_state.generation_id = member.generation_id "
+                "AND file_state.path = occurrence.path AND file_state.blob_format = occurrence.blob_format "
+                "AND file_state.blob_digest = occurrence.blob_digest AND file_state.object_type = occurrence.object_type "
+                "AND file_state.mode = occurrence.mode "
+                "JOIN binding ON binding.binding_set_id = file_state.binding_set_id "
+                "AND binding.definition_id = occurrence.definition_id AND binding.eid = seed.id "
+                "WHERE occurrence.id = seed.occurrence_id AND occurrence.commit_format = member.commit_format "
+                "AND occurrence.commit_digest = member.commit_digest AND file_state.status = 'present' "
+                "AND file_state.from_seq <= member.sequence "
+                "AND (file_state.to_seq IS NULL OR file_state.to_seq > member.sequence)) LIMIT 1",
+                (generation, generation),
             ).fetchone()
             _require(invalid_seed is None, "lineage must first appear at its exact seed occurrence in membership")
-
+            lineage_gap = self.connection.execute(
+                "SELECT 1 FROM (SELECT file_state.from_seq, "
+                "lag(file_state.to_seq, 1, file_state.from_seq) OVER (PARTITION BY binding.eid "
+                "ORDER BY file_state.from_seq, file_state.id) AS previous_end "
+                "FROM file_state JOIN binding ON binding.binding_set_id = file_state.binding_set_id "
+                "WHERE file_state.generation_id = ? AND file_state.status = 'present') "
+                "WHERE previous_end IS NOT from_seq LIMIT 1", (generation,),
+            ).fetchone()
+            _require(lineage_gap is None, "lineage presence cannot resume after a gap")
             missing_departure = self.connection.execute(
-                eid_cte + ", closed_presence AS (SELECT eid, max(to_seq) AS end_seq FROM eid_intervals "
-                "GROUP BY eid HAVING count(to_seq) = count(*)) "
-                "SELECT 1 FROM closed_presence cp WHERE NOT EXISTS ("
-                "SELECT 1 FROM departure d JOIN anc ON anc.ancestor_id = d.generation_id "
-                "WHERE d.eid = cp.eid AND d.sequence = cp.end_seq) LIMIT 1", eid_params,
+                "WITH closed_presence AS (SELECT binding.eid, max(file_state.to_seq) AS end_seq "
+                "FROM file_state JOIN binding ON binding.binding_set_id = file_state.binding_set_id "
+                "WHERE file_state.generation_id = ? AND file_state.status = 'present' "
+                "GROUP BY binding.eid HAVING count(file_state.to_seq) = count(*)) "
+                "SELECT 1 FROM closed_presence WHERE NOT EXISTS (SELECT 1 FROM departure "
+                "WHERE departure.generation_id = ? AND departure.eid = closed_presence.eid "
+                "AND departure.sequence = closed_presence.end_seq) LIMIT 1", (generation, generation),
             ).fetchone()
             _require(missing_departure is None, "closed lineage presence requires an exact terminal departure")
-
-            bad_file_payload = self.connection.execute(
-                f"SELECT 1 FROM file_state fs LEFT JOIN parse_result pr{self._parse_metadata_hint} "
-                "ON pr.id = fs.parse_id LEFT JOIN binding_set bs ON bs.id = fs.binding_set_id "
-                "WHERE fs.generation_id = ? AND ("
-                "(fs.blob_format IS NOT NULL AND fs.blob_format != ?) "
-                "OR (fs.parse_id IS NOT NULL AND (pr.id IS NULL OR pr.path != fs.path "
-                "OR pr.blob_format != fs.blob_format OR pr.blob_digest != fs.blob_digest "
-                "OR pr.parse_fp != ? OR fs.object_type != 'blob' OR fs.mode NOT IN (33188, 33261))) "
-                "OR (fs.status = 'present' AND (pr.status != 'complete' OR bs.id IS NULL OR bs.parse_id != fs.parse_id))) "
-                "LIMIT 1",
-                (generation, context.anchor.object_format, context.parse_fingerprint),
+            missing_decision = self.connection.execute(
+                "SELECT 1 FROM generation_event ge JOIN event e ON e.id = ge.event_id "
+                "WHERE ge.generation_id = ? AND e.decision_id IS NOT NULL "
+                "AND NOT EXISTS (SELECT 1 FROM generation_link gl "
+                "WHERE gl.generation_id = ge.generation_id AND gl.link_id = e.decision_id) LIMIT 1",
+                (generation,),
             ).fetchone()
-            _require(bad_file_payload is None, "file state parse, blob, interpretation or binding set is invalid")
-
-            bad_file_bindings = self.connection.execute(
-                "WITH delta_bs AS (SELECT DISTINCT binding_set_id, parse_id FROM file_state "
-                "WHERE generation_id = ? AND status = 'present') "
-                "SELECT 1 FROM delta_bs db JOIN binding b ON b.binding_set_id = db.binding_set_id "
-                "JOIN lineage l ON l.id = b.eid JOIN definition d ON d.id = b.definition_id "
-                "WHERE l.context_id != ? OR d.parse_id != db.parse_id "
-                "UNION ALL SELECT 1 FROM delta_bs db WHERE "
-                "(SELECT count(*) FROM binding WHERE binding_set_id = db.binding_set_id) != "
-                "(SELECT count(*) FROM definition WHERE parse_id = db.parse_id) LIMIT 1",
-                (generation, record["context_id"]),
-            ).fetchone()
-            _require(bad_file_bindings is None, "file bindings have wrong context or incomplete definitions")
-
-            bad_link = self.connection.execute(
-                eff_cte + ", em AS (SELECT m.sequence, m.commit_format, m.commit_digest FROM membership m "
-                "JOIN anc ON anc.ancestor_id = m.generation_id) "
-                "SELECT 1 FROM generation_link gl "
-                "LEFT JOIN lineage_link ll ON ll.id = gl.link_id "
-                "LEFT JOIN em cur ON cur.commit_format = ll.commit_format AND cur.commit_digest = ll.commit_digest "
-                "LEFT JOIN em prev ON prev.sequence = cur.sequence - 1 "
-                "LEFT JOIN occurrence s_occ ON s_occ.id = ll.source "
-                "LEFT JOIN occurrence d_occ ON d_occ.id = ll.destination "
-                "LEFT JOIN definition s_def ON s_def.id = s_occ.definition_id "
-                "LEFT JOIN definition d_def ON d_def.id = d_occ.definition_id "
-                f"LEFT JOIN parse_result s_pr{self._parse_metadata_hint} ON s_pr.id = s_def.parse_id "
-                f"LEFT JOIN parse_result d_pr{self._parse_metadata_hint} ON d_pr.id = d_def.parse_id "
-                "LEFT JOIN eff s_fs ON s_fs.path = s_occ.path AND s_fs.status = 'present' "
-                "AND s_fs.from_seq <= prev.sequence AND (s_fs.to_seq IS NULL OR s_fs.to_seq > prev.sequence) "
-                "AND s_fs.blob_format = s_occ.blob_format AND s_fs.blob_digest = s_occ.blob_digest "
-                "AND s_fs.object_type = s_occ.object_type AND s_fs.mode = s_occ.mode "
-                "LEFT JOIN binding s_b ON s_b.binding_set_id = s_fs.binding_set_id AND s_b.definition_id = s_occ.definition_id "
-                "LEFT JOIN eff d_fs ON d_fs.path = d_occ.path AND d_fs.status = 'present' "
-                "AND d_fs.from_seq <= cur.sequence AND (d_fs.to_seq IS NULL OR d_fs.to_seq > cur.sequence) "
-                "AND d_fs.blob_format = d_occ.blob_format AND d_fs.blob_digest = d_occ.blob_digest "
-                "AND d_fs.object_type = d_occ.object_type AND d_fs.mode = d_occ.mode "
-                "LEFT JOIN binding d_b ON d_b.binding_set_id = d_fs.binding_set_id AND d_b.definition_id = d_occ.definition_id "
-                "WHERE gl.generation_id = ? AND ("
-                "ll.id IS NULL OR ll.context_id != ? OR cur.sequence IS NULL OR cur.sequence <= 0 "
-                "OR prev.commit_format != ll.parent_format OR prev.commit_digest != ll.parent_digest "
-                "OR s_occ.commit_format != ll.parent_format OR s_occ.commit_digest != ll.parent_digest "
-                "OR d_occ.commit_format != ll.commit_format OR d_occ.commit_digest != ll.commit_digest "
-                "OR s_pr.parse_fp != ? OR d_pr.parse_fp != ? OR s_b.eid IS NULL OR d_b.eid IS NULL "
-                "OR (ll.status = 'accepted' AND (s_b.eid != d_b.eid OR s_def.kind != d_def.kind "
-                "OR s_def.synthetic_root != d_def.synthetic_root OR s_pr.language IS NOT d_pr.language))) LIMIT 1",
-                (generation, generation, record["context_id"], context.parse_fingerprint, context.parse_fingerprint),
-            ).fetchone()
-            _require(bad_link is None, "generation link violates membership, binding, or accepted invariants")
-
-            bad_event = self.connection.execute(
-                eff_cte + ", em AS (SELECT m.sequence, m.commit_format, m.commit_digest FROM membership m "
-                "JOIN anc ON anc.ancestor_id = m.generation_id) "
-                "SELECT 1 FROM generation_event ge "
-                "LEFT JOIN event e ON e.id = ge.event_id "
-                "LEFT JOIN lineage l ON l.id = e.eid "
-                "LEFT JOIN em cur ON cur.sequence = ge.sequence "
-                "LEFT JOIN em prev ON prev.sequence = ge.sequence - 1 "
-                "LEFT JOIN occurrence s_occ ON s_occ.id = e.source "
-                "LEFT JOIN occurrence d_occ ON d_occ.id = e.destination "
-                "LEFT JOIN eff s_fs ON s_occ.id IS NOT NULL AND s_fs.path = s_occ.path AND s_fs.status = 'present' "
-                "AND s_fs.from_seq <= prev.sequence AND (s_fs.to_seq IS NULL OR s_fs.to_seq > prev.sequence) "
-                "AND s_fs.blob_format = s_occ.blob_format AND s_fs.blob_digest = s_occ.blob_digest "
-                "AND s_fs.object_type = s_occ.object_type AND s_fs.mode = s_occ.mode "
-                "LEFT JOIN binding s_b ON s_b.binding_set_id = s_fs.binding_set_id "
-                "AND s_b.definition_id = s_occ.definition_id AND s_b.eid = e.eid "
-                "LEFT JOIN eff d_fs ON d_occ.id IS NOT NULL AND d_fs.path = d_occ.path AND d_fs.status = 'present' "
-                "AND d_fs.from_seq <= cur.sequence AND (d_fs.to_seq IS NULL OR d_fs.to_seq > cur.sequence) "
-                "AND d_fs.blob_format = d_occ.blob_format AND d_fs.blob_digest = d_occ.blob_digest "
-                "AND d_fs.object_type = d_occ.object_type AND d_fs.mode = d_occ.mode "
-                "LEFT JOIN binding d_b ON d_b.binding_set_id = d_fs.binding_set_id "
-                "AND d_b.definition_id = d_occ.definition_id AND d_b.eid = e.eid "
-                "LEFT JOIN lineage_link dec ON dec.id = e.decision_id "
-                "WHERE ge.generation_id = ? AND ("
-                "e.id IS NULL OR e.context_id != ? OR l.context_id != ? "
-                "OR cur.sequence IS NULL OR e.commit_format != cur.commit_format OR e.commit_digest != cur.commit_digest "
-                "OR (ge.sequence = 0 AND (e.parent_format IS NOT NULL OR e.source IS NOT NULL)) "
-                "OR (ge.sequence > 0 AND (prev.sequence IS NULL OR e.parent_format != prev.commit_format OR e.parent_digest != prev.commit_digest)) "
-                "OR (e.source IS NOT NULL AND (s_occ.id IS NULL OR s_occ.commit_format != e.parent_format "
-                "OR s_occ.commit_digest != e.parent_digest OR s_b.eid IS NULL)) "
-                "OR (e.destination IS NOT NULL AND (d_occ.id IS NULL OR d_occ.commit_format != e.commit_format "
-                "OR d_occ.commit_digest != e.commit_digest OR d_b.eid IS NULL)) "
-                "OR (e.decision_id IS NOT NULL AND (dec.id IS NULL OR dec.status != 'accepted' "
-                "OR dec.context_id != e.context_id OR dec.parent_format != e.parent_format "
-                "OR dec.parent_digest != e.parent_digest OR dec.commit_format != e.commit_format "
-                "OR dec.commit_digest != e.commit_digest OR dec.source != e.source OR dec.destination != e.destination "
-                "OR NOT EXISTS (SELECT 1 FROM generation_link gl JOIN anc ON anc.ancestor_id = gl.generation_id "
-                "WHERE gl.link_id = e.decision_id)))) LIMIT 1",
-                (generation, generation, record["context_id"], record["context_id"]),
-            ).fetchone()
-            _require(bad_event is None, "generation event violates membership, binding, or decision invariants")
-
-            bad_departure = self.connection.execute(
-                eff_cte + ", em AS (SELECT m.sequence, m.commit_format, m.commit_digest FROM membership m "
-                "JOIN anc ON anc.ancestor_id = m.generation_id) "
-                "SELECT 1 FROM departure d "
-                "LEFT JOIN lineage l ON l.id = d.eid "
-                "LEFT JOIN em cur ON cur.sequence = d.sequence "
-                "LEFT JOIN em prev ON prev.sequence = d.sequence - 1 "
-                "LEFT JOIN occurrence occ ON occ.id = d.occurrence_id "
-                "LEFT JOIN eff s_fs ON s_fs.path = occ.path AND s_fs.status = 'present' "
-                "AND s_fs.from_seq <= prev.sequence AND (s_fs.to_seq IS NULL OR s_fs.to_seq > prev.sequence) "
-                "AND s_fs.blob_format = occ.blob_format AND s_fs.blob_digest = occ.blob_digest "
-                "AND s_fs.object_type = occ.object_type AND s_fs.mode = occ.mode "
-                "LEFT JOIN binding s_b ON s_b.binding_set_id = s_fs.binding_set_id "
-                "AND s_b.definition_id = occ.definition_id AND s_b.eid = d.eid "
-                "WHERE d.generation_id = ? AND ("
-                "d.sequence <= 0 OR l.context_id != ? OR cur.sequence IS NULL OR prev.sequence IS NULL "
-                "OR occ.id IS NULL OR occ.commit_format != prev.commit_format OR occ.commit_digest != prev.commit_digest "
-                "OR s_b.eid IS NULL OR EXISTS ("
-                "SELECT 1 FROM eff later JOIN binding lb ON lb.binding_set_id = later.binding_set_id "
-                "WHERE lb.eid = d.eid AND (later.to_seq IS NULL OR later.to_seq > d.sequence))) LIMIT 1",
-                (generation, generation, record["context_id"]),
-            ).fetchone()
-            _require(bad_departure is None, "departure violates context, binding, or terminality invariants")
-
+            _require(missing_decision is None, "event accepted decision is not attached to generation")
             issues = self.check_integrity()
             if issues:
                 raise IndexStoreError("corrupt", "; ".join(issues))
@@ -1855,17 +1497,14 @@ class IndexStore:
             self.generation(generation)
             in_use = self.connection.execute(
                 "SELECT 1 FROM scope WHERE published_generation_id = ? "
-                "UNION ALL SELECT 1 FROM generation WHERE predecessor = ? "
-                "UNION ALL SELECT 1 FROM generation_ancestor WHERE ancestor_id = ? AND generation_id != ? LIMIT 1",
-                (generation, generation, generation, generation),
+                "UNION ALL SELECT 1 FROM generation WHERE predecessor = ? LIMIT 1", (generation, generation),
             ).fetchone()
             if in_use is not None:
                 raise IndexStoreError("generation_in_use", "Generation is published or retained as a predecessor")
             self._gc_authorized = True
             try:
                 self.connection.execute("INSERT INTO gc_guard VALUES (1)")
-                for table in ("frontier", "file_state_close", "generation_event", "generation_link",
-                              "departure", "coverage", "file_state", "membership", "generation_ancestor"):
+                for table in ("frontier", "generation_event", "generation_link", "departure", "coverage", "file_state", "membership"):
                     self.connection.execute(f"DELETE FROM {table} WHERE generation_id = ?", (generation,))
                 self.connection.execute("DELETE FROM generation WHERE id = ?", (generation,))
                 self.connection.execute(

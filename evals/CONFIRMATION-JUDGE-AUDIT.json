@@ -1,0 +1,87 @@
+{
+  "at": "2026-09-18T21:36:24.499411+00:00",
+  "tasks": 10,
+  "comparisons": 208,
+  "agreement": 0.9951923076923077,
+  "disagreements": [
+    {
+      "task": "a3f16759bdb8115f",
+      "arm": "baseline",
+      "candidate_index": 0,
+      "reference": "r6",
+      "first": "same",
+      "repeat": "different"
+    }
+  ],
+  "score_changes": [
+    {
+      "task": "a3f16759bdb8115f",
+      "arm": "baseline",
+      "metric": "semantic_matched",
+      "first": 3,
+      "repeat": 2
+    }
+  ],
+  "audited": [
+    {
+      "task": "475c95754d3b36b4",
+      "pairs": 14,
+      "disagreements": 0,
+      "input_order_changed": true
+    },
+    {
+      "task": "5c60d23e7a636ee2",
+      "pairs": 20,
+      "disagreements": 0,
+      "input_order_changed": true
+    },
+    {
+      "task": "729eb509a159dff8",
+      "pairs": 0,
+      "disagreements": 0,
+      "input_order_changed": true
+    },
+    {
+      "task": "8061a30a1b4fddae",
+      "pairs": 36,
+      "disagreements": 0,
+      "input_order_changed": true
+    },
+    {
+      "task": "95478d066b58047b",
+      "pairs": 6,
+      "disagreements": 0,
+      "input_order_changed": false
+    },
+    {
+      "task": "98864545daf787ab",
+      "pairs": 5,
+      "disagreements": 0,
+      "input_order_changed": true
+    },
+    {
+      "task": "a3f16759bdb8115f",
+      "pairs": 17,
+      "disagreements": 1,
+      "input_order_changed": true
+    },
+    {
+      "task": "e8bc5e910d4098f4",
+      "pairs": 97,
+      "disagreements": 0,
+      "input_order_changed": true
+    },
+    {
+      "task": "e906db6a681118f6",
+      "pairs": 3,
+      "disagreements": 0,
+      "input_order_changed": true
+    },
+    {
+      "task": "ff97a40385025f97",
+      "pairs": 10,
+      "disagreements": 0,
+      "input_order_changed": false
+    }
+  ]
+}

@@ -1,0 +1,35 @@
+limit_req_zone $binary_remote_addr zone=gita_requests:1m rate=3r/s;
+limit_req_zone $binary_remote_addr zone=gita_commands:1m rate=6r/m;
+limit_conn_zone $binary_remote_addr zone=gita_connections:1m;
+
+server {
+    listen 80;
+    server_name GITA_HOSTNAME;
+    server_tokens off;
+    client_max_body_size 8k;
+    client_body_timeout 10s;
+    client_header_timeout 10s;
+    keepalive_timeout 15s;
+    limit_conn gita_connections 8;
+    limit_req_status 429;
+    access_log /var/log/nginx/gita-access.log;
+    error_log /var/log/nginx/gita-error.log;
+
+    location / {
+        limit_except GET { deny all; }
+        limit_req zone=gita_requests burst=20 nodelay;
+        proxy_pass http://127.0.0.1:7357;
+        proxy_set_header Host 127.0.0.1:7357;
+        proxy_read_timeout 35s;
+        proxy_connect_timeout 5s;
+    }
+
+    location = /api/cli {
+        limit_except POST { deny all; }
+        limit_req zone=gita_commands burst=3 nodelay;
+        proxy_pass http://127.0.0.1:7357;
+        proxy_set_header Host 127.0.0.1:7357;
+        proxy_read_timeout 30s;
+        proxy_connect_timeout 5s;
+    }
+}

@@ -33,27 +33,17 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-dev = ["pytest>=8.0", "mcp>=1.2", "pyyaml>=6.0"]
-# The evaluation harness reads its task manifest from YAML; gita.eval imports it
-# at package import, so the dashboard and the eval tests need this too.
-eval = ["pyyaml>=6.0"]
+dev = ["pytest>=8.0", "mcp>=1.2"]
 mcp = ["mcp>=1.2"]
-docs = [
-    "sphinx>=8.0",
-    "myst-parser>=4.0",
-    "furo>=2024.8",
-    "sphinx-copybutton>=0.5",
-    "sphinxcontrib-mermaid>=1.0",
-]
 
 [project.scripts]
 gita = "gita.cli:main"
 
 [project.urls]
-Homepage = "https://github.com/DevPranjal/gita"
-Source = "https://github.com/DevPranjal/gita"
-Issues = "https://github.com/DevPranjal/gita/issues"
-Changelog = "https://github.com/DevPranjal/gita/blob/main/CHANGELOG.md"
+Homepage = "https://github.com/prgulati_microsoft/gita"
+Source = "https://github.com/prgulati_microsoft/gita"
+Issues = "https://github.com/prgulati_microsoft/gita/issues"
+Changelog = "https://github.com/prgulati_microsoft/gita/blob/main/CHANGELOG.md"
 
 [tool.hatch.version]
 path = "src/gita/__init__.py"
@@ -66,7 +56,7 @@ include = ["src/gita", "tests", "verify", "docs", "constraints.txt", "README.md"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-pythonpath = ["src"]
+pythonpath = ["src", "evals"]
 markers = [
     "slow: runs against the checked-out corpus; excluded with -m 'not slow'",
 ]

@@ -5,19 +5,19 @@ import subprocess
 
 import pytest
 
-from gita.eval.paired.common import MODEL, final_json, parse_usage, validate_findings
-from gita.eval.paired.common import append_event, digest, read_events, write_json
-from gita.eval.paired.dataset import freeze, resolve_scope
-from gita.eval.paired.evidence import Evidence, checked_path, page_text
-from gita.eval.paired.runner import cli_command, cli_environment, run_pair
-from gita.eval.paired.judge import (
+from harness.common import MODEL, final_json, parse_usage, validate_findings
+from harness.common import append_event, digest, read_events, write_json
+from harness.dataset import freeze, resolve_scope
+from harness.evidence import Evidence, checked_path, page_text
+from harness.runner import cli_command, cli_environment, run_pair
+from harness.judge import (
     blind_input, close_lines, judge_comparisons, maximum_matching, score, validate_judgment,
 )
-from gita.eval.paired.grade_recovery import recover_grades
-from gita.eval.paired.report import aggregate, collect, intervals, verify_grade
-from gita.eval.paired.reconcile import execution_events, reconcile_arm, review_content
-from gita.eval.paired.export import check_export_text, usage_projection
-from gita.eval.paired.sensitivity import environment_sensitivity
+from harness.grade_recovery import recover_grades
+from harness.report import aggregate, collect, intervals, verify_grade
+from harness.reconcile import execution_events, reconcile_arm, review_content
+from harness.export import check_export_text, usage_projection
+from harness.sensitivity import environment_sensitivity
 
 
 def usage_payload():
@@ -85,7 +85,7 @@ def test_resume_never_retries_a_terminal_pair(tmp_path, monkeypatch, completed):
         write_json(tmp_path / "t" / "preparation_failure.json", expected[0])
     def forbidden(*args):
         raise AssertionError("Terminal attempts must not query repositories or run models again")
-    monkeypatch.setattr("gita.eval.paired.runner.prepare", forbidden)
+    monkeypatch.setattr("harness.runner.prepare", forbidden)
     assert run_pair(task, tmp_path, tmp_path / "repos", 900) == expected
 
 
@@ -165,7 +165,7 @@ def test_fresh_home_no_inherited_model_or_plugins(monkeypatch, tmp_path):
 
 
 def test_commands_explicitly_restrict_tools(tmp_path, monkeypatch):
-    monkeypatch.setattr("gita.eval.paired.runner.shutil.which", lambda name: "copilot.exe")
+    monkeypatch.setattr("harness.runner.shutil.which", lambda name: "copilot.exe")
     command = cli_command(tmp_path, "same prompt", ["review-raw_diff"])
     assert command[command.index("--available-tools") + 1] == "review-raw_diff"
     assert "--disable-builtin-mcps" in command
@@ -178,7 +178,7 @@ def test_divergent_source_uses_pinned_merge_base_and_never_current_pr_head(tmp_p
     def run(command, **kwargs):
         calls.append(command)
         return subprocess.CompletedProcess(command, 0, stdout=("c" * 40 + "\n").encode(), stderr=b"")
-    monkeypatch.setattr("gita.eval.paired.dataset.subprocess.run", run)
+    monkeypatch.setattr("harness.dataset.subprocess.run", run)
     task = {"repo": "owner/repo", "base": "a" * 40, "head": "b" * 40}
     scope = resolve_scope(task, tmp_path)
     assert scope["base"] == "c" * 40
@@ -193,7 +193,7 @@ def test_divergent_source_uses_pinned_merge_base_and_never_current_pr_head(tmp_p
 def test_unavailable_revision_has_no_success_shaped_fallback(tmp_path, monkeypatch):
     def run(command, **kwargs):
         return subprocess.CompletedProcess(command, 1, stdout=b"", stderr=b"404")
-    monkeypatch.setattr("gita.eval.paired.dataset.subprocess.run", run)
+    monkeypatch.setattr("harness.dataset.subprocess.run", run)
     with pytest.raises(RuntimeError, match="Cannot resolve"):
         resolve_scope({"repo": "owner/repo", "base": "a" * 40, "head": "b" * 40}, tmp_path)
     assert not (tmp_path / "scope.json").exists()
@@ -297,12 +297,12 @@ def test_reconciliation_retains_failed_format_cost_without_overwriting_raw(tmp_p
                             "side": "right", "start_line": 1, "end_line": 1}]}
     events = [{"type": "assistant.message", "data": {
         "phase": "final_answer", "content": json.dumps(answer), "toolRequests": []}}]
-    monkeypatch.setattr("gita.eval.paired.reconcile.read_events", lambda path: events)
-    monkeypatch.setattr("gita.eval.paired.reconcile.execution_events",
+    monkeypatch.setattr("harness.reconcile.read_events", lambda path: events)
+    monkeypatch.setattr("harness.reconcile.execution_events",
                         lambda path: (events, {"event_source": "events.jsonl"}))
-    monkeypatch.setattr("gita.eval.paired.reconcile.parse_usage",
+    monkeypatch.setattr("harness.reconcile.parse_usage",
                         lambda path: {"input_tokens": 123, "output_tokens": 10})
-    monkeypatch.setattr("gita.eval.paired.reconcile.audit_tools",
+    monkeypatch.setattr("harness.reconcile.audit_tools",
                         lambda *args: {"tool_calls": 1})
     result = reconcile_arm(tmp_path)
     assert result["status"] == "measured"

@@ -3,12 +3,7 @@
   document.documentElement.setAttribute("data-theme", param === "dark" ? "dark" : "light");
 })();
 
-const state = {
-  boot: null, diff: null, catalog: [], catalogFiles: [], catalogMeta: { totalEntities: 0, totalFiles: 0, lazy: false },
-  expandedFiles: new Set(), fileEntityCache: new Map(), searchResults: null, searchRequest: 0, searchTimer: null,
-  view: "changes", detail: "patch", selected: null, entity: null, patch: null,
-  selectionRequest: 0, comparisonRequest: 0, copyText: "", comparing: false,
-};
+const state = { boot: null, diff: null, catalog: [], view: "changes", detail: "patch", selected: null, entity: null, patch: null, selectionRequest: 0, comparisonRequest: 0, copyText: "", comparing: false };
 const byId = (id) => document.getElementById(id);
 const labels = { added: "Added", removed: "Removed", body_changed: "Modified", signature_changed: "Signature changed", renamed: "Renamed", moved: "Moved", observed: "Observed", gap: "Evidence gap" };
 
@@ -84,21 +79,19 @@ function codeBlock(text, patch = false, startLine = 1) {
   return block;
 }
 
-function renderEntityRow(entity) {
-  const button = node("button", `entity-row ${state.selected?.id === entity.id ? "selected" : ""}`);
-  button.setAttribute("aria-pressed", String(state.selected?.id === entity.id));
-  button.title = `${entity.id}${entity.kind ? ` / ${labels[entity.kind] || entity.kind}` : ""}`;
-  button.append(node("span", "name", splitEntity(entity).name));
-  if (entity.kind && labels[entity.kind]) {
-    const dot = node("span", `change-dot ${entity.kind}`);
-    dot.setAttribute("aria-label", labels[entity.kind]);
-    button.append(dot);
+function renderList() {
+  const target = byId("entity-list");
+  target.replaceChildren();
+  const search = byId("search").value.trim().toLowerCase();
+  if (state.comparing) {
+    target.append(empty("Reading comparison..."));
+    byId("visible-count").textContent = "";
+    return;
   }
-  button.addEventListener("click", () => selectEntity(entity));
-  return button;
-}
-
-function renderGroupedEntities(target, items) {
+  let items = state.view === "entities" ? state.catalog : state.diff?.changes || [];
+  items = items.filter((item) => item.id.toLowerCase().includes(search));
+  if (state.view === "changes" && byId("interface-only").checked) items = items.filter((item) => item.interface);
+  byId("visible-count").textContent = items.length;
   const groups = new Map();
   for (const item of items) {
     const path = splitEntity(item).path;
@@ -109,160 +102,20 @@ function renderGroupedEntities(target, items) {
     const heading = node("div", "file-label");
     heading.append(icon("file-code-2"), node("span", "", path));
     target.append(heading);
-    for (const entity of entities) target.append(renderEntityRow(entity));
-  }
-}
-
-async function toggleFile(path) {
-  const at = byId("head").value;
-  const cacheKey = `${at}\0${path}`;
-  if (state.expandedFiles.has(path)) {
-    state.expandedFiles.delete(path);
-    renderList();
-    return;
-  }
-  state.expandedFiles.add(path);
-  if (!state.fileEntityCache.has(cacheKey)) {
-    state.fileEntityCache.set(cacheKey, { loading: true, entities: [], total: 0, truncated: false, error: null });
-    renderList();
-    try {
-      const result = await api("file-entities", { at, path });
-      state.fileEntityCache.set(cacheKey, {
-        loading: false, entities: result.entities || [], total: result.total || 0,
-        truncated: Boolean(result.truncated), error: null,
-      });
-    } catch (error) {
-      state.fileEntityCache.set(cacheKey, {
-        loading: false, entities: [], total: 0, truncated: false, error: error.message,
-      });
-    }
-  }
-  renderList();
-}
-
-function scheduleEntitySearch(rawQuery) {
-  if (state.searchTimer) {
-    window.clearTimeout(state.searchTimer);
-    state.searchTimer = null;
-  }
-  const trimmed = rawQuery.trim();
-  if (!trimmed) {
-    ++state.searchRequest;
-    state.searchResults = null;
-    renderList();
-    return;
-  }
-  const at = byId("head").value;
-  const request = ++state.searchRequest;
-  state.searchResults = { query: trimmed, loading: true, entities: [], total: 0, truncated: false, error: null };
-  renderList();
-  state.searchTimer = window.setTimeout(async () => {
-    state.searchTimer = null;
-    try {
-      const result = await api("search-entities", { at, q: trimmed, limit: "100" });
-      if (request !== state.searchRequest) return;
-      state.searchResults = {
-        query: trimmed, loading: false, entities: result.entities || [],
-        total: result.total || 0, truncated: Boolean(result.truncated), error: null,
-      };
-    } catch (error) {
-      if (request !== state.searchRequest) return;
-      state.searchResults = {
-        query: trimmed, loading: false, entities: [], total: 0, truncated: false, error: error.message,
-      };
-    }
-    renderList();
-  }, 150);
-}
-
-function renderLazyCatalog(target, search) {
-  if (search) {
-    const res = state.searchResults;
-    if (!res || res.loading) {
-      byId("visible-count").textContent = "...";
-      target.append(empty("Searching indexed entities..."));
-      return;
-    }
-    if (res.error) {
-      byId("visible-count").textContent = "0";
-      target.append(empty(res.error));
-      return;
-    }
-    byId("visible-count").textContent = res.truncated ? `${res.entities.length}/${res.total.toLocaleString()}` : String(res.total.toLocaleString());
-    if (!res.entities.length) {
-      target.append(empty("No matching entities."));
-      return;
-    }
-    renderGroupedEntities(target, res.entities);
-    if (res.truncated) {
-      target.append(node("div", "list-note", `Showing first ${res.entities.length} of ${res.total.toLocaleString()} matches. Refine your search to narrow results.`));
-    }
-    icons();
-    return;
-  }
-
-  const indexedFiles = state.catalogFiles.filter((file) => file.count > 0);
-  byId("visible-count").textContent = `${indexedFiles.length.toLocaleString()} files`;
-  if (!indexedFiles.length) {
-    target.append(empty("No indexed entities at this revision."));
-    return;
-  }
-  const hint = node(
-    "div", "list-hint",
-    `${state.catalogMeta.totalEntities.toLocaleString()} entities across ${indexedFiles.length.toLocaleString()} indexed files — expand a file or search above.`,
-  );
-  target.append(hint);
-  const at = byId("head").value;
-  for (const file of indexedFiles) {
-    const expanded = state.expandedFiles.has(file.path);
-    const toggle = node("button", `file-toggle ${expanded ? "expanded" : ""}`);
-    toggle.setAttribute("aria-expanded", String(expanded));
-    toggle.title = `${file.path}${file.language ? ` (${file.language})` : ""} — ${file.count} entities`;
-    toggle.append(
-      icon(expanded ? "chevron-down" : "chevron-right"),
-      icon("file-code-2"),
-      node("span", "file-path", file.path),
-      node("span", "count", String(file.count)),
-    );
-    toggle.addEventListener("click", () => toggleFile(file.path));
-    target.append(toggle);
-    if (expanded) {
-      const entry = state.fileEntityCache.get(`${at}\0${file.path}`);
-      if (!entry || entry.loading) {
-        target.append(node("div", "list-note", "Loading entities..."));
-      } else if (entry.error) {
-        target.append(node("div", "list-note", entry.error));
-      } else if (!entry.entities.length) {
-        target.append(node("div", "list-note", "No named entities in this file."));
-      } else {
-        for (const entity of entry.entities) target.append(renderEntityRow(entity));
-        if (entry.truncated) {
-          target.append(node("div", "list-note", `Showing first ${entry.entities.length} of ${entry.total.toLocaleString()} entities.`));
-        }
+    for (const entity of entities) {
+      const button = node("button", `entity-row ${state.selected?.id === entity.id ? "selected" : ""}`);
+      button.setAttribute("aria-pressed", String(state.selected?.id === entity.id));
+      button.title = `${entity.id}${entity.kind ? ` / ${labels[entity.kind] || entity.kind}` : ""}`;
+      button.append(node("span", "name", splitEntity(entity).name));
+      if (entity.kind) {
+        const dot = node("span", `change-dot ${entity.kind}`);
+        dot.setAttribute("aria-label", labels[entity.kind] || entity.kind);
+        button.append(dot);
       }
+      button.addEventListener("click", () => selectEntity(entity));
+      target.append(button);
     }
   }
-  icons();
-}
-
-function renderList() {
-  const target = byId("entity-list");
-  target.replaceChildren();
-  const search = byId("search").value.trim().toLowerCase();
-  if (state.comparing) {
-    target.append(empty("Reading comparison..."));
-    byId("visible-count").textContent = "";
-    return;
-  }
-  if (state.view === "entities" && state.catalogMeta.lazy) {
-    renderLazyCatalog(target, search);
-    return;
-  }
-  let items = state.view === "entities" ? state.catalog : state.diff?.changes || [];
-  items = items.filter((item) => item.id.toLowerCase().includes(search));
-  if (state.view === "changes" && byId("interface-only").checked) items = items.filter((item) => item.interface);
-  byId("visible-count").textContent = items.length;
-  renderGroupedEntities(target, items);
   if (!items.length) target.append(empty(search ? "No matching entities." : "No entities in this view."));
   icons();
 }
@@ -432,17 +285,9 @@ async function compare() {
     if (request !== state.comparisonRequest) return;
     state.comparing = false;
     state.diff = diff;
-    state.catalog = catalog.entities || [];
-    state.catalogFiles = catalog.files || [];
-    state.catalogMeta = {
-      totalEntities: catalog.total_entities ?? state.catalog.length,
-      totalFiles: catalog.total_files ?? state.catalogFiles.length,
-      lazy: Boolean(catalog.entities_lazy),
-    };
-    state.expandedFiles.clear();
-    state.searchResults = null;
-    byId("changes-count").textContent = diff.changes.length.toLocaleString();
-    byId("entities-count").textContent = state.catalogMeta.totalEntities.toLocaleString();
+    state.catalog = catalog.entities;
+    byId("changes-count").textContent = diff.changes.length;
+    byId("entities-count").textContent = catalog.entities.length;
     const interfaceCount = diff.changes.filter((item) => item.interface).length;
     byId("summary").textContent = `${diff.changes.length} entity changes / ${diff.files_changed} files / ${interfaceCount} interface changes`;
     byId("noise").textContent = `${diff.noise_filtered} noise-only changes filtered`;
@@ -454,7 +299,7 @@ async function compare() {
     if (selected) await selectEntity(selected);
     else {
       byId("detail-path").textContent = "";
-      byId("detail-name").textContent = state.view === "entities" && state.catalogMeta.lazy ? "Select an entity" : "No changes";
+      byId("detail-name").textContent = "No changes";
       byId("detail-kind").textContent = "";
       byId("history-count").hidden = true;
       byId("detail-footer").replaceChildren();
@@ -471,53 +316,6 @@ async function compare() {
   }
 }
 
-function renderStatusPills(freshness) {
-  const host = byId("index-status");
-  if (!host) return;
-  host.replaceChildren();
-  if (!freshness) return;
-  const fStatus = freshness.status || "unchecked";
-  let fTone = "ok";
-  let fLabel = "Index current";
-  if (fStatus === "behind") {
-    fTone = "warn";
-    const behind = freshness.commits_behind;
-    fLabel = typeof behind === "number" ? `Behind by ${behind} commit${behind === 1 ? "" : "s"}` : "Index behind";
-  } else if (fStatus === "diverged" || fStatus === "missing_ref") {
-    fTone = "alert";
-    fLabel = fStatus === "diverged" ? "Index diverged" : "Ref missing";
-  } else if (fStatus !== "current") {
-    fTone = "";
-    fLabel = `Index: ${fStatus}`;
-  }
-  const fPill = node("span", `status-pill ${fTone}`);
-  fPill.title = freshness.summary || fLabel;
-  fPill.append(node("span", "pill-dot"), document.createTextNode(fLabel));
-  host.append(fPill);
-
-  const hooks = freshness.hooks;
-  if (hooks && hooks.status) {
-    let hTone = "";
-    let hLabel = "Hooks off";
-    if (hooks.status === "installed") {
-      hTone = "ok";
-      hLabel = "Auto-index hooks on";
-    } else if (hooks.status === "partial") {
-      hTone = "warn";
-      hLabel = "Hooks partial";
-    } else if (hooks.status === "disabled") {
-      hTone = "warn";
-      hLabel = "Hooks disabled";
-    }
-    const hPill = node("span", `status-pill ${hTone}`);
-    const details = hooks.reason
-      || (hooks.installed?.length ? `Installed: ${hooks.installed.join(", ")}${hooks.missing?.length ? `; missing: ${hooks.missing.join(", ")}` : ""}` : "Run `gita index --install-hook` to keep the index fresh on commit.");
-    hPill.title = details;
-    hPill.append(node("span", "pill-dot"), document.createTextNode(hLabel));
-    host.append(hPill);
-  }
-}
-
 async function boot() {
   icons();
   byId("reload").disabled = true;
@@ -526,7 +324,6 @@ async function boot() {
     const displayName = state.boot.name === "relay" ? "Relay" : state.boot.name;
     document.title = `gita / ${displayName}`;
     byId("repo-name").textContent = displayName;
-    renderStatusPills(state.boot.freshness);
     const desc = document.querySelector(".repo-description");
     if (desc && state.boot.name !== "relay") desc.textContent = `Indexed scope: ${state.boot.scope} · generation ${state.boot.generation.slice(0, 13)}`;
     const branchEl = document.querySelector(".branch-label");
@@ -539,11 +336,9 @@ async function boot() {
     if (state.boot.name !== "relay") byId("cli-command").value = "gita diff HEAD^ HEAD";
     const facts = byId("repo-facts");
     facts.replaceChildren();
-    const totalEntities = state.boot.total_entities ?? state.boot.entities.length;
-    const totalFiles = state.boot.total_files ?? state.boot.files.length;
-    for (const [value, label] of [[state.boot.commits.length, "commits"], [totalEntities, "entities"], [totalFiles, "files"]]) {
+    for (const [value, label] of [[state.boot.commits.length, "commits"], [state.boot.entities.length, "entities"], [state.boot.files.length, "files"]]) {
       const fact = node("span");
-      fact.append(node("strong", "", value.toLocaleString()), document.createTextNode(label));
+      fact.append(node("strong", "", String(value)), document.createTextNode(label));
       facts.append(fact);
     }
     for (const id of ["base", "head"]) {
@@ -577,7 +372,6 @@ async function boot() {
 document.querySelectorAll("[data-view]").forEach((button) => button.addEventListener("click", () => {
   state.view = button.dataset.view;
   byId("search").value = "";
-  state.searchResults = null;
   if (state.view === "entities") state.detail = "source";
   if (state.view === "changes") state.detail = "patch";
   updateView();
@@ -587,13 +381,7 @@ document.querySelectorAll("[data-detail]").forEach((button) => button.addEventLi
   state.detail = button.dataset.detail;
   renderDetail();
 }));
-byId("search").addEventListener("input", () => {
-  if (state.view === "entities" && state.catalogMeta.lazy) {
-    scheduleEntitySearch(byId("search").value);
-  } else {
-    renderList();
-  }
-});
+byId("search").addEventListener("input", renderList);
 byId("interface-only").addEventListener("change", renderList);
 byId("base").addEventListener("change", compare);
 byId("head").addEventListener("change", compare);

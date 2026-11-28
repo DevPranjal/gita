@@ -205,48 +205,8 @@ BY_EXTENSION: dict[str, LanguageSpec] = {
     ext: spec for spec in SPECS for ext in spec.extensions
 }
 
-#: Lockfiles and generated/minified artifacts excluded from fine-grained entity
-#: extraction under the code-first indexing policy. In the indexed engine these
-#: are explicitly disclosed as excluded in coverage (never silently dropped);
-#: in non-indexed diffs they fall back to a single file-level `<module>` entity.
-EXCLUDED_FILENAMES: frozenset[str] = frozenset({
-    "package-lock.json",
-    "npm-shrinkwrap.json",
-    "pnpm-lock.yaml",
-    "yarn.lock",
-    "poetry.lock",
-    "cargo.lock",
-    "composer.lock",
-    "gemfile.lock",
-    "uv.lock",
-    "bun.lock",
-    "bun.lockb",
-    "packages.lock.json",
-})
-
-EXCLUDED_SUFFIXES: tuple[str, ...] = (
-    ".min.js",
-    ".min.mjs",
-    ".min.cjs",
-    ".min.css",
-    ".bundle.js",
-    ".deps.json",
-    ".runtimeconfig.json",
-    ".js.map",
-    ".css.map",
-    ".d.ts.map",
-)
-
-
-def is_excluded_path(path: str) -> bool:
-    """True for lockfiles and generated/minified files excluded by code-first policy."""
-    filename = path.rsplit("/", 1)[-1].lower()
-    return filename in EXCLUDED_FILENAMES or filename.endswith(EXCLUDED_SUFFIXES)
-
 
 def for_path(path: str) -> LanguageSpec | None:
-    if is_excluded_path(path):
-        return None
     dot = path.rfind(".")
     return BY_EXTENSION.get(path[dot:].lower()) if dot != -1 else None
 
