@@ -1,6 +1,6 @@
 # CLI reference
 
-Every `gita` command accepts the global flags `-C`/`--repo PATH`, `--json`, `--no-color`, and `--budget TOKENS` on either side of the subcommand. `--no-pager` is also accepted and ignored for compatibility with Git habits.
+Every `gita` command accepts the global flags `-C`/`--repo PATH`, `--json`, `--no-color`, and `--budget TOKENS` on either side of the subcommand. `-V`/`--version` prints the installed version. `--no-pager` is also accepted and ignored for compatibility with Git habits.
 
 ## Structural diff commands
 
@@ -138,7 +138,25 @@ Assembles a one-shot pre-edit briefing containing identity, verified source, wor
 | `--max-commit-entities N` | `50` | Bulk-commit skip threshold for churn and coupling. |
 | `--budget TOKENS` | `3000` | Hard token cap for the assembled briefing. |
 
-## Server commands
+## Onboarding and server commands
+
+### `gita setup`
+
+Registers `gita`'s MCP server in VS Code, Claude Code, and Codex and optionally installs lightweight `post-commit`, `post-merge`, and `post-checkout` auto-index Git hooks. Preserves all existing MCP servers, JSONC comments, TOML tables, and user hook scripts.
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `--client CLIENT` | `auto` | Target client(s): `auto`, `all`, `vscode`, `claude`, or `codex` (repeatable or comma-separated). |
+| `--project` | `true` | Write project-level configs (`.vscode/mcp.json`, `.mcp.json`, `.codex/config.toml`) anchored at the repository root. |
+| `--global`, `--user` | `false` | Write user-level configs (VS Code User `mcp.json`, `~/.claude.json`, `~/.codex/config.toml`). |
+| `--hooks` / `--no-hooks` | `--hooks` in project scope | Install (or skip) non-destructive `post-commit`, `post-merge`, and `post-checkout` hooks. Defaults to off in `--global` scope unless `--hooks` is passed. |
+| `--scope NAME` | `default` | Index scope name used by installed hooks and `--index`. |
+| `--index` | `false` | Also build or incrementally update the local entity index immediately. |
+| `--command CMD` | auto | Override the MCP server executable written to client configs. |
+| `--uvx` | `false` | Configure clients to launch via `uvx gita-engine serve`. |
+| `--dry-run` | `false` | Preview planned file and hook changes without modifying disk. |
+| `--status` | `false` | Inspect current MCP server registrations, Git hooks, and index state. |
+| `--uninstall` | `false` | Remove `gita` MCP server entries and `gita`-managed Git hook blocks. |
 
 ### `gita serve`
 

@@ -4,11 +4,13 @@
 
 ## Prerequisites
 
-Install the optional `mcp` extra in the environment where `gita` lives:
+Install `gita-engine` (the `mcp` dependency is included by default):
 
 ```bash
-pip install -e ".[mcp]"
+pip install gita-engine
 ```
+
+Or run without installing via `uvx gita-engine serve`.
 
 Confirm that the server starts cleanly (press `Ctrl+C` to exit):
 
@@ -17,6 +19,35 @@ gita serve
 ```
 
 You can target a specific repository with `-C /path/to/repo` or the `GITA_REPO` environment variable. Every MCP tool also accepts an optional `repo` parameter so one server instance can inspect multiple repositories.
+
+## Automatic setup (`gita setup`)
+
+Run one command inside your repository to register `gita` across detected clients (VS Code, Claude Code, Codex) and install non-destructive Git auto-index hooks (`post-commit`, `post-merge`, `post-checkout`):
+
+```bash
+# Register project MCP configs + install auto-index Git hooks
+gita setup
+
+# Also build the initial entity index immediately
+gita setup --index
+
+# Register user-level/global configs instead of project files
+gita setup --global
+
+# Target specific clients or configure via uvx
+gita setup --client vscode,claude,codex --uvx
+
+# Preview changes without touching any files
+gita setup --dry-run
+
+# Inspect current registrations, hooks, and index state
+gita setup --status
+
+# Remove gita entries and hook blocks cleanly (preserving other servers/hooks)
+gita setup --uninstall
+```
+
+`gita setup` preserves all existing MCP servers, JSONC comments, TOML sections, and user Git hook scripts. If you prefer to configure a client manually, use the snippets below.
 
 ## VS Code (Copilot Chat / Agents)
 

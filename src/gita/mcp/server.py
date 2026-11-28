@@ -41,8 +41,8 @@ def build_server(repo_path: str | None = None):
             from mcp.server.fastmcp import FastMCP as _Server  # SDK 1.x
         except ImportError as error:
             raise RuntimeError(
-                "the MCP server needs the optional dependency: "
-                "pip install 'gita[mcp]'"
+                "the MCP server requires the `mcp` package: "
+                "pip install gita-engine"
             ) from error
 
     root = repo_path or _default_repo()

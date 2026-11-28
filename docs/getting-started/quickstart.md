@@ -64,13 +64,13 @@ Check what was indexed:
 gita index --status
 ```
 
-If you want the index to update automatically whenever you commit, merge, or switch branches, install the optional Git hooks:
+If you want the index to update automatically whenever you commit, merge, or switch branches (and register `gita`'s MCP server in VS Code, Claude Code, and Codex at the same time), run:
 
 ```bash
-gita index --install-hook
+gita setup
 ```
 
-Subsequent incremental updates process only the new commits and usually complete in well under a second.
+Or install only the Git hooks with `gita index --install-hook`. Subsequent incremental updates run in the background, process only the new commits, and usually complete in well under a second.
 
 ## Step 3: Ask questions that Git cannot answer
 

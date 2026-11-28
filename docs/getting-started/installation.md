@@ -2,9 +2,43 @@
 
 `gita` requires Python 3.11 or newer and a working `git` executable on your `PATH`. It runs on Windows, macOS, and Linux, and it installs no system services or background daemons.
 
+The package is published on PyPI as `gita-engine` (installing both the `gita` and `gita-engine` CLI commands, the Python `gita` module, and the `stdio` MCP server).
+
+## Install from PyPI (recommended)
+
+```bash
+# Standard pip install
+pip install gita-engine
+
+# Isolated global CLI install with uv or pipx
+uv tool install gita-engine
+# or: pipx install gita-engine
+
+# Zero-install execution via uvx
+uvx gita-engine diff
+uvx gita-engine setup --uvx
+```
+
+Verify that the command is available:
+
+```bash
+gita --version
+gita --help
+```
+
+## One-command agent and hook setup
+
+Inside any Git repository, run:
+
+```bash
+gita setup
+```
+
+`gita setup` auto-detects installed coding agents (VS Code, Claude Code, Codex), writes their MCP server entries without clobbering existing servers or comments, and installs lightweight `post-commit`, `post-merge`, and `post-checkout` hooks so `.git/gita/index.sqlite` updates automatically in the background after every commit. Add `--index` to build the initial index immediately, `--global` for user-level configs, or `--dry-run` to preview changes first.
+
 ## Install from source
 
-Clone the repository and install the package into a virtual environment:
+Clone the repository and install the package into a virtual environment for development:
 
 ```bash
 git clone https://github.com/DevPranjal/gita.git
@@ -21,13 +55,10 @@ source .venv/bin/activate
 # Windows (PowerShell)
 .venv\Scripts\Activate.ps1
 
-# Base CLI and Python API
+# Editable CLI, Python API, and MCP server
 pip install -e .
 
-# Add the MCP server for coding agents
-pip install -e ".[mcp]"
-
-# Add development tools (pytest, MCP, YAML)
+# Add development tools (pytest, YAML, build, twine)
 pip install -e ".[dev]"
 
 # Add Sphinx to build these docs locally
@@ -42,11 +73,12 @@ gita --help
 
 ## Runtime dependencies
 
-The base package installs three runtime dependencies:
+The base package installs four runtime dependencies:
 
 - `tree-sitter` (>= 0.25) parses source files into concrete syntax trees in native code.
 - `tree-sitter-language-pack` (>= 0.9) ships prebuilt grammars for the supported languages, so `gita` does not download grammars at runtime.
 - `tiktoken` (>= 0.7) counts exact tokens so `--budget` enforces a hard token cap instead of a rough character estimate.
+- `mcp` (>= 1.2) powers the `gita serve` `stdio` MCP server out of the box.
 
 The SQLite engine comes from Python's standard library (`sqlite3`), and compression uses standard-library `zlib` (or `compression.zstd` when running on Python 3.14).
 
