@@ -3,7 +3,7 @@ requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [project]
-name = "gita"
+name = "gita-engine"
 dynamic = ["version"]
 description = "Structural diffs and evidence-backed entity history for agents and developers"
 readme = "README.md"
@@ -30,13 +30,17 @@ dependencies = [
     # Budgets are a documented hard cap. Without exact counting the cap is only
     # an estimate, so this is a dependency and not an extra.
     "tiktoken>=0.7",
+    # MCP stdio server works out of the box with `pip install gita-engine` and
+    # `uvx gita-engine serve` / `gita setup`.
+    "mcp>=1.2",
 ]
 
 [project.optional-dependencies]
-dev = ["pytest>=8.0", "mcp>=1.2", "pyyaml>=6.0"]
+dev = ["pytest>=8.0", "pyyaml>=6.0", "build>=1.2", "twine>=5.0"]
 # The evaluation harness reads its task manifest from YAML; gita.eval imports it
 # at package import, so the dashboard and the eval tests need this too.
 eval = ["pyyaml>=6.0"]
+# Kept as a backwards-compatible alias; `mcp` is now included by default.
 mcp = ["mcp>=1.2"]
 docs = [
     "sphinx>=8.0",
@@ -48,12 +52,14 @@ docs = [
 
 [project.scripts]
 gita = "gita.cli:main"
+gita-engine = "gita.cli:main"
 
 [project.urls]
-Homepage = "https://github.com/prgulati_microsoft/gita"
-Source = "https://github.com/prgulati_microsoft/gita"
-Issues = "https://github.com/prgulati_microsoft/gita/issues"
-Changelog = "https://github.com/prgulati_microsoft/gita/blob/main/CHANGELOG.md"
+Homepage = "https://github.com/DevPranjal/gita"
+Documentation = "https://devpranjal.github.io/gita/"
+Source = "https://github.com/DevPranjal/gita"
+Issues = "https://github.com/DevPranjal/gita/issues"
+Changelog = "https://github.com/DevPranjal/gita/blob/main/CHANGELOG.md"
 
 [tool.hatch.version]
 path = "src/gita/__init__.py"
@@ -63,6 +69,7 @@ packages = ["src/gita"]
 
 [tool.hatch.build.targets.sdist]
 include = ["src/gita", "tests", "verify", "docs", "constraints.txt", "README.md", "LICENSE", "CHANGELOG.md"]
+exclude = ["docs/_build", "**/__pycache__"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

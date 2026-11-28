@@ -11,6 +11,7 @@ import json
 import sys
 from typing import TextIO
 
+from .. import __version__
 from ..context import (
     build_view,
     count_tokens,
@@ -48,9 +49,9 @@ gita - context diffs for agent coders
   gita hotspots               highest-churn, oscillatory, and risky entities
   gita context <entity>       one-shot pre-edit briefing (source, history, churn, coupling)
   gita show <entity>          exact hunks for one entity
+  gita setup                  register MCP server (VS Code/Claude/Codex) and auto-index hooks
 
-One `gita diff` should answer the question; it says so when output was cut.
-Run `gita <command> --help` for details."""
+One `gita diff` should answer the question; run `gita <command> --help` for details."""
 
 DEFAULT_BUDGET = DEFAULT_BUDGET
 
@@ -78,6 +79,8 @@ def _parser(indexed_errors: bool = False) -> argparse.ArgumentParser:
         prog="gita",
         description="context diffs for agent coders — what changed, not which bytes",
     )
+    parser.add_argument("-V", "--version", action="version",
+                        version=f"%(prog)s {__version__}")
     parser.add_argument("-C", "--repo", default=".", metavar="PATH",
                         help="repository to inspect (default: current directory)")
     parser.add_argument("--json", action="store_true", dest="as_json",
@@ -300,6 +303,62 @@ def _parser(indexed_errors: bool = False) -> argparse.ArgumentParser:
                            help="run the MCP server for agents")
     serve.add_argument("--transport", default="stdio", choices=["stdio"])
 
+    setup_cmd = sub.add_parser(
+        "setup", parents=[common],
+        help="register MCP server (VS Code, Claude Code, Codex) and install auto-index Git hooks",
+    )
+    setup_cmd.add_argument(
+        "--client", action="append", default=None, metavar="CLIENT",
+        help="target client(s): auto, all, vscode, claude, codex (repeatable or comma-separated; default: auto)",
+    )
+    setup_scope = setup_cmd.add_mutually_exclusive_group()
+    setup_scope.add_argument(
+        "--project", dest="setup_scope", action="store_const", const="project",
+        help="write workspace/project MCP configs (.vscode/mcp.json, .mcp.json, .codex/config.toml) [default]",
+    )
+    setup_scope.add_argument(
+        "--global", "--user", dest="setup_scope", action="store_const", const="global",
+        help="write user-level MCP configs (VS Code User mcp.json, ~/.claude.json, ~/.codex/config.toml)",
+    )
+    setup_cmd.set_defaults(setup_scope="project")
+    hook_group = setup_cmd.add_mutually_exclusive_group()
+    hook_group.add_argument(
+        "--hooks", dest="install_hooks", action="store_true", default=None,
+        help="install post-commit, post-merge, and post-checkout auto-index Git hooks (default in project scope)",
+    )
+    hook_group.add_argument(
+        "--no-hooks", dest="install_hooks", action="store_false",
+        help="skip installing Git hooks",
+    )
+    setup_cmd.add_argument(
+        "--scope", dest="index_scope", default="default", metavar="NAME",
+        help="index scope name for Git hooks and --index (default: default)",
+    )
+    setup_cmd.add_argument(
+        "--index", dest="build_index", action="store_true",
+        help="also build or update the local entity index now",
+    )
+    setup_cmd.add_argument(
+        "--command", dest="server_command", default=None, metavar="CMD",
+        help="override the MCP server executable written to client configs",
+    )
+    setup_cmd.add_argument(
+        "--uvx", action="store_true",
+        help="configure MCP clients to launch via `uvx gita-engine serve`",
+    )
+    setup_cmd.add_argument(
+        "--dry-run", action="store_true",
+        help="show planned changes without modifying any files",
+    )
+    setup_cmd.add_argument(
+        "--status", dest="status_only", action="store_true",
+        help="inspect current MCP registrations, Git hooks, and index state",
+    )
+    setup_cmd.add_argument(
+        "--uninstall", action="store_true",
+        help="remove gita MCP server entries and gita-managed Git hook blocks",
+    )
+
     # Keyed by every name and alias, so an unknown flag can be reported against
     # the subcommand the agent actually used rather than the whole command list.
     parser.subcommands = {name: sp for name, sp in sub.choices.items()}
@@ -370,7 +429,9 @@ def main(argv: list[str] | None = None, out: TextIO | None = None) -> int:
     except SystemExit as exit_code:
         # argparse has already printed usage and named the offending argument;
         # printing our own copy gave the agent the same block twice.
-        return int(exit_code.code or 2)
+        if exit_code.code is None:
+            return 0
+        return exit_code.code if isinstance(exit_code.code, int) else 2
 
     if extras:
         if indexed_command is not None:
@@ -467,6 +528,9 @@ def _dispatch(command, out, repo, args, colour, parser) -> int:
 
             return serve(repo_path=args.repo)
 
+        if command == "setup":
+            return _cmd_setup(out, repo, args)
+
         if command == "history":
             return _cmd_history(out, repo, args, colour)
 
@@ -493,6 +557,32 @@ def _dispatch(command, out, repo, args, colour, parser) -> int:
 
     render.write(out, USAGE)
     return 2
+
+
+def _cmd_setup(out, repo, args) -> int:
+    from ..setup import SetupError, format_setup_text, run_setup
+
+    try:
+        report = run_setup(
+            repo.root,
+            clients=args.client,
+            scope=args.setup_scope,
+            install_hooks=args.install_hooks,
+            index_scope=args.index_scope,
+            build_index=args.build_index,
+            command=args.server_command,
+            uvx=args.uvx,
+            dry_run=args.dry_run,
+            uninstall=args.uninstall,
+            status_only=args.status_only,
+        )
+    except SetupError as error:
+        payload = {"action": "setup", "ok": False, "error": {"code": error.code, "message": str(error)}}
+        _emit(out, payload, f"gita setup: {error}", args.as_json)
+        return 2
+
+    _emit(out, report.to_dict(), format_setup_text(report), args.as_json)
+    return 0 if report.ok else 1
 
 
 def _indexed_changeset(repo, args):

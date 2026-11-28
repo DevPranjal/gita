@@ -1203,3 +1203,36 @@ def diff(
             for c in selected.material()
         ],
     }
+
+
+def setup(
+    repo_path: str = ".",
+    *,
+    clients: list[str] | tuple[str, ...] | str | None = None,
+    scope: Literal["project", "global"] = "project",
+    install_hooks: bool | None = None,
+    index_scope: str = "default",
+    build_index: bool = False,
+    command: str | None = None,
+    uvx: bool = False,
+    dry_run: bool = False,
+    uninstall: bool = False,
+    status_only: bool = False,
+) -> dict[str, Any]:
+    """Configure, inspect, or remove gita MCP server entries and auto-index Git hooks."""
+    from .setup import run_setup
+
+    return run_setup(
+        repo_path,
+        clients=clients,
+        scope=scope,
+        install_hooks=install_hooks,
+        index_scope=index_scope,
+        build_index=build_index,
+        command=command,
+        uvx=uvx,
+        dry_run=dry_run,
+        uninstall=uninstall,
+        status_only=status_only,
+    ).to_dict()
+
