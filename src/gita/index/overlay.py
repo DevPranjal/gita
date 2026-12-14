@@ -178,36 +178,110 @@ def _load_base_nodes(
     return by_path, by_def
 
 
+_PART_META_SLOTS = {
+    "own": (2, 3, 4, 1),      # (start_idx, end_idx, count_idx, repr_tuple_idx)
+    "body": (5, 6, 7, 3),
+    "subtree": (8, 9, 10, 5),
+}
+
+
 def _unchanged_has_matching_version(
     session: IndexSession,
     base_seq: int,
     dirty_paths: set[bytes],
     candidate: _OverlayNode,
     part: str,
+    meta_cache: dict[str, list[tuple[str, bytes]]] | None = None,
 ) -> bool:
     """Check whether any unchanged committed file at ``base_seq`` has the same representation."""
     target_tokens = getattr(candidate.version, part)
     if target_tokens is None:
         return False
-    cursor = session._store.connection.execute(
-        "SELECT file_state.path, definition.id, definition.version_id, definition.synthetic_root, "
-        "EXISTS(SELECT 1 FROM definition child WHERE child.parent_id = definition.id) AS container "
-        "FROM effective_file_state AS file_state JOIN definition ON definition.parse_id = file_state.parse_id "
-        "WHERE file_state.generation_id = ? AND file_state.status = 'present' "
-        "AND file_state.from_seq <= ? AND (file_state.to_seq IS NULL OR file_state.to_seq > ?) "
-        "AND definition.kind = ? AND definition.synthetic_root = ?",
-        (session.generation, base_seq, base_seq, candidate.definition.kind, int(candidate.definition.synthetic_root)),
-    )
-    try:
-        rows = cursor.fetchall()
-    finally:
-        cursor.close()
-    for row in rows:
-        if row["path"] in dirty_paths or bool(row["container"]) != candidate.container:
-            continue
-        version = session._store.get_version(row["version_id"])
-        if version is not None and version.language == candidate.version.language:
-            if getattr(version, part) == target_tokens:
+
+    slot = _PART_META_SLOTS.get(part)
+    if slot is None:
+        return False
+    s_idx, e_idx, c_idx, repr_idx = slot
+
+    # Pre-filter candidate versions using the 45-byte O(1) repr_meta offset table
+    # before decompressing any canonical_payload blobs or probing file_state.
+    target_payload, target_meta = model.encode_version_with_meta(candidate.version)
+    t_unpacked = model._REPR_META_STRUCT.unpack(target_meta)
+    t_lang_len = t_unpacked[1] - t_unpacked[0]
+    t_part_len = t_unpacked[e_idx] - t_unpacked[s_idx]
+    t_part_count = t_unpacked[c_idx]
+    target_part_payload = model.extract_version_representations(target_payload, target_meta)[repr_idx]
+    target_lang = candidate.version.language
+
+    conn = session._store.connection
+    unpack_meta = model._REPR_META_STRUCT.unpack
+    kind = candidate.definition.kind
+    if meta_cache is not None and kind in meta_cache:
+        meta_rows = meta_cache[kind]
+    else:
+        meta_rows = [
+            (r["id"], r["repr_meta"])
+            for r in conn.execute("SELECT id, repr_meta FROM version WHERE kind = ?", (kind,)).fetchall()
+        ]
+        if meta_cache is not None:
+            meta_cache[kind] = meta_rows
+    candidate_ver_ids: list[str] = []
+    for vid, rmeta in meta_rows:
+        u = unpack_meta(rmeta)
+        if (u[1] - u[0]) == t_lang_len and (u[e_idx] - u[s_idx]) == t_part_len and u[c_idx] == t_part_count:
+            candidate_ver_ids.append(vid)
+    if not candidate_ver_ids:
+        return False
+
+    # Verify exact (language, part_payload) on only the handful of length+count matches.
+    matched_ver_ids: list[str] = []
+    for i in range(0, len(candidate_ver_ids), 400):
+        chunk = candidate_ver_ids[i : i + 400]
+        ph = ",".join("?" for _ in chunk)
+        for vrow in conn.execute(
+            f"SELECT id, canonical_payload, repr_meta FROM version WHERE id IN ({ph})",
+            chunk,
+        ):
+            reps = model.extract_version_representations(vrow["canonical_payload"], vrow["repr_meta"])
+            if reps[0] == target_lang and reps[repr_idx] == target_part_payload:
+                matched_ver_ids.append(vrow["id"])
+    if not matched_ver_ids:
+        return False
+
+    # Probe indexed definition_version(version_id) -> file_state_parse(parse_id, generation_id).
+    for i in range(0, len(matched_ver_ids), 400):
+        chunk = matched_ver_ids[i : i + 400]
+        ph = ",".join("?" for _ in chunk)
+        rows = conn.execute(
+            f"SELECT fs.path, "
+            f"COALESCE(fs.to_seq, ("
+            f"    SELECT fc.to_seq FROM file_state_close fc "
+            f"    JOIN generation_ancestor ga2 ON ga2.ancestor_id = fc.generation_id "
+            f"    WHERE ga2.generation_id = ? AND fc.file_state_id = fs.id LIMIT 1"
+            f")) AS eff_to_seq, "
+            f"EXISTS(SELECT 1 FROM definition child WHERE child.parent_id = d.id) AS container "
+            f"FROM definition d "
+            f"CROSS JOIN file_state fs ON fs.parse_id = d.parse_id "
+            f"CROSS JOIN generation_ancestor ga ON ga.generation_id = ? AND ga.ancestor_id = fs.generation_id "
+            f"WHERE d.version_id IN ({ph}) "
+            f"AND d.synthetic_root = ? "
+            f"AND fs.status = 'present' "
+            f"AND fs.from_seq <= ?",
+            (
+                session.generation,
+                session.generation,
+                *chunk,
+                int(candidate.definition.synthetic_root),
+                base_seq,
+            ),
+        ).fetchall()
+        for row in rows:
+            eff_to = row["eff_to_seq"]
+            if (
+                (eff_to is None or eff_to > base_seq)
+                and row["path"] not in dirty_paths
+                and bool(row["container"]) == candidate.container
+            ):
                 return True
     return False
 
@@ -302,6 +376,7 @@ def _match_overlay(
         return (node.path, node.version.language, node.definition.kind, node.definition.names[-1], p_names)
 
     after_locators = {_loc(a, after_by_def) for a in after_nodes}
+    meta_cache: dict[str, list[tuple[str, bytes]]] = {}
     for part, container_flag in (("subtree", True), ("own", False), ("body", False)):
         before_by_tok: dict[tuple[str, str, tuple[str, ...]], list[_OverlayNode]] = defaultdict(list)
         for b in before_nodes:
@@ -330,7 +405,7 @@ def _match_overlay(
             before = b_matches[0]
             if before.matched or _loc(before, before_by_def) in after_locators:
                 continue
-            if _unchanged_has_matching_version(session, base_seq, dirty_paths, before, part):
+            if _unchanged_has_matching_version(session, base_seq, dirty_paths, before, part, meta_cache):
                 continue
             relocations.append((before, after))
         for before, after in relocations:

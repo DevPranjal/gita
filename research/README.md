@@ -1,0 +1,44 @@
+# Gita Research Programme — Canonical Artifacts & Specifications
+
+This directory is the single canonical home for reproducible research artifacts,
+tables, publication figures, and formal technical specifications produced across
+the Gita research programme on `DevPranjal/gita`.
+
+Every artifact here is generated deterministically from committed code under
+`evals/` and indexed benchmark checkouts (AACR-Bench v2, 142 live pre-indexed PRs
+across 9 programming languages).
+
+## Directory Layout
+
+| Path | Contents | Linked Issues |
+| --- | --- | --- |
+| `research/artifacts/sprint1_ir/` | Offline Information Retrieval evaluation harness results (`ir_baseline_142_*`), 7-baseline leaderboard (Table 1), Recall-vs-Budget & Evidence Density figures (Fig 1) | `DevPranjal/gita#17`, `DevPranjal/gita#16` |
+| `research/artifacts/sprint1_leakage/` | Automated temporal-leakage verification audit + Leaky (`> t`) & Permuted-History negative controls (Table 4) | `DevPranjal/gita#24` |
+| `research/artifacts/sprint1_scaling/` | Cold index build, incremental update, p50/p95/p99 query latency, RAM/SQLite footprint, and query payback amortization (Fig 5) | `DevPranjal/gita#23` |
+| `research/specs/` | Formal definitions of the evolutionary repository graph $G_t$ and budgeted retrieval operator $R(G_t, q, B)$ aligned directly to Schema v4 and `evals/paper_ir/` | `DevPranjal/gita#13`, `DevPranjal/gita#14` |
+
+## Reproducibility Commands
+
+All commands assume pre-indexed AACR-Bench v2 checkouts live at `$GITA_AACR_BENCH_DIR`
+(or pass `--bench-dir <path>` explicitly).
+
+```bash
+# Sprint 1 Step 1 (#17): Core offline IR harness (git_raw vs gita across all 142 PRs)
+python -m evals.paper_ir.runner \
+  --bench-dir "$GITA_AACR_BENCH_DIR" \
+  --retrievers git_raw gita \
+  --out-dir research/artifacts/sprint1_ir \
+  --prefix ir_baseline_142
+```
+
+## Artifact Format Conventions
+
+- **Machine-readable summaries (`*_summary.json`)**: Full aggregate metrics, 95%
+  bootstrap confidence intervals, paired bootstrap deltas vs `git_raw`, and
+  stratified breakdowns (by context level, programming language, and PR size).
+- **Flat leaderboards (`*_leaderboard.csv`)**: Direct ingestion into LaTeX tables
+  or plotting notebooks.
+- **Readable reports (`*_report.md`)**: Human-auditable Markdown tables with exact
+  effect sizes and p-values.
+- **Publication figures (`*.svg` and `*.png`)**: Vector SVG (for LaTeX/Illustrator)
+  plus 300-DPI PNG rendered with Okabe-Ito colorblind-safe palettes.
