@@ -7,7 +7,8 @@ facts this module produced.
 
 from __future__ import annotations
 
-from tree_sitter_language_pack import get_parser
+from tree_sitter import Language, Parser
+from tree_sitter_language_pack import get_parser as _pack_get_parser
 
 from .languages import LanguageSpec, for_path
 from .sql import SQL_EXTENSIONS, extract_sql
@@ -31,12 +32,15 @@ _IDENTIFIER_NODES = frozenset({
 
 MODULE_ENTITY = "<module>"
 _NATIVE_LITERAL_NODES = frozenset({
-    "string_literal", "char_literal", "raw_string_literal", "verbatim_string_literal", "string_content",
+    "string_literal", "char_literal", "character_literal",
+    "raw_string_literal", "verbatim_string_literal", "string_content",
+    "encapsed_string", "heredoc", "nowdoc",
 })
 
 _LAYOUT_LANGUAGES = frozenset({"python", "javascript", "typescript", "tsx", "go", "rust"})
 _LITERAL_NODES = frozenset({
     "string", "string_literal", "raw_string_literal", "interpreted_string_literal",
+    "character_literal", "char_literal", "encapsed_string", "heredoc", "nowdoc",
     "template_string", "jsx_element", "jsx_fragment", "token_tree",
 })
 
@@ -45,6 +49,15 @@ _MAX_NAME_LEN = 80
 _JSON_ARRAY_ID_KEYS = ("name", "id", "key", "title", "ruleName", "displayName")
 _JSON_MAX_PAIR_DEPTH = 2
 _YAML_MAX_PAIR_DEPTH = 3
+
+
+def get_parser(language: str) -> Parser:
+    if language in ("csharp", "c_sharp"):
+        # The language pack's C# grammar predates the interpolated-verbatim fix.
+        import tree_sitter_c_sharp
+
+        return Parser(Language(tree_sitter_c_sharp.language()))
+    return _pack_get_parser(language)
 
 
 def _sanitize_name(text: str) -> str:
@@ -247,6 +260,18 @@ def _entity_kind(node, spec: LanguageSpec):
             return None
         if _file_namespace(node, spec) is not None:
             return EntityKind.NAMESPACE
+    if spec.name == "c":
+        if node.type in ("struct_specifier", "union_specifier", "enum_specifier"):
+            if node.child_by_field_name("body") is None or node.child_by_field_name("name") is None:
+                return None
+            return spec.kinds[node.type]
+        if node.type == "declaration" and _cpp_callable(node):
+            return EntityKind.FUNCTION
+        return spec.kinds.get(node.type)
+    if spec.name == "php":
+        if node.type == "namespace_definition" and node.child_by_field_name("body") is None:
+            return None
+        return spec.kinds.get(node.type)
     if spec.name == "cpp":
         parent = node.parent
         if parent is not None and parent.type == "template_declaration" and _declaration(parent, spec) != parent:
@@ -296,7 +321,7 @@ def _native_name(node, spec: LanguageSpec, read):
         explicit = next((child for child in node.children if child.type == "explicit_interface_specifier"), None)
         if explicit is not None:
             return read(explicit).rstrip(".") + "." + read(node.child_by_field_name("name"))
-    if spec.name == "cpp":
+    if spec.name in ("cpp", "c"):
         node = _declaration(node, spec)
         named = node.child_by_field_name("name")
         if named is not None:
@@ -366,7 +391,7 @@ def _tokens(node, spec: LanguageSpec, skip: frozenset[int] = frozenset()) -> lis
         current = stack.pop()
         if current.id in skip or current.type in spec.comment_nodes:
             continue
-        if spec.name in ("csharp", "cpp") and current.type in _NATIVE_LITERAL_NODES:
+        if spec.name in ("csharp", "cpp", "c", "java", "php") and current.type in _NATIVE_LITERAL_NODES:
             out.append(current.text.decode("utf8", "replace"))
             continue
         if current.child_count == 0:
@@ -408,7 +433,7 @@ def _own_and_body(node, spec: LanguageSpec,
             if in_body:
                 body.append(current)
             continue
-        if spec.name in ("csharp", "cpp") and current.type in _NATIVE_LITERAL_NODES:
+        if spec.name in ("csharp", "cpp", "c", "java", "php") and current.type in _NATIVE_LITERAL_NODES:
             text = current.text.decode("utf8", "replace")
             own.append(text)
             if in_body:

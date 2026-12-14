@@ -388,3 +388,93 @@ class TestEntityContext:
             assert web_ctx["results"][0]["identity"]["locator"] == "src/pricing.py::compute_price"
         finally:
             explorer.close()
+
+
+class TestContainerAndFileContextFallback:
+    def test_container_class_aggregates_descendant_commits_and_file_coupling(self, tmp_path):
+        repo = tmp_path
+        _git(repo, "init", "-b", "main")
+        _git(repo, "config", "user.email", "test@example.com")
+        _git(repo, "config", "user.name", "Test")
+        _commit(
+            repo,
+            {
+                "src/box.py": "class Box:\n    def area(self, w, h):\n        return w * h\n",
+                "tests/test_box.py": "def test_area():\n    assert True\n",
+            },
+            "init box",
+            date="2026-01-01T10:00:00Z",
+        )
+        c2 = _commit(
+            repo,
+            {
+                "src/box.py": "class Box:\n    def area(self, w, h):\n        return max(0, w) * max(0, h)\n",
+                "tests/test_box.py": "def test_area():\n    assert 2 == 2\n",
+            },
+            "clamp negative dimensions in Box.area",
+            date="2026-01-05T10:00:00Z",
+        )
+        _commit(
+            repo,
+            {
+                "src/box.py": "class Box:\n    def area(self, w, h):\n        return float(max(0, w) * max(0, h))\n",
+                "tests/test_box.py": "def test_area():\n    assert 2.0 == 2.0\n",
+            },
+            "return float from Box.area",
+            date="2026-01-10T10:00:00Z",
+        )
+
+        from gita import api
+
+        api.index(str(repo), action="build", workers=1)
+        res = api.context(str(repo), "src/box.py::Box", include_source=False)
+        assert res["status"] == "ok"
+        assert res["engine"] == "indexed"
+        pack = res["results"][0]
+        assert pack["churn"]["total_commits"] == 2
+        assert len(pack["recent_history"]["events"]) >= 2
+        assert any("clamp negative" in ev["subject"] for ev in pack["recent_history"]["events"])
+        assert any("return float" in ev["subject"] for ev in pack["recent_history"]["events"])
+        assert any(c["locator"] == "tests/test_box.py" for c in pack["coupled"])
+
+        # Historical @c2 query must not leak c3
+        res_at_c2 = api.context(str(repo), "src/box.py::Box", at=c2, include_source=False)
+        pack_c2 = res_at_c2["results"][0]
+        assert pack_c2["churn"]["total_commits"] == 1
+        assert all("return float" not in ev["subject"] for ev in pack_c2["recent_history"]["events"])
+
+    def test_unparsed_live_file_path_returns_indexed_file_context(self, tmp_path):
+        repo = tmp_path
+        _git(repo, "init", "-b", "main")
+        _git(repo, "config", "user.email", "test@example.com")
+        _git(repo, "config", "user.name", "Test")
+        _commit(
+            repo,
+            {
+                "notes.txt": "line 1\n",
+                "code.py": "def run():\n    return 1\n",
+            },
+            "init notes",
+            date="2026-02-01T10:00:00Z",
+        )
+        _commit(
+            repo,
+            {
+                "notes.txt": "line 1\nline 2\n",
+                "code.py": "def run():\n    return 2\n",
+            },
+            "update notes and code",
+            date="2026-02-05T10:00:00Z",
+        )
+
+        from gita import api
+
+        api.index(str(repo), action="build", workers=1)
+        res = api.context(str(repo), "notes.txt", include_source=False)
+        assert res["status"] == "ok"
+        assert res["engine"] == "indexed"
+        pack = res["results"][0]
+        assert pack["identity"]["kind"] == "file"
+        assert pack["churn"]["total_commits"] == 1
+        assert pack["recent_history"]["events"][0]["subject"] == "update notes and code"
+        assert any(c["locator"] == "code.py" for c in pack["coupled"])

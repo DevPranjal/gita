@@ -73,18 +73,21 @@ gita --help
 
 ## Runtime dependencies
 
-The base package installs four runtime dependencies:
+The base package installs five runtime dependencies:
 
 - `tree-sitter` (>= 0.25) parses source files into concrete syntax trees in native code.
-- `tree-sitter-language-pack` (>= 0.9) provides prebuilt grammars for all supported languages (automatically cached locally on first `gita setup` or `gita index`).
+- `tree-sitter-language-pack` (>= 0.9, < 2) provides prebuilt grammars for all supported languages (automatically cached locally on first `gita setup` or `gita index`).
+- `tree-sitter-c-sharp` (>= 0.24) supplies the corrected C# grammar for both extraction and indexed evidence, including interpolated verbatim strings with escaped quotes.
 - `tiktoken` (>= 0.7) counts exact tokens so `--budget` enforces a hard token cap instead of a rough character estimate.
 - `mcp` (>= 1.2) powers the `gita serve` `stdio` MCP server out of the box.
 
 The SQLite engine comes from Python's standard library (`sqlite3`), and compression uses standard-library `zlib` (or `compression.zstd` when running on Python 3.14).
 
+Parser dependencies are part of the index's parse-policy fingerprint. After upgrading them, rebuild existing indexes with `gita index --rebuild`; old generations are not silently reinterpreted under a new grammar.
+
 ## Supported languages
 
-`gita` extracts named entities from eleven source and configuration formats:
+`gita` extracts named entities from fourteen source and configuration formats (10 programming languages + 4 structured document/config formats):
 
 | Format | File extensions | Extracted entity kinds |
 | --- | --- | --- |
@@ -93,8 +96,11 @@ The SQLite engine comes from Python's standard library (`sqlite3`), and compress
 | TypeScript / TSX | `.ts`, `.mts`, `.cts`, `.tsx` | JavaScript kinds plus interfaces, type aliases, enums, namespaces/modules |
 | C# | `.cs`, `.csx` | namespaces, classes, records, structs, interfaces, enums, delegates, methods, properties, indexers, events |
 | C++ | `.cpp`, `.cc`, `.cxx`, `.c++`, `.h`, `.hpp`, `.hh`, `.hxx`, `.h++`, `.ipp`, `.tpp`, `.inl` | namespaces, classes, structs, unions, enums, functions, type aliases |
+| C | `.c` | structs, unions, enums, functions, typedefs, function-like preprocessor macros |
 | Go | `.go` | functions, methods, type specs, function literals |
 | Rust | `.rs` | functions, structs, enums, traits, impl blocks, modules, unions, macros, type items |
+| Java | `.java` | classes, records, interfaces, annotations, enums, methods, constructors |
+| PHP | `.php` | namespaces, classes, interfaces, traits, enums, methods, functions |
 | Markdown | `.md`, `.markdown`, `.mdx` | sections (named from headings) |
 | YAML | `.yaml`, `.yml` | top-level and nested mapping keys (bounded depth) |
 | JSON | `.json` | top-level object keys (bounded depth) |

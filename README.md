@@ -4,10 +4,12 @@
 
 ## What gita does
 
-`gita` provides two complementary engines from one CLI, 6 compact plain-text MCP tools, a Python SDK, and a local loopback web viewer:
+`gita` uses a local committed entity index from one CLI, 6 compact plain-text MCP tools, a Python SDK, and a local loopback web viewer:
 
-- Structural diffs on demand (`gita diff`, `gita show`, `gita expand`) compare two revisions or your working tree, filter out formatting and comment noise, roll up large containers and test files, and cap output with exact `tiktoken` counts (default 2,000 tokens).
-- A local committed entity index (`gita index`, stored in `.git/gita/index.sqlite` under Schema v4) tracks entities under content-addressed identities (`eid1_...`) across renames and file moves. Queries over that index power rename-aware history (`gita history --indexed`), cross-language co-change (`gita related`), missed-edit detection (`gita impact`), churn and oscillation leaderboards (`gita hotspots`), and one-shot pre-edit briefings (`gita context`).
+- Indexed diffs (`gita diff`, `gita show`, `gita expand`) compare persistent entity states at two revisions or overlay your working tree on an indexed baseline, filter out formatting noise, and cap output with exact `tiktoken` counts.
+- The index (`gita index`, stored in `.git/gita/index.sqlite` under Schema v4) tracks entities under content-addressed identities (`eid1_...`) across renames and file moves. It also powers rename-aware history (`gita history`), cross-language co-change (`gita related`), missed-edit detection (`gita impact`), churn leaderboards (`gita hotspots`), and pre-edit briefings (`gita context`).
+
+Build the index before querying. Missing or out-of-scope index evidence is an explicit error, never a silent switch to heuristic matching. The old derived engine is retained only as an explicit CLI `--derived` or low-level SDK diagnostic option; the MCP server and AACR benchmark require indexed results.
 
 ## Install and quickstart
 
@@ -37,7 +39,7 @@ gita hotspots --limit 10
 gita context MyFunction
 gita related MyFunction
 gita impact
-gita history MyFunction --indexed
+gita history MyFunction
 ```
 
 ## Questions and tools
@@ -52,14 +54,14 @@ gita history MyFunction --indexed
 | Look up one entity's numbered source or list all symbols in a file | `gita entity <name>` | `gita_entity` |
 | Which children changed inside a rolled-up class or file? | `gita expand <name> A B` | `gita_show` |
 | Which entities have the highest churn, signature breaks, or oscillations? | `gita hotspots` | CLI / `gita.api` |
-| How did this entity evolve across edits, renames, and moves? | `gita history <name> --indexed` | CLI / `gita.api` |
+| How did this entity evolve across edits, renames, and moves? | `gita history <name>` | CLI / `gita.api` |
 | Inspect status, verify integrity, build/update, or garbage-collect | `gita index [--status\|--verify\|--gc]` | CLI / `gita.api` |
 
 ## MCP server for coding agents
 
 Run `gita setup` inside your repository to register `gita` automatically in VS Code (`.vscode/mcp.json`), Claude Code (`.mcp.json`), and Codex (`.codex/config.toml`), and install lightweight `post-commit` / `post-merge` / `post-checkout` hooks so the index stays fresh in the background without ever running `gita index` manually. Pass `--global` for user-level agent configs, `--uvx` to launch via `uvx gita-engine serve`, `--dry-run` to preview, or `--uninstall` to revert cleanly.
 
-You can also start the `stdio` MCP server directly with `gita serve`. All 6 MCP tools are strictly read-only, format output as compact plain text with 1-based head line numbers, reuse an in-memory cache for immutable commit-to-commit diff ranges, and refuse to guess on ambiguous names. Note that MCP `gita_diff` defaults to `HEAD^..HEAD`; pass `base="HEAD", head=null` to inspect uncommitted working-tree changes.
+You can also start the `stdio` MCP server directly with `gita serve`. All 6 MCP tools read the committed index, are strictly read-only, format output as compact plain text with 1-based head line numbers, reuse an in-memory cache for immutable commit-to-commit diff ranges, and refuse to guess on ambiguous names. Note that MCP `gita_diff` defaults to `HEAD^..HEAD`; pass `base="HEAD", head=null` to inspect uncommitted working-tree changes through the read-only indexed overlay.
 
 ## Local web explorer
 
@@ -94,9 +96,9 @@ sphinx-build -W -b html docs docs/_build/html
 
 - `gita` never modifies Git history, branches, or working-tree files.
 - Co-change (`gita related`) and impact (`gita impact`) report historical co-change probabilities and supporting commit hashes mined from the entity event log. They are not a static call graph and do not prove runtime safety.
-- Indexed history covers first-parent scope with deterministic merge side-parent attribution. Queries disclose partial coverage, excluded lockfiles, and parse gaps explicitly instead of treating missing records as proof of absence.
-- Indexed adapters cover Python, JavaScript, TypeScript/TSX, C#, C++, Go, Rust, Markdown, JSON, YAML, and TOML. SQL, `.c`, and CUDA are not indexed; coverage records unsupported files and extraction gaps explicitly.
-- C# and C++ parsing is structural: there is no compiler, macro expansion, or semantic declaration linking. `.h` files use the C++ grammar, and syntax errors mark a file's indexed coverage as unknown.
+- Indexed history covers first-parent scope with deterministic merge side-parent attribution, not every branch in the commit DAG. Both committed comparison endpoints must belong to the selected generation; an off-first-parent PR base is rejected, including by impact analysis. Queries disclose partial coverage, excluded lockfiles, and parse gaps explicitly instead of treating missing records as proof of absence.
+- Indexed adapters cover 10 code languages — Python, JavaScript, TypeScript/TSX, C#, C++, C, Go, Rust, Java, and PHP — plus 4 structured document/config formats (Markdown, JSON, YAML, and TOML). SQL and CUDA are not indexed; coverage records unsupported files and extraction gaps explicitly.
+- C, C#, and C++ parsing is structural: there is no compiler, macro expansion, or semantic declaration linking. `.h` files use the C++ grammar, `.c` files use the C grammar, and syntax errors mark a file's indexed coverage as unknown (`parse_error`).
 - The index lives at `<git-common-dir>/gita/index.sqlite` and is shared across linked worktrees using named scopes. Schema v4 is required; incompatible schemas are preserved intact until you run `gita index --rebuild`.
 
 ## Benchmark highlights

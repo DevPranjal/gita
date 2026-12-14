@@ -678,10 +678,101 @@ class IndexSession:
 				"coverage": self._coverage(sequence)}
 
 	@staticmethod
-	def _name_filter(token: str, *, locator: bool = False) -> tuple[str, tuple]:
+	def _escape_like(value: str) -> str:
+		return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+	@classmethod
+	def _name_filter(
+		cls, token: str, *, locator: bool = False, terminal_only: bool = False,
+		suffix: bool = False, dotted_module: bool = False, file_module: bool = False,
+	) -> tuple[str, tuple]:
+		def joined_tails(col_parts: tuple[str, ...]) -> tuple[tuple[str, ...], ...]:
+			if len(col_parts) < 2:
+				return ()
+			return tuple(
+				(*col_parts[:i], "::".join(col_parts[i:]))
+				for i in range(len(col_parts) - 1)
+			)
+
 		def names(text: str) -> tuple[str, tuple]:
-			return ("(definition.terminal_name = ? OR definition.names_json = ? OR definition.names_json = ?)",
-					(text, _dump(tuple(text.split("."))), _dump(tuple(text.split("::")))))
+			dot_parts = tuple(text.split("."))
+			col_parts = tuple(text.split("::"))
+			tails = joined_tails(col_parts)
+			terminals = tuple(dict.fromkeys((text, dot_parts[-1], col_parts[-1], *(p[-1] for p in tails))))
+			if len(terminals) == 1:
+				term_clause = "definition.terminal_name = ?"
+			else:
+				term_clause = f"definition.terminal_name IN ({', '.join('?' for _ in terminals)})"
+			name_jsons = tuple(dict.fromkeys((_dump(dot_parts), _dump(col_parts), *(_dump(p) for p in tails))))
+			names_clause = f"definition.names_json IN ({', '.join('?' for _ in name_jsons)})"
+			return (
+				f"({term_clause} AND (definition.terminal_name = ? OR {names_clause}))",
+				(*terminals, text, *name_jsons),
+			)
+
+		def names_suffix(text: str) -> tuple[str, tuple]:
+			dot_parts = tuple(text.split("."))
+			col_parts = tuple(text.split("::"))
+			cands: list[tuple[str, ...]] = []
+			if len(col_parts) >= 2:
+				cands.append(col_parts)
+				cands.extend(joined_tails(col_parts))
+			if len(dot_parts) >= 2:
+				cands.append(dot_parts)
+			cands = list(dict.fromkeys(cands))
+			if not cands:
+				return "(0 = 1)", ()
+			terminals = tuple(dict.fromkeys(p[-1] for p in cands))
+			if len(terminals) == 1:
+				term_clause = "definition.terminal_name = ?"
+			else:
+				term_clause = f"definition.terminal_name IN ({', '.join('?' for _ in terminals)})"
+			prefix_len = len('["tuple",[')
+			like_clauses: list[str] = []
+			like_params: list[str] = []
+			for cand in cands:
+				tail = _dump(cand)[prefix_len:]
+				like_clauses.append("definition.names_json LIKE ? ESCAPE '\\'")
+				like_params.append(f"%,{cls._escape_like(tail)}")
+			return (
+				f"({term_clause} AND ({' OR '.join(like_clauses)}))",
+				(*terminals, *like_params),
+			)
+
+		if dotted_module:
+			parts = [p for p in token.split(".") if p]
+			if len(parts) < 2:
+				return "(0 = 1)", ()
+			leaf = parts[-1]
+			branches: list[str] = []
+			params: list[Any] = [leaf]
+			for split in range(len(parts) - 1, max(0, len(parts) - 6), -1):
+				stem = cls._escape_like("/".join(parts[:split]))
+				sym = tuple(parts[split:])
+				branches.append(
+					"(definition.names_json = ? AND ("
+					"CAST(file_state.path AS TEXT) LIKE ? ESCAPE '\\' OR "
+					"CAST(file_state.path AS TEXT) LIKE ? ESCAPE '\\' OR "
+					"CAST(file_state.path AS TEXT) LIKE ? ESCAPE '\\' OR "
+					"CAST(file_state.path AS TEXT) LIKE ? ESCAPE '\\'"
+					"))"
+				)
+				params.extend([
+					_dump(sym),
+					f"{stem}.%",
+					f"%/{stem}.%",
+					f"{stem}/__init__.%",
+					f"%/{stem}/__init__.%",
+				])
+			return f"(definition.terminal_name = ? AND ({' OR '.join(branches)}))", tuple(params)
+
+		if file_module:
+			raw_path = token.encode("utf-8", errors="strict")
+			try:
+				_path(raw_path)
+			except IndexContractError:
+				return "(0 = 1)", ()
+			return "(file_state.path = ? AND definition.synthetic_root = 1)", (raw_path,)
 
 		if locator:
 			path, local = token.split("::", 1)
@@ -690,9 +781,49 @@ class IndexSession:
 				_path(raw_path)
 			except IndexContractError as error:
 				raise QueryError("unsupported_path_input", str(error)) from error
+			if terminal_only:
+				leaf = local.rsplit("::", 1)[-1].rsplit(".", 1)[-1]
+				return (
+					"(file_state.path = ? AND (definition.terminal_name = ? OR definition.terminal_name LIKE ? ESCAPE '\\'))",
+					(raw_path, leaf, f"%::{cls._escape_like(leaf)}"),
+				)
+			if suffix:
+				local_predicate, local_parameters = names_suffix(local)
+				return f"(file_state.path = ? AND {local_predicate})", (raw_path, *local_parameters)
 			local_predicate, local_parameters = names(local)
 			return f"(file_state.path = ? AND {local_predicate})", (raw_path, *local_parameters)
+		if suffix:
+			return names_suffix(token)
 		return names(token)
+
+	def _unparsed_file_diagnostic(self, token: str, sequence: int) -> dict[str, Any] | None:
+		"""If `token` references a file that exists at `sequence` but was not parsed, explain why."""
+		candidate = token.split("::", 1)[0] if "::" in token else token
+		if not candidate or ("/" not in candidate and "." not in candidate):
+			return None
+		try:
+			raw_path = candidate.encode("utf-8", errors="strict")
+			_path(raw_path)
+		except (UnicodeEncodeError, IndexContractError):
+			return None
+		row = self._one(
+			"""SELECT fs.status AS file_status, pr.status AS parse_status, pr.diagnostics_json
+			FROM effective_file_state fs
+			LEFT JOIN parse_result pr ON pr.id = fs.parse_id
+			WHERE fs.generation_id = ? AND fs.path = ? AND fs.from_seq <= ?
+				AND (fs.to_seq IS NULL OR fs.to_seq > ?) AND fs.status != 'present'
+			LIMIT 1""",
+			(self.generation, raw_path, sequence, sequence),
+		)
+		if row is None:
+			return None
+		parse_status = row["parse_status"] or row["file_status"]
+		diag_list = _load(row["diagnostics_json"]) if row["diagnostics_json"] else []
+		return {
+			"path": candidate,
+			"status": parse_status,
+			"diagnostics": diag_list[:2] if isinstance(diag_list, list) else [],
+		}
 
 	def resolve(
 		self, token: str, *, at: GitOid | str | None = None, historical: bool = False,
@@ -755,15 +886,37 @@ class IndexSession:
 				parameters = (*identity_parameters, self.context.id, self.generation, self.generation, self.generation)
 			else:
 				active_only = "" if historical else " AND (file_state.to_seq IS NULL OR file_state.to_seq > ?)"
-				for tier in (("locator", "name") if "::" in token else ("name",)):
-					predicate, name_parameters = self._name_filter(token, locator=tier == "locator")
+				if "::" in token:
+					_, _local = token.split("::", 1)
+					tiers: tuple[str, ...] = (
+						("locator", "locator_suffix", "locator_terminal", "name", "suffix")
+						if ("::" in _local or "." in _local)
+						else ("locator", "name", "suffix")
+					)
+				elif "." in token and "/" not in token:
+					tiers = ("name", "suffix", "dotted_module", "file_module")
+				elif "/" in token:
+					tiers = ("name", "file_module")
+				else:
+					tiers = ("name",)
+				for tier in tiers:
+					predicate, name_parameters = self._name_filter(
+						token,
+						locator=tier in ("locator", "locator_suffix", "locator_terminal"),
+						terminal_only=tier == "locator_terminal",
+						suffix=tier in ("locator_suffix", "suffix"),
+						dotted_module=tier == "dotted_module",
+						file_module=tier == "file_module",
+					)
 					cte = """WITH matches AS (
 						SELECT binding.eid, file_state.path, definition.start_byte, definition.kind,
 							CASE WHEN file_state.to_seq IS NULL OR file_state.to_seq > ? THEN 1 ELSE 0 END AS live,
 							row_number() OVER (PARTITION BY binding.eid ORDER BY file_state.from_seq DESC,
 								file_state.path, definition.start_byte, definition.kind, definition.id) AS rank
-						FROM definition JOIN binding ON binding.definition_id = definition.id
-							JOIN effective_file_state AS file_state ON file_state.binding_set_id = binding.binding_set_id
+						FROM definition
+							JOIN effective_file_state AS file_state ON file_state.parse_id = definition.parse_id
+							JOIN binding ON binding.binding_set_id = file_state.binding_set_id
+								AND binding.definition_id = definition.id
 							JOIN lineage ON lineage.id = binding.eid
 						WHERE file_state.generation_id = ? AND lineage.context_id = ?
 							AND file_state.status = 'present' AND file_state.from_seq <= ? AND """ + predicate + active_only + """
@@ -773,7 +926,7 @@ class IndexSession:
 					parameters = (sequence, self.generation, self.context.id, sequence, *name_parameters)
 					if not historical:
 						parameters += (sequence,)
-					if tier == "name" or self._one(cte + " SELECT 1 FROM selected LIMIT 1", parameters) is not None:
+					if tier == tiers[-1] or self._one(cte + " SELECT 1 FROM selected LIMIT 1", parameters) is not None:
 						break
 			context = self._cursor_context(
 				"resolve", {"token": token, "historical": historical, "tier": tier}, _oid_json(commit), "oldest",
@@ -788,7 +941,12 @@ class IndexSession:
 								"occurrence": state["occurrence"],
 								"last_known_occurrence": state["last_known_occurrence"]})
 			status = "not_found" if total == 0 else ("unique" if total == 1 else "ambiguous")
-			return self._page(results, total, next_cursor, status, sequence)
+			page = self._page(results, total, next_cursor, status, sequence)
+			if status == "not_found" and not typed:
+				diag = self._unparsed_file_diagnostic(token, sequence)
+				if diag is not None:
+					page["file_diagnostic"] = diag
+			return page
 
 	def entities_in(
 		self, path: bytes, at: GitOid | str | None = None, *, limit: int = 100, cursor: str | None = None,
@@ -1209,7 +1367,8 @@ class IndexSession:
 	def _active_file_states(self, sequence: int) -> dict[bytes, sqlite3.Row]:
 		cursor = self._store.connection.execute(
 			"SELECT * FROM effective_file_state WHERE generation_id = ? "
-			"AND from_seq <= ? AND (to_seq IS NULL OR to_seq > ?)",
+			"AND from_seq <= ? AND (to_seq IS NULL OR to_seq > ?) "
+			"AND status != 'removed'",
 			(self.generation, sequence, sequence),
 		)
 		try:
@@ -1248,7 +1407,8 @@ class IndexSession:
 			if base_sequence == head_sequence:
 				return {
 					"base": _oid_json(base_oid), "head": _oid_json(head_oid),
-					"changes": [], "coverage": coverage,
+					"changes": [], "unparsed_changes": [], "excluded_changes": [],
+					"coverage": coverage,
 				}
 			base_files = self._active_file_states(base_sequence)
 			head_files = self._active_file_states(head_sequence)
@@ -1258,9 +1418,63 @@ class IndexSession:
 				or head_files.get(path) is None
 				or base_files[path]["id"] != head_files[path]["id"]
 			)
+			unparsed_changes: list[dict[str, Any]] = []
+			excluded_changes: list[dict[str, Any]] = []
+			unparsed_path_set: set[bytes] = set()
+			for path in changed_paths:
+				before, after = base_files.get(path), head_files.get(path)
+				if before is not None and after is not None and all(
+					before[key] == after[key]
+					for key in ("blob_format", "blob_digest", "mode", "object_type")
+				):
+					continue
+				before_status = None
+				after_status = None
+				unparsed = False
+				for side, state in (("before", before), ("after", after)):
+					if state is None:
+						continue
+					if state["status"] != "unknown":
+						status_value = str(state["status"])
+					else:
+						parsed = self._one("SELECT status FROM parse_result WHERE id = ?", (state["parse_id"],))
+						status_value = str(parsed["status"]) if parsed is not None else "unknown"
+						if status_value not in model.EXCLUDED_EXTRACTION:
+							unparsed = True
+					if side == "before":
+						before_status = status_value
+					else:
+						after_status = status_value
+				if unparsed:
+					unparsed_path_set.add(path)
+					change_type = "added" if before is None else ("removed" if after is None else "modified")
+					unparsed_changes.append({
+						"path": self._catalog_path(path),
+						"change_type": change_type,
+						"base_status": before_status,
+						"head_status": after_status,
+						"base_blob": None if before is None or before["blob_format"] is None or before["blob_digest"] is None else _oid_json(GitOid(before["blob_format"], before["blob_digest"])),
+						"head_blob": None if after is None or after["blob_format"] is None or after["blob_digest"] is None else _oid_json(GitOid(after["blob_format"], after["blob_digest"])),
+					})
+				elif (
+					"unsupported_language" in (before_status, after_status)
+					and "non_source_object" not in (before_status, after_status)
+				):
+					unparsed_path_set.add(path)
+					change_type = "added" if before is None else ("removed" if after is None else "modified")
+					excluded_changes.append({
+						"path": self._catalog_path(path),
+						"change_type": change_type,
+						"base_status": before_status,
+						"head_status": after_status,
+						"base_blob": None if before is None or before["blob_format"] is None or before["blob_digest"] is None else _oid_json(GitOid(before["blob_format"], before["blob_digest"])),
+						"head_blob": None if after is None or after["blob_format"] is None or after["blob_digest"] is None else _oid_json(GitOid(after["blob_format"], after["blob_digest"])),
+					})
 			base_map: dict[str, tuple[sqlite3.Row, str, dict[str, str]]] = {}
 			head_map: dict[str, tuple[sqlite3.Row, str, dict[str, str]]] = {}
 			for path in changed_paths:
+				if path in unparsed_path_set:
+					continue
 				for states, target in ((base_files, base_map), (head_files, head_map)):
 					state = states.get(path)
 					if state is None or state["status"] != "present":
@@ -1316,7 +1530,10 @@ class IndexSession:
 			changes.sort(key=lambda item: item[0])
 			return {
 				"base": _oid_json(base_oid), "head": _oid_json(head_oid),
-				"changes": [entry for _, entry in changes], "coverage": coverage,
+				"changes": [entry for _, entry in changes],
+				"unparsed_changes": unparsed_changes,
+				"excluded_changes": excluded_changes,
+				"coverage": coverage,
 			}
 
 	def events_in(

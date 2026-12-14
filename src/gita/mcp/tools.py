@@ -112,12 +112,12 @@ def _open(repo_path: str, *revs: str | None) -> tuple[Repo, list[str | None]]:
         to_resolve.append((idx, rev))
 
     if len(to_resolve) > 1:
-        args = ["rev-parse"]
+        args = ["rev-parse", "--quiet"]
         for _, rev in to_resolve:
-            args.extend(["--verify", f"{rev}^{{commit}}"])
+            args.append(f"{rev}^{{commit}}")
         raw = repo.text(*args, check=False).strip()
         lines = raw.splitlines() if raw else []
-        if len(lines) == len(to_resolve) and all(lines):
+        if len(lines) == len(to_resolve) and all(len(s) >= 40 and " " not in s for s in lines):
             for (idx, _), sha in zip(to_resolve, lines):
                 resolved[idx] = sha
             return repo, resolved
@@ -194,7 +194,7 @@ def _suggestions(changeset, omitted: list[str] | None = None) -> list[dict[str, 
 def diff_tool(repo: str, base: str = DEFAULT_BASE, head: str | None = DEFAULT_HEAD,
               budget: int = DEFAULT_BUDGET, filter: str = "",
               interface_only: bool = False, brief: bool = False,
-              intent: str = "", patch: bool = False, indexed: bool = False,
+              intent: str = "", patch: bool = False, indexed: bool = True,
               scope: str | None = None, generation: str | None = None) -> dict[str, Any]:
     """A complete answer in one call: summary, files, entities and the code.
 
@@ -286,8 +286,14 @@ def diff_tool(repo: str, base: str = DEFAULT_BASE, head: str | None = DEFAULT_HE
 def expand_tool(repo: str, entity: str, base: str = DEFAULT_BASE,
                 head: str | None = DEFAULT_HEAD,
                 budget: int = DEFAULT_BUDGET,
-                intent: str = "") -> dict[str, Any]:
+                intent: str = "", indexed: bool = True,
+                scope: str | None = None, generation: str | None = None) -> dict[str, Any]:
     """Descendants of a rolled-up container or changed entities in a file."""
+    if indexed:
+        return api.expand(
+            repo, entity, base=base, head=head, budget=budget, intent=intent,
+            scope=scope, generation=generation,
+        )
     repository, (base_sha, head_sha) = _open(repo, base, head)
     changeset = _cached_diff_revisions(
         repository, base, head, base_sha, head_sha, collapse_files=False,
@@ -328,8 +334,11 @@ def expand_tool(repo: str, entity: str, base: str = DEFAULT_BASE,
 
 @_guard
 def show_tool(repo: str, entity: str, base: str = DEFAULT_BASE,
-              head: str | None = DEFAULT_HEAD) -> dict[str, Any]:
+              head: str | None = DEFAULT_HEAD, *, indexed: bool = True,
+              scope: str | None = None, generation: str | None = None) -> dict[str, Any]:
     """L2: the exact hunks for one entity (or file path). The expensive layer."""
+    if indexed:
+        return api.show(repo, entity, base=base, head=head, scope=scope, generation=generation)
     repository, (base_sha, head_sha) = _open(repo, base, head)
     target = normalize_entity_query(entity) or entity
     # Bare symbol names (no path separator or ::) resolve immediately from a
@@ -373,7 +382,7 @@ def show_tool(repo: str, entity: str, base: str = DEFAULT_BASE,
 
 @_guard
 def history_tool(repo: str, entity: str | None = None, base: str | None = None,
-                 head: str | None = None, indexed: bool = False,
+                 head: str | None = None, indexed: bool = True,
                  scope: str | None = None, generation: str | None = None,
                  at: str | None = None, order: str | None = None,
                  limit: int = 20, cursor: str | None = None, brief: bool = False,
@@ -409,19 +418,30 @@ def id_tool(repo: str, entity: str, scope: str | None = None,
 
 @_guard
 def entity_tool(repo: str, entity: str | None = None, *, path: str | None = None,
+                entities: list[str] | tuple[str, ...] | None = None,
                 scope: str | None = None, generation: str | None = None,
                 at: str | None = None, historical: bool = False,
                 include_source: bool = True, limit: int = 20,
                 cursor: str | None = None, budget: int = DEFAULT_BUDGET,
                 provenance: bool = False) -> dict[str, Any]:
-    """One-shot entity lookup (identity, state, location, source) or file outline.
+    """One-shot entity lookup (single or batch) or file outline.
 
     Pass ``entity`` (bare name, ``path::name`` locator, ``eid1_``/``oeid1_``
-    prefix, or short ``occ1_`` prefix) to inspect one entity, or pass ``path``
-    to list all indexed entities in a repository-relative file.
+    prefix, or short ``occ1_`` prefix) to inspect one entity, ``entities`` for
+    a shared-session batch lookup, or ``path`` to list all indexed entities in
+    a repository-relative file.
     """
-    if bool(entity) == bool(path):
-        raise ValueError("pass either entity or path, not both")
+    modes = sum(bool(x) for x in (entity, path, entities))
+    if modes != 1:
+        raise ValueError("pass exactly one of entity, entities, or path")
+    if entities is not None:
+        items = api.entities_batch(
+            repo, entities, scope=scope, generation=generation, at=at,
+            historical=historical, include_source=include_source, limit=limit,
+            budget=budget, provenance=provenance,
+        )
+        return {"command": "entity_batch", "status": "ok", "error": None, "items": items,
+                "engine": "indexed"}
     if path is not None:
         return api.entities(
             repo, path, at=at, scope=scope or "default", generation=generation,
@@ -528,6 +548,7 @@ def impact_tool(repo: str, base: str = "HEAD", head: str | None = None,
         repo, base=base, head=head, scope=scope, generation=generation,
         limit=limit, min_co_changes=min_co_changes,
         min_confidence=min_confidence, max_commit_entities=max_commit_entities,
+        relax_if_empty=(min_co_changes <= 2),
         budget=budget, provenance=provenance,
     )
 

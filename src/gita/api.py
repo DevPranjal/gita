@@ -10,12 +10,15 @@ import base64
 import difflib
 import json
 import sqlite3
+from collections.abc import Sequence
 from typing import Any, Literal
 
-from .context import count_tokens, entity_diff, focus, suggest_entities
+from .context import count_tokens, entity_diff, expand as expand_lines, expand_matches, focus, suggest_entities
 from .context.answer import DEFAULT_BUDGET, compose, material_patch
-from .context.patch import _absolute
+from .context.patch import _absolute, change_diff
 from .context.rank import Intent
+from .context.resolve import Ambiguous, normalize_entity_query, resolve_entity
+from .diff.changes import ChangeKind, EntityChange
 from .index import builder, context_pack, coupling, hooks, query, store as storage, verify
 from .index.compare import compare as indexed_compare, coverage_warning
 from .index.model import GitOid, IndexContractError
@@ -36,7 +39,7 @@ def _oid(oid: GitOid | None) -> dict[str, str] | None:
 
 def _envelope(command: str) -> dict[str, Any]:
     return {
-        "schema_version": 1, "command": command, "status": "unknown",
+        "schema_version": 1, "command": command, "status": "unknown", "engine": "indexed",
         "scope": None, "generation": None,
         "revision": {"requested": None, "resolved": None, "pinned": None},
         "boundary": None, "policy": None,
@@ -148,6 +151,7 @@ def compact_payload(payload: dict[str, Any]) -> dict[str, Any]:
     out: dict[str, Any] = {
         "command": payload["command"],
         "status": payload["status"],
+        "engine": payload["engine"],
         "scope": payload["scope"],
         "generation": payload["generation"],
         "coverage": compact_cov,
@@ -156,7 +160,7 @@ def compact_payload(payload: dict[str, Any]) -> dict[str, Any]:
         "omitted": payload["omitted"],
         "error": payload["error"],
     }
-    for extra in ("range", "target", "analysis", "changed_entities"):
+    for extra in ("range", "target", "analysis", "changed_entities", "changed_history", "file_diagnostic"):
         if payload.get(extra) is not None:
             out[extra] = payload[extra]
     freshness = payload.get("freshness")
@@ -213,6 +217,38 @@ def _finalize(payload: dict[str, Any], budget: int, provenance: bool) -> dict[st
     return projected
 
 
+def _finalize_entity(payload: dict[str, Any], budget: int, provenance: bool) -> dict[str, Any]:
+    """Fit an entity response into budget, gracefully truncating oversized source bodies."""
+    projected = _project(payload, provenance)
+    if _json_tokens(projected) <= budget:
+        return projected
+    results = payload.get("results") or []
+    if len(results) == 1 and isinstance(results[0], dict):
+        source = results[0].get("source")
+        if isinstance(source, dict) and isinstance(source.get("content"), str):
+            lines = source["content"].splitlines(keepends=True)
+            total_lines = len(lines)
+            source["truncated"] = True
+            source["total_lines"] = total_lines
+            # Binary-search largest whole-line prefix that fits within budget.
+            lo, hi = 0, total_lines
+            best = -1
+            while lo <= hi:
+                mid = (lo + hi) // 2
+                source["content"] = "".join(lines[:mid])
+                source["shown_lines"] = mid
+                if _json_tokens(_project(payload, provenance)) <= budget:
+                    best = mid
+                    lo = mid + 1
+                else:
+                    hi = mid - 1
+            if best >= 0:
+                source["content"] = "".join(lines[:best])
+                source["shown_lines"] = best
+                return _project(payload, provenance)
+    return _budget_error(payload["command"], provenance)
+
+
 def _event_patch(session: query.IndexSession, event: dict[str, Any]) -> dict[str, Any]:
     source, destination = event["source"], event["destination"]
     if ((source is None and "added" not in event["flags"])
@@ -265,7 +301,19 @@ def _page_payload(base: dict[str, Any], page: dict[str, Any], command: str, reas
                        "reason": reason if page["omitted"]["count"] not in (None, 0) else None}
     if page["status"] in ("not_found", "ambiguous"):
         code = page["status"]
-        _failure(payload, code, "No matching identity." if code == "not_found" else "More than one identity matches.")
+        if code == "not_found":
+            diag = page.get("file_diagnostic")
+            if isinstance(diag, dict) and diag.get("path"):
+                diag_status = diag.get("status") or "unparsed"
+                msg = (
+                    f"{diag['path']} is unparsed in index ({diag_status}); "
+                    "inspect this file directly instead of retrying index lookups."
+                )
+            else:
+                msg = "No matching identity."
+        else:
+            msg = "More than one identity matches."
+        _failure(payload, code, msg)
     elif command == "id" and page["status"] == "unique" and any(
         result["lifecycle"] in ("absent", "removed") for result in page["results"]
     ):
@@ -514,7 +562,7 @@ def resolve_id(
         selected_scope = scope or "default"
         fields = _decode_cursor(cursor, selected_scope, ("resolve",), generation)
         pinned_gen = generation if fields is None else fields["generation"]
-        with CommittedRepo(repo_path) as repository:
+        with CommittedRepo(repo_path, fast_objects=True) as repository:
             target_at: Any = at
             if fields is not None:
                 if target_at is None:
@@ -544,15 +592,47 @@ def entity(
         if not token:
             raise QueryError("invalid_query", "An entity name, EID, or occ1_ identifier is required")
         selected_scope = scope or "default"
-        with CommittedRepo(repo_path) as repository:
+        with CommittedRepo(repo_path, fast_objects=True) as repository:
             with query.open_index(repository, selected_scope, generation) as session:
                 selected = _metadata(payload, session, repository, at)
                 page = session.entity(token, at=selected, historical=historical,
                                       include_source=include_source, limit=limit)
                 final = _page_payload(payload, page, "entity", "limit")
-                return _finalize(final, budget, provenance)
+                return _finalize_entity(final, budget, provenance)
 
     return _run_indexed("entity", budget, provenance, run)
+
+
+def entities_batch(
+    repo_path: str, tokens: Sequence[str], *, scope: str | None = None,
+    generation: str | None = None, at: str | None = None,
+    historical: bool = False, include_source: bool = True,
+    limit: int = 20, budget: int = DEFAULT_BUDGET, provenance: bool = False,
+) -> list[dict[str, Any]]:
+    """Resolve and inspect multiple entities reusing one CommittedRepo + IndexSession."""
+    cleaned = [t for t in tokens if isinstance(t, str) and t.strip()]
+    if not cleaned:
+        return []
+    query.IndexSession._limit(limit)
+    selected_scope = scope or "default"
+    out: list[dict[str, Any]] = []
+    with CommittedRepo(repo_path, fast_objects=True) as repository:
+        with query.open_index(repository, selected_scope, generation) as session:
+            # Resolve `at` once across the whole batch.
+            first_payload = _envelope("entity")
+            selected = _metadata(first_payload, session, repository, at)
+            per_budget = max(800, budget // max(1, len(cleaned)))
+            for tok in cleaned:
+                def run(payload: dict[str, Any], _tok: str = tok) -> dict[str, Any]:
+                    _metadata(payload, session, repository, selected)
+                    page = session.entity(
+                        _tok, at=selected, historical=historical,
+                        include_source=include_source, limit=limit,
+                    )
+                    final = _page_payload(payload, page, "entity", "limit")
+                    return _finalize_entity(final, per_budget, provenance)
+                out.append(_run_indexed("entity", per_budget, provenance, run))
+    return out
 
 
 def state(
@@ -561,7 +641,7 @@ def state(
 ) -> dict[str, Any]:
     """State of a full EID at a committed revision: present, removed, absent or unknown."""
     def run(payload: dict[str, Any]) -> dict[str, Any]:
-        with CommittedRepo(repo_path) as repository:
+        with CommittedRepo(repo_path, fast_objects=True) as repository:
             with query.open_index(repository, scope, generation) as session:
                 selected = _metadata(payload, session, repository, at)
                 result = session.state_at(eid, selected)
@@ -583,7 +663,7 @@ def entities(
         query.IndexSession._limit(limit)
         fields = _decode_cursor(cursor, scope, ("entities_in",), generation)
         pinned_gen = generation if fields is None else fields["generation"]
-        with CommittedRepo(repo_path) as repository:
+        with CommittedRepo(repo_path, fast_objects=True) as repository:
             target_at: Any = at
             if fields is not None:
                 if target_at is None:
@@ -607,7 +687,7 @@ def catalog(
 ) -> dict[str, Any]:
     """Return SQL-backed file summaries (and inline entities for small repos) at a revision."""
     try:
-        with CommittedRepo(repo_path) as repository:
+        with CommittedRepo(repo_path, fast_objects=True) as repository:
             with query.open_index(repository, scope, generation) as session:
                 selected = repository.resolve(at) if isinstance(at, str) else (session.tip if at is None else at)
                 result = session.catalog(selected, include_entities_up_to=include_entities_up_to)
@@ -634,7 +714,7 @@ def file_entities(
 ) -> dict[str, Any]:
     """Return named entities in one repository-relative file at a pinned revision."""
     try:
-        with CommittedRepo(repo_path) as repository:
+        with CommittedRepo(repo_path, fast_objects=True) as repository:
             with query.open_index(repository, scope, generation) as session:
                 selected = repository.resolve(at) if isinstance(at, str) else (session.tip if at is None else at)
                 result = session.file_entities(path.encode("utf-8"), selected, limit=limit)
@@ -661,7 +741,7 @@ def search_entities(
 ) -> dict[str, Any]:
     """Search named entities across active indexed files at a pinned revision via SQL."""
     try:
-        with CommittedRepo(repo_path) as repository:
+        with CommittedRepo(repo_path, fast_objects=True) as repository:
             with query.open_index(repository, scope, generation) as session:
                 selected = repository.resolve(at) if isinstance(at, str) else (session.tip if at is None else at)
                 result = session.search_entities(query_text, selected, limit=limit)
@@ -700,7 +780,7 @@ def source(
         elif not isinstance(occurrence, str):
             raise QueryError("invalid_source", "Expected an occurrence dict or occ1_ identifier")
 
-        with CommittedRepo(repo_path) as repository:
+        with CommittedRepo(repo_path, fast_objects=True) as repository:
             with query.open_index(repository, scope, pinned_gen) as session:
                 selected = _metadata(payload, session, repository, target_at)
                 if isinstance(occurrence, str):
@@ -728,7 +808,7 @@ def source(
 
 def history(
     repo_path: str, *, entity: str | None = None, base: str | None = None,
-    head: str | None = None, indexed: bool = False, scope: str | None = None,
+    head: str | None = None, indexed: bool = True, scope: str | None = None,
     generation: str | None = None, at: str | None = None, order: str | None = None,
     limit: int = 20, cursor: str | None = None, brief: bool = False,
     budget: int = DEFAULT_BUDGET, provenance: bool = False,
@@ -781,7 +861,7 @@ def history(
                 raise QueryError("invalid_options", "Range history uses chronological order and rejects at")
             fields = _decode_cursor(cursor, selected_scope, ("events_in",), generation)
             pinned_gen = generation if fields is None else fields["generation"]
-            with CommittedRepo(repo_path) as repository:
+            with CommittedRepo(repo_path, fast_objects=True) as repository:
                 try:
                     assert base is not None and head is not None
                     base_oid = repository.resolve(base)
@@ -804,7 +884,7 @@ def history(
             raise QueryError("invalid_options", "Indexed entity history rejects base/head; use at")
         fields = _decode_cursor(cursor, selected_scope, ("resolve", "history"), generation)
         pinned_gen = generation if fields is None else fields["generation"]
-        with CommittedRepo(repo_path) as repository:
+        with CommittedRepo(repo_path, fast_objects=True) as repository:
             target_at: Any = at
             if fields is not None:
                 if target_at is None:
@@ -857,7 +937,7 @@ def related(
             min_confidence=min_confidence, max_commit_entities=max_commit_entities,
         )
         selected_scope = scope or "default"
-        with CommittedRepo(repo_path) as repository:
+        with CommittedRepo(repo_path, fast_objects=True) as repository:
             with query.open_index(repository, selected_scope, generation) as session:
                 selected = _metadata(payload, session, repository, at)
                 candidates = session.resolve(entity, at=selected, limit=limit)
@@ -902,6 +982,7 @@ def impact(
     min_co_changes: int = coupling.DEFAULT_IMPACT_MIN_CO_CHANGES,
     min_confidence: float = coupling.DEFAULT_IMPACT_MIN_CONFIDENCE,
     max_commit_entities: int = coupling.DEFAULT_MAX_COMMIT_ENTITIES,
+    relax_if_empty: bool = False,
     budget: int = DEFAULT_BUDGET, provenance: bool = False,
 ) -> dict[str, Any]:
     """Historically coupled live entities NOT yet modified in ``base..head`` or worktree."""
@@ -912,7 +993,7 @@ def impact(
         )
         selected_scope = scope or "default"
         repo = Repo(repo_path)
-        with CommittedRepo(repo.root) as repository:
+        with CommittedRepo(repo.root, fast_objects=True) as repository:
             base_rev, head_rev = base, head
             if head_rev is None and base_rev.count("...") == 1:
                 left, right = base_rev.split("...")
@@ -941,12 +1022,43 @@ def impact(
                     base=base_rev, head=head_rev, limit=limit,
                     min_co_changes=min_co_changes, min_confidence=min_confidence,
                     max_commit_entities=max_commit_entities,
+                    relax_if_empty=relax_if_empty,
                 )
                 payload["coverage"].update(full["coverage"])
                 payload["changed_entities"] = full["changed_entities"]
+                if full.get("changed_history"):
+                    payload["changed_history"] = full["changed_history"]
                 payload["analysis"] = full["analysis"]
                 all_items = full["results"]
                 total = full["page"]["total"]
+
+                # In compact mode, trim changed_entities / changed_history preview lists before
+                # failing with budget_too_small so the blast-radius results still fit cleanly.
+                if not provenance:
+                    ce = payload["changed_entities"]
+                    ents = ce.get("entities") or []
+                    ch = payload.get("changed_history") or []
+                    for cap, hcap in ((12, 6), (5, 3), (0, 0)):
+                        probe = {
+                            **payload,
+                            "status": "ok",
+                            "results": all_items[:1] if all_items else [],
+                            "page": {"shown": min(1, len(all_items)), "total": total, "next_cursor": None},
+                            "omitted": {"count": max(0, total - min(1, len(all_items))), "count_known": True},
+                        }
+                        if _json_tokens(compact_payload(probe)) <= budget:
+                            break
+                        if len(ents) > cap:
+                            payload["changed_entities"] = {
+                                **ce,
+                                "entities": ents[:cap],
+                                "entities_truncated": True,
+                            }
+                        if len(ch) > hcap:
+                            if hcap == 0:
+                                payload.pop("changed_history", None)
+                            else:
+                                payload["changed_history"] = ch[:hcap]
 
                 def slice_page(size: int) -> dict[str, Any]:
                     shown = all_items[:size]
@@ -977,7 +1089,7 @@ def hotspots(
     def run(payload: dict[str, Any]) -> dict[str, Any]:
         selected_scope = scope or "default"
         repo = Repo(repo_path)
-        with CommittedRepo(repo.root) as repository:
+        with CommittedRepo(repo.root, fast_objects=True) as repository:
             with query.open_index(repository, selected_scope, generation) as session:
                 selected = _metadata(payload, session, repository, at)
                 full = context_pack.hotspots(
@@ -1031,7 +1143,7 @@ def context(
             raise QueryError("invalid_query", "An entity name, locator, EID prefix, or occ1_ ID is required")
         selected_scope = scope or "default"
         repo = Repo(repo_path)
-        with CommittedRepo(repo.root) as repository:
+        with CommittedRepo(repo.root, fast_objects=True) as repository:
             with query.open_index(repository, selected_scope, generation) as session:
                 selected = _metadata(payload, session, repository, at)
                 # Leave room for envelope overhead when fitting inner pack to budget.
@@ -1054,6 +1166,7 @@ def context(
                 )
                 if full["status"] != "unique":
                     # Honest ambiguity / not_found refusal from resolve()
+                    extra = {"file_diagnostic": full["file_diagnostic"]} if "file_diagnostic" in full else {}
                     return _fit_page(
                         payload,
                         lambda size: {
@@ -1068,6 +1181,7 @@ def context(
                                 "count": max(0, full["page"]["total"] - min(size, len(full["results"]))),
                                 "count_known": True,
                             },
+                            **extra,
                         },
                         limit=max(1, len(full["results"])),
                         budget=budget,
@@ -1088,7 +1202,7 @@ def diff(
     repo_path: str, *, base: str = "HEAD^", head: str | None = "HEAD",
     budget: int = DEFAULT_BUDGET, filter: str = "", interface_only: bool = False,
     brief: bool = False, intent: str = "", patch: bool = False,
-    indexed: bool = False, scope: str | None = None, generation: str | None = None,
+    indexed: bool = True, scope: str | None = None, generation: str | None = None,
     surface: Literal["cli", "mcp"] = "cli",
 ) -> dict[str, Any]:
     """Direct structural or indexed net endpoint diff."""
@@ -1099,7 +1213,7 @@ def diff(
     if indexed:
         selected_scope = scope or "default"
         try:
-            with CommittedRepo(repo.root) as repository:
+            with CommittedRepo(repo.root, fast_objects=True) as repository:
                 changeset, coverage = indexed_compare(
                     repository, base, head, scope=selected_scope, generation=generation,
                 )
@@ -1114,7 +1228,10 @@ def diff(
     selected = focus(changeset, filter, interface_only)
     parsed = Intent.parse(intent)
     if patch:
-        patch_result = material_patch(repo, base, head, selected, budget=budget)
+        patch_result = material_patch(
+            repo, base, head, selected, budget=budget,
+            matches=list(changeset) if indexed else None,
+        )
         return {
             "base": base,
             "head": head,
@@ -1179,7 +1296,8 @@ def diff(
         }
 
     answer = compose(repo, base, head, selected, budget=budget, detail=not brief,
-                     intent=parsed, surface=surface)
+                     intent=parsed, surface=surface,
+                     matches=list(changeset) if indexed else None)
     text = answer.text
     if coverage:
         caveat = coverage_warning(coverage)
@@ -1190,7 +1308,7 @@ def diff(
         "head": head,
         "text": text,
         "answer": text,
-        "tokens": answer.tokens,
+        "tokens": count_tokens(text),
         "budget": budget,
         "truncated": answer.truncated,
         "detailed": answer.detailed,
@@ -1242,3 +1360,110 @@ def setup(
         status_only=status_only,
     ).to_dict()
 
+
+def _indexed_drilldown(
+    repo_path: str, base: str, head: str | None, scope: str | None, generation: str | None,
+):
+    repo = Repo(repo_path)
+    with CommittedRepo(repo.root, fast_objects=True) as repository:
+        changeset, coverage = indexed_compare(
+            repository, base, head, scope=scope or "default", generation=generation,
+        )
+    return repo, changeset, coverage
+
+
+def show(
+    repo_path: str, entity: str, *, base: str = "HEAD^", head: str | None = "HEAD",
+    scope: str | None = None, generation: str | None = None,
+) -> dict[str, Any]:
+    """Exact source hunks using the index's endpoint pairing, including moves."""
+    try:
+        repo, changeset, coverage = _indexed_drilldown(repo_path, base, head, scope, generation)
+    except QueryError as error:
+        return {"error": "indexed unavailable", "code": error.code, "detail": str(error)}
+    by_id: dict[str, list[EntityChange]] = {}
+    for change in changeset:
+        for locator in {o.id for o in (change.previous, change.current) if o is not None}:
+            by_id.setdefault(locator, []).append(change)
+    target = normalize_entity_query(entity) or entity
+    try:
+        target = resolve_entity(by_id, target) or target
+    except Ambiguous as error:
+        return {"error": "ambiguous", "entity": entity, "matches": error.matches,
+                "engine": "indexed", "coverage": coverage}
+    selected = by_id.get(target, [])
+    material = [change for change in selected if not change.is_noise]
+    if material:
+        selected = material
+    for occurrences in ([c.previous for c in selected], [c.current for c in selected]):
+        if sum(o is not None and o.id == target for o in occurrences) > 1:
+            return {"error": "ambiguous", "entity": entity, "matches": [target],
+                    "detail": "Multiple indexed occurrences share this locator; inspect the file.",
+                    "engine": "indexed", "coverage": coverage}
+    patch = ""
+    if len(selected) == 2:
+        rems = [c for c in selected if c.previous is not None and c.current is None]
+        adds = [c for c in selected if c.previous is None and c.current is not None]
+        if len(rems) == 1 and len(adds) == 1:
+            prev_e, curr_e = rems[0].previous, adds[0].current
+            paired_kind = (
+                ChangeKind.SIGNATURE_CHANGED
+                if prev_e.signature_hash != curr_e.signature_hash
+                else ChangeKind.BODY_CHANGED
+            )
+            paired = EntityChange(
+                kind=paired_kind,
+                previous=prev_e,
+                current=curr_e,
+            )
+            patch = change_diff(repo, base, head, paired)
+    if not patch:
+        patch = "\n".join(filter(None, (change_diff(repo, base, head, c) for c in selected)))
+    if patch and len(selected) > 1:
+        patch = "[separate indexed transitions; identity continuity is not established]\n" + patch
+    if not patch and target and "::" not in target:
+        raw = repo.raw_diff(base, head, [target])
+        if raw.strip():
+            return {"entity": target, "patch": raw, "tokens": count_tokens(raw),
+                    "engine": "indexed", "coverage": coverage}
+    if not patch:
+        return {
+            "error": f"no indexed change for entity '{entity}'", "entity": entity,
+            "suggestions": suggest_entities(list(by_id), entity),
+            "changed_files": sorted({c.entity.path for c in changeset.material()})[:20],
+            "engine": "indexed", "coverage": coverage,
+        }
+    return {"entity": target, "patch": patch, "tokens": count_tokens(patch),
+            "engine": "indexed", "coverage": coverage}
+
+
+def expand(
+    repo_path: str, entity: str, *, base: str = "HEAD^", head: str | None = "HEAD",
+    scope: str | None = None, generation: str | None = None,
+    budget: int = DEFAULT_BUDGET, intent: str = "",
+) -> dict[str, Any]:
+    """Changed descendants selected from indexed endpoint transitions."""
+    try:
+        _, changeset, coverage = _indexed_drilldown(repo_path, base, head, scope, generation)
+    except QueryError as error:
+        return {"error": "indexed unavailable", "code": error.code, "detail": str(error)}
+    target = normalize_entity_query(entity) or entity
+    matched = expand_matches(changeset, target)
+    if not matched:
+        try:
+            target = resolve_entity([c.entity.id for c in changeset.material()], target) or target
+        except Ambiguous as error:
+            return {"error": "ambiguous", "entity": entity, "matches": error.matches,
+                    "engine": "indexed", "coverage": coverage}
+        matched = expand_matches(changeset, target)
+    lines = expand_lines(changeset, target, budget=budget, intent=Intent.parse(intent)) if matched else []
+    if not lines:
+        return {
+            "error": f"no nested changes under '{entity}'", "entity": entity,
+            "suggestions": suggest_entities([c.entity.id for c in changeset.material()], entity),
+            "changed_files": sorted({c.entity.path for c in changeset.material()})[:20],
+            "engine": "indexed", "coverage": coverage,
+        }
+    return {"entity": target, "lines": lines, "tokens": count_tokens("\n".join(lines)),
+            "engine": "indexed", "coverage": coverage,
+            "next": [{"tool": "gita_show", "entity": c.entity.id} for c in matched[:5]]}

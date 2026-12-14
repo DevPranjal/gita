@@ -46,13 +46,15 @@ All public functions in `gita.api`:
 | Function | Description |
 | --- | --- |
 | `api.index(repo_path, action="status", ...)` | Run `status`, `build`, `verify`, or `gc` on a scope. |
-| `api.diff(repo_path, base="HEAD", head=None, ...)` | Structural diff (stateless by default, or `indexed=True`). |
+| `api.diff(repo_path, base="HEAD^", head="HEAD", ...)` | Indexed endpoint diff; use `base="HEAD", head=None` for a read-only working-tree overlay. |
+| `api.show(repo_path, entity, ...)` | Exact hunks using indexed endpoint pairings, including cross-file moves. |
+| `api.expand(repo_path, entity, ...)` | Changed children or file contents from indexed transitions. |
 | `api.resolve_id(repo_path, entity, ...)` | Resolve persistent entity IDs (`eid1_` / `oeid1_`). |
 | `api.entity(repo_path, entity, include_source=True, ...)` | Identity, lifecycle state, location, and verified source. |
 | `api.state(repo_path, eid, ...)` | Lifecycle state for one full EID at `--at`. |
 | `api.source(repo_path, occurrence, ...)` | Exact committed source bytes for an occurrence or `occ1_` prefix. |
 | `api.entities(repo_path, path, ...)` | Paginated list of indexed entities in one file. |
-| `api.history(repo_path, entity=None, base=None, head=None, indexed=False, ...)` | Entity lineage or commit-range events. |
+| `api.history(repo_path, entity=None, base=None, head=None, indexed=True, ...)` | Persistent entity lineage or commit-range events. |
 | `api.related(repo_path, entity, ...)` | Historically co-changed entities and tests. |
 | `api.impact(repo_path, base="HEAD", head=None, ...)` | Coupled live entities not yet edited in working tree or range. |
 | `api.hotspots(repo_path, ...)` | Churn, recency, signature instability, and oscillation leaderboard. |
@@ -63,6 +65,8 @@ All public functions in `gita.api`:
 | `api.setup(repo_path, clients=None, scope="project", ...)` | Register, inspect, or remove MCP client configs and auto-index Git hooks. |
 
 All indexed query functions accept `compact: bool = False` (or `provenance: bool = False` via `gita.mcp.tools`) to control whether verbose cryptographic fields are included.
+
+Build with `api.index(..., action="build")` before querying. Missing coverage never silently selects the derived engine. Explicit `indexed=False` on `api.diff` or `api.history` is retained for legacy diagnostics only, not for the indexed benchmark treatment.
 
 ## Low-level parsing and diffing (`gita`)
 

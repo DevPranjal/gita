@@ -111,6 +111,16 @@ def _parser(indexed_errors: bool = False) -> argparse.ArgumentParser:
         sp.add_argument("--budget", type=int, default=argparse.SUPPRESS,
                         help=f"token budget (default: {DEFAULT_BUDGET})")
 
+    def engine(sp, comparison=False):
+        engines = sp.add_mutually_exclusive_group()
+        engines.add_argument("--indexed", action="store_true", default=True,
+                             help="use the committed entity index (default)")
+        engines.add_argument("--derived", action="store_false", dest="indexed",
+                             help="explicit legacy comparison for diagnostics; does not use the index")
+        if comparison:
+            sp.add_argument("--scope", default=None, help="named index scope (default: default)")
+            sp.add_argument("--generation", default=None, help="pin one published index generation")
+
     def indexed_query(sp):
         sp.add_argument("--scope", default=None)
         sp.add_argument("--at", default=None, metavar="COMMITISH")
@@ -252,27 +262,19 @@ def _parser(indexed_errors: bool = False) -> argparse.ArgumentParser:
                       help="summary only, without the code")
     diff.add_argument("--patch", action="store_true",
                       help="unified diff with noise removed")
-    # The indexed engine decides identity once, strictly, at build time rather
-    # than re-guessing it from similarity on every call. It reads a published
-    # generation and never builds on demand, so this is opt-in: it needs
-    # `gita index` first and cannot see uncommitted work.
-    diff.add_argument("--indexed", action="store_true",
-                      help="compare using the committed entity index instead of "
-                           "re-deriving entities (requires gita index)")
-    diff.add_argument("--scope", default=None,
-                      help="named index scope for --indexed (default: default)")
-    diff.add_argument("--generation", default=None,
-                      help="pin --indexed to one published generation")
+    engine(diff, comparison=True)
 
     show = sub.add_parser("show", aliases=["shloka"], parents=[common],
                           help="exact hunks for one entity")
     show.add_argument("entity")
     revisions(show)
+    engine(show, comparison=True)
 
     exp = sub.add_parser("expand", aliases=["vistaar"], parents=[common],
                          help="drill into a rolled-up entity")
     exp.add_argument("entity")
     revisions(exp)
+    engine(exp, comparison=True)
     budget(exp)
     exp.add_argument("--intent", default="", metavar="TEXT",
                      help="what you are trying to do; ranks matching entities first")
@@ -293,8 +295,7 @@ def _parser(indexed_errors: bool = False) -> argparse.ArgumentParser:
     hist.add_argument("--limit", type=int, default=20)
     hist.add_argument("--brief", "--stat", "--oneline", action="store_true",
                       help="history summaries only, without code patches")
-    hist.add_argument("--indexed", action="store_true",
-                      help="query the published committed entity index")
+    engine(hist)
     indexed_query(hist)
     hist.add_argument("--order", choices=("newest", "oldest"), default=None)
     budget(hist)
@@ -606,14 +607,13 @@ def _indexed_changeset(repo, args):
     except QueryError as error:
         if error.code == "not_built":
             return None, None, (f"gita: no index for scope '{scope}'.\n"
-                                f"run `gita index --scope {scope}` first, or drop "
-                                "--indexed to use the re-derived comparison")
+                                f"run `gita index --scope {scope}` first")
         if error.code == "outside_scope":
             target = f"{args.base}..{args.head}" if args.head else args.base
             return None, None, (f"gita: {target} is not on the "
                                 f"first-parent history recorded for scope "
                                 f"'{scope}'.\nre-run `gita index --scope {scope}` "
-                                "to extend it, or drop --indexed")
+                                "to extend it")
         return None, None, f"gita: indexed compare unavailable ({error.code}): {error}"
     except GitObjectError as error:
         return None, None, f"gita: {error}"
@@ -621,7 +621,7 @@ def _indexed_changeset(repo, args):
 
 def _cmd_diff(out, repo, args, colour) -> int:
     coverage = None
-    if getattr(args, "indexed", False):
+    if getattr(args, "indexed", True):
         changeset, coverage, problem = _indexed_changeset(repo, args)
         if problem:
             _emit(out, {"error": "indexed unavailable", "detail": problem},
@@ -633,7 +633,10 @@ def _cmd_diff(out, repo, args, colour) -> int:
     intent = Intent.parse(getattr(args, "intent", ""))
 
     if args.patch:
-        result = material_patch(repo, args.base, args.head, selected, budget=args.budget)
+        result = material_patch(
+            repo, args.base, args.head, selected, budget=args.budget,
+            matches=list(changeset) if args.indexed else None,
+        )
         material = selected.material()
         payload = {
             "patch": result.patch, "tokens": result.tokens,
@@ -642,6 +645,8 @@ def _cmd_diff(out, repo, args, colour) -> int:
             "detailed": result.detailed, "omitted": result.omitted,
             "omitted_count": len(result.omitted),
             "changes": [render.change_payload(c) for c in material],
+            "engine": "indexed" if args.indexed else "derived",
+            "coverage": coverage,
         }
         if result.status == "nothing_fits":
             payload["error"] = "budget too small"
@@ -667,7 +672,8 @@ def _cmd_diff(out, repo, args, colour) -> int:
     # One call should answer the question: a follow-up costs a whole turn of
     # re-sent context, which dwarfs anything saved by withholding detail.
     result = compose(repo, args.base, args.head, selected,
-                     budget=args.budget, detail=not args.brief, intent=intent)
+                     budget=args.budget, detail=not args.brief, intent=intent,
+                     matches=list(changeset) if args.indexed else None)
 
     # Silence that exits zero is the worst answer available: an agent cannot tell
     # "nothing changed" from "your budget bought nothing".
@@ -738,6 +744,8 @@ def _fallback_entity(changeset, entity: str, out, as_json: bool):
 
 
 def _cmd_show(out, repo, args, colour) -> int:
+    if args.indexed:
+        return _cmd_indexed_navigation(out, repo, args, colour, "show")
     patch = entity_diff(repo, args.base, args.head, args.entity)
     entity = args.entity
 
@@ -788,6 +796,8 @@ def _absent_entity_message(repo, changeset, entity: str, base, head) -> str:
 
 
 def _cmd_expand(out, repo, args, colour) -> int:
+    if args.indexed:
+        return _cmd_indexed_navigation(out, repo, args, colour, "expand")
     changeset = diff_revisions(repo, args.base, args.head, collapse_files=False)
     entity = args.entity
     intent = Intent.parse(getattr(args, "intent", ""))
@@ -816,6 +826,36 @@ def _cmd_expand(out, repo, args, colour) -> int:
            "tokens": count_tokens("\n".join(lines))},
           render.render_lines(lines, colour),
           args.as_json)
+    return 0
+
+
+def _cmd_indexed_navigation(out, repo, args, colour, command) -> int:
+    from .. import api
+    from ..index.compare import coverage_warning
+
+    options = dict(base=args.base, head=args.head, scope=args.scope, generation=args.generation)
+    if command == "show":
+        result = api.show(str(repo.root), args.entity, **options)
+    else:
+        result = api.expand(str(repo.root), args.entity, budget=args.budget,
+                            intent=args.intent, **options)
+    if error := result.get("error"):
+        if error == "indexed unavailable":
+            message = f"gita: {result['detail']}\nrun `gita index` for the requested scope first"
+            code = 3
+        elif error == "ambiguous":
+            message, code = f"gita: ambiguous entity '{args.entity}': {', '.join(result['matches'])}", 5
+        else:
+            message = _absent_entity_message(repo, None, args.entity, args.base, args.head)
+            code = 4
+        _emit(out, result, message, args.as_json)
+        return code
+    text = (render.render_patch(result["patch"], colour) if command == "show"
+            else render.render_lines(result["lines"], colour))
+    caveat = coverage_warning(result["coverage"])
+    if caveat:
+        text = f"{text}\n\n{caveat}"
+    _emit(out, result, text, args.as_json)
     return 0
 
 

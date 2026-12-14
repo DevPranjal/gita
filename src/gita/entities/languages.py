@@ -161,6 +161,51 @@ SPECS: tuple[LanguageSpec, ...] = (
         comment_nodes=frozenset({"line_comment", "block_comment"}),
         body_fields=("body", "declaration_list"),
     ),
+    LanguageSpec(
+        name="java",
+        extensions=(".java",),
+        kinds={
+            "class_declaration": EntityKind.CLASS,
+            "record_declaration": EntityKind.CLASS,
+            "interface_declaration": EntityKind.INTERFACE,
+            "annotation_type_declaration": EntityKind.INTERFACE,
+            "enum_declaration": EntityKind.ENUM,
+            "method_declaration": EntityKind.METHOD,
+            "constructor_declaration": EntityKind.METHOD,
+            "compact_constructor_declaration": EntityKind.METHOD,
+            "annotation_type_element_declaration": EntityKind.METHOD,
+        },
+        comment_nodes=frozenset({"line_comment", "block_comment"}),
+        body_fields=("body", "value"),
+    ),
+    LanguageSpec(
+        name="c",
+        extensions=(".c",),
+        kinds={
+            "struct_specifier": EntityKind.STRUCT,
+            "union_specifier": EntityKind.STRUCT,
+            "enum_specifier": EntityKind.ENUM,
+            "function_definition": EntityKind.FUNCTION,
+            "type_definition": EntityKind.TYPE,
+            "preproc_function_def": EntityKind.FUNCTION,
+        },
+        comment_nodes=frozenset({"comment"}),
+        body_fields=("body", "value"),
+    ),
+    LanguageSpec(
+        name="php",
+        extensions=(".php",),
+        kinds={
+            "namespace_definition": EntityKind.NAMESPACE,
+            "class_declaration": EntityKind.CLASS,
+            "interface_declaration": EntityKind.INTERFACE,
+            "trait_declaration": EntityKind.TRAIT,
+            "enum_declaration": EntityKind.ENUM,
+            "method_declaration": EntityKind.METHOD,
+            "function_definition": EntityKind.FUNCTION,
+        },
+        comment_nodes=frozenset({"comment"}),
+    ),
 )
 
 # Docs and config are not code, but they are most of what changes in a repo and

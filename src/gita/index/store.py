@@ -14,7 +14,8 @@ from uuid import uuid4
 
 from .model import (
     CanonicalValue, ChangeEvent, EntityOccurrence, IdentityContext, LineageLink,
-    LineageSeed, LinkStatus, _digest, _named_pairs, _oids, _path, _require, _text, _tuple,
+    LineageSeed, LinkStatus, _GENESIS_REASONS, _MATERIAL_FLAGS, _OBSERVED_REASONS,
+    _digest, _named_pairs, _oids, _path, _require, _text, _tuple,
     EntityDefinition, EntityVersion, GitOid, IndexContractError, ParseResult,
     ParseStatus, SourceSpan, _identifier, canonical_encode, compress_payload, content_id,
     content_id_from_payload, decode_stored_fields, decompress_payload,
@@ -30,6 +31,7 @@ SCHEMA_VERSION = 4
 _APPLICATION_ID = 0x47495441
 _METADATA = {"schema_version": "4", "cache_format": "generation-cache-v4"}
 _ENTITY_VERSION_ID_PROP = EntityVersion.id
+_TX_CACHE_LIMIT = 524288
 _PERFORMANCE_INDEXES = {
     "parse_result_metadata": "CREATE INDEX parse_result_metadata ON parse_result "
     "(id, path, blob_format, blob_digest, parse_fp, status, byte_length, language)",
@@ -256,10 +258,14 @@ class IndexStore:
         self._gc_authorized = False
         self._context_cache: dict[str, IdentityContext] = {}
         self._parents_cache: dict[tuple[str, bytes], tuple[GitOid, ...]] = {}
+        self._commit_cache: dict[tuple[str, bytes], sqlite3.Row] = {}
         self._verified_versions: set[str] = set()
         self._member_cache: dict[tuple[str, int], sqlite3.Row] = {}
         self._staging_cache: dict[str, dict[str, Any]] = {}
         self._tx_events: dict[str, ChangeEvent] = {}
+        self._recent_defs: dict[str, tuple[str, bytes, GitOid, bytes]] = {}
+        self._recent_occs: dict[str, tuple[GitOid, str]] = {}
+        self._verified_bindings: set[tuple[str, str, str]] = set()
         self._parse_metadata_hint = (
             " INDEXED BY parse_result_metadata" if self.connection.execute(
                 "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'parse_result_metadata'",
@@ -474,10 +480,14 @@ class IndexStore:
     def _clear_tx_caches(self) -> None:
         self._context_cache.clear()
         self._parents_cache.clear()
+        self._commit_cache.clear()
         self._verified_versions.clear()
         self._member_cache.clear()
         self._staging_cache.clear()
         self._tx_events.clear()
+        self._recent_defs.clear()
+        self._recent_occs.clear()
+        self._verified_bindings.clear()
 
     def close(self) -> None:
         with _storage_errors(self.path):
@@ -567,6 +577,46 @@ class IndexStore:
                     self._verified_versions.add(identifier)
         return identifier
 
+    def _put_versions_encoded(
+        self, supplied: dict[str, tuple[EntityVersion, bytes, bytes]],
+    ) -> None:
+        if not supplied:
+            return
+        if len(supplied) == 1:
+            identifier, (version, vpayload, vmeta) = next(iter(supplied.items()))
+            self._put_version_encoded(version, identifier, vpayload, vmeta)
+            return
+        with _storage_errors(self.path):
+            ids = list(supplied)
+            existing: dict[str, bytes] = {}
+            for start in range(0, len(ids), 500):
+                chunk = ids[start:start + 500]
+                placeholders = ",".join("?" * len(chunk))
+                for row in self.connection.execute(
+                    f"SELECT id, canonical_payload FROM version WHERE id IN ({placeholders})", chunk,
+                ):
+                    existing[row[0]] = row[1]
+            new_rows: list[tuple[str, bytes, bytes, str, bytes]] = []
+            for identifier, (version, vpayload, vmeta) in supplied.items():
+                stored = existing.get(identifier)
+                if stored is not None:
+                    _check_stored_payload(stored, vpayload)
+                    if identifier not in self._verified_versions:
+                        self.get_version(identifier)
+                        if self._scope_active:
+                            self._verified_versions.add(identifier)
+                else:
+                    new_rows.append((
+                        identifier, compress_payload(vpayload),
+                        version.parse_fingerprint, version.kind, vmeta,
+                    ))
+            if new_rows:
+                self.connection.executemany(
+                    "INSERT INTO version VALUES (?, ?, ?, ?, ?)", new_rows,
+                )
+                if self._scope_active:
+                    self._verified_versions.update(row[0] for row in new_rows)
+
     def put_version(self, version: EntityVersion) -> str:
         self._require_writer()
         if type(version) is not EntityVersion:
@@ -609,6 +659,28 @@ class IndexStore:
         for definition in result.definitions:
             _sqlite_bounds(*definition.span.fields())
         parse_id = result.id
+        if not versions and not result.definitions:
+            with self._write_single():
+                row = self.connection.execute(
+                    "SELECT id FROM parse_result WHERE id = ?", (parse_id,),
+                ).fetchone()
+                if row is not None:
+                    existing = self.get_parse(parse_id)
+                    assert existing is not None
+                    if existing.fields() != result.fields():
+                        require_same_payload(
+                            canonical_encode("par1", existing.fields()),
+                            canonical_encode("par1", result.fields()),
+                        )
+                    return parse_id
+                self.connection.execute(
+                    "INSERT INTO parse_result VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (parse_id, result.parse_fingerprint,
+                     result.blob.object_format, result.blob.digest, result.path,
+                     result.status.value, result.byte_length, result.language,
+                     _dump(result.diagnostics)),
+                )
+            return parse_id
         with self._bundle():
             fast_ver_id = EntityVersion.id is _ENTITY_VERSION_ID_PROP
             supplied: dict[str, tuple[EntityVersion, bytes, bytes]] = {}
@@ -649,8 +721,7 @@ class IndexStore:
                     if previous is not None:
                         require_same_payload(canonical_encode("ver1", previous.fields()), vpayload)
                 return parse_id
-            for identifier, (version, vpayload, vmeta) in supplied.items():
-                self._put_version_encoded(version, identifier, vpayload, vmeta)
+            self._put_versions_encoded(supplied)
             self.connection.execute(
                 "INSERT INTO parse_result VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (parse_id, result.parse_fingerprint,
@@ -668,6 +739,12 @@ class IndexStore:
                     for ordinal, definition_id, definition in ordered
                 ),
             )
+            if self._scope_active:
+                if len(self._recent_defs) + len(ordered) > _TX_CACHE_LIMIT:
+                    self._recent_defs.clear()
+                meta = (result.status.value, result.path, result.blob, result.parse_fingerprint)
+                for _, definition_id, _ in ordered:
+                    self._recent_defs[definition_id] = meta
         return parse_id
 
     def get_parse(self, identifier: str) -> ParseResult | None:
@@ -744,6 +821,16 @@ class IndexStore:
             except sqlite3.IntegrityError as error:
                 raise IndexContractError("invalid_record", str(error)) from error
 
+    @contextmanager
+    def _write_single(self) -> Iterator[None]:
+        """Guarded single-statement write inside an active transaction without SAVEPOINT overhead."""
+        self._require_writer()
+        with _storage_errors(self.path):
+            try:
+                yield
+            except sqlite3.IntegrityError as error:
+                raise IndexContractError("invalid_record", str(error)) from error
+
     def _required(self, table: str, identifier: str) -> sqlite3.Row:
         _text(identifier)
         row = self.connection.execute(f"SELECT * FROM {table} WHERE id = ?", (identifier,)).fetchone()
@@ -754,11 +841,20 @@ class IndexStore:
     def _commit(self, oid: GitOid) -> sqlite3.Row:
         _oids(oid)
         oid.__post_init__()
+        key = oid.fields()
+        if self._scope_active:
+            cached = self._commit_cache.get(key)
+            if cached is not None:
+                return cached
         row = self.connection.execute(
-            "SELECT * FROM commit_object WHERE object_format = ? AND digest = ?", oid.fields(),
+            "SELECT * FROM commit_object WHERE object_format = ? AND digest = ?", key,
         ).fetchone()
         _require(row is not None, "commit must be stored before its references")
         assert row is not None
+        if self._scope_active:
+            if len(self._commit_cache) >= 4096:
+                self._commit_cache.clear()
+            self._commit_cache[key] = row
         return row
 
     def _parents(self, oid: GitOid) -> tuple[GitOid, ...]:
@@ -1039,7 +1135,7 @@ class IndexStore:
         return row
 
     def put_occurrence(self, occurrence: EntityOccurrence) -> str:
-        with self._write_bundle():
+        with self._write_single():
             _require(type(occurrence) is EntityOccurrence, "expected EntityOccurrence")
             occurrence.__post_init__()
             occ_id = occurrence.id
@@ -1060,21 +1156,42 @@ class IndexStore:
                         canonical_encode("occ1", stored.fields()),
                         canonical_encode("occ1", occurrence.fields()),
                     )
+                if self._scope_active:
+                    if len(self._recent_occs) >= _TX_CACHE_LIMIT:
+                        self._recent_occs.clear()
+                    self._recent_occs[occ_id] = (occurrence.commit, occurrence.definition_id)
                 return occ_id
             self._commit(occurrence.commit)
-            definition = self._definition(occurrence.definition_id)
-            _require(definition["status"] == "complete" and definition["path"] == occurrence.path
-                     and self._row_oid(definition, "blob") == occurrence.blob
+            cached_def = self._recent_defs.get(occurrence.definition_id) if self._scope_active else None
+            if cached_def is not None:
+                def_status, def_path, def_blob, _ = cached_def
+            else:
+                definition = self._definition(occurrence.definition_id)
+                def_status = definition["status"]
+                def_path = definition["path"]
+                def_blob = self._row_oid(definition, "blob")
+                if self._scope_active and def_blob is not None:
+                    if len(self._recent_defs) >= _TX_CACHE_LIMIT:
+                        self._recent_defs.clear()
+                    self._recent_defs[occurrence.definition_id] = (
+                        def_status, def_path, def_blob, definition["parse_fp"],
+                    )
+            _require(def_status == "complete" and def_path == occurrence.path
+                     and def_blob == occurrence.blob
                      and occurrence.object_type == "blob" and occurrence.mode in (0o100644, 0o100755),
                      "occurrence must identify its exact regular parsed blob entry")
             self.connection.execute("INSERT INTO occurrence VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                                     (occ_id, *occurrence.commit.fields(),
                                      occurrence.path, *occurrence.blob.fields(), occurrence.object_type,
                                      occurrence.mode, occurrence.definition_id))
+            if self._scope_active:
+                if len(self._recent_occs) >= _TX_CACHE_LIMIT:
+                    self._recent_occs.clear()
+                self._recent_occs[occ_id] = (occurrence.commit, occurrence.definition_id)
             return occ_id
 
     def put_lineage(self, seed: LineageSeed) -> str:
-        with self._write_bundle():
+        with self._write_single():
             _require(type(seed) is LineageSeed, "expected LineageSeed")
             seed.__post_init__()
             seed_id = seed.id
@@ -1097,10 +1214,21 @@ class IndexStore:
                     )
                 return seed_id
             context = self._context(seed.context_id)
-            occurrence = self._required("occurrence", seed.occurrence_id)
-            definition = self._definition(occurrence["definition_id"])
-            _require(self._row_oid(occurrence, "commit") == seed.commit
-                     and definition["parse_fp"] == context.parse_fingerprint,
+            cached_occ = self._recent_occs.get(seed.occurrence_id) if self._scope_active else None
+            if cached_occ is not None:
+                occ_commit, def_id = cached_occ
+            else:
+                occurrence = self._required("occurrence", seed.occurrence_id)
+                occ_commit = self._row_oid(occurrence, "commit")
+                def_id = occurrence["definition_id"]
+            cached_def = self._recent_defs.get(def_id) if self._scope_active else None
+            if cached_def is not None:
+                def_parse_fp = cached_def[3]
+            else:
+                definition = self._definition(def_id)
+                def_parse_fp = definition["parse_fp"]
+            _require(occ_commit == seed.commit
+                     and def_parse_fp == context.parse_fingerprint,
                      "seed commit or parse interpretation disagrees with occurrence")
             if seed.reason == "root":
                 _require(context.boundary == "root" and seed.commit == context.anchor,
@@ -1174,6 +1302,11 @@ class IndexStore:
             self.connection.execute("INSERT INTO binding_set VALUES (?, ?)", (identifier, parse_id))
             self.connection.executemany("INSERT INTO binding VALUES (?, ?, ?)",
                                         ((identifier, definition_id, eid) for definition_id, eid in pairs))
+            if self._scope_active and len(contexts) == 1:
+                ctx_only = next(iter(contexts))
+                if len(self._verified_bindings) >= _TX_CACHE_LIMIT:
+                    self._verified_bindings.clear()
+                self._verified_bindings.add((identifier, parse_id, ctx_only))
             return identifier
 
     def _validate_file_payload(
@@ -1206,28 +1339,29 @@ class IndexStore:
         if status == "present":
             _require(blob is not None and parse_id is not None and binding_set is not None,
                      "present file requires blob, complete parse and bindings")
-            result = self._parse_metadata(parse_id)
-            bindings = self._required("binding_set", binding_set)
-            _require(result["status"] == "complete" and bindings["parse_id"] == parse_id,
-                     "present binding set must belong to its complete parse")
-            mismatch = self.connection.execute(
-                "SELECT 1 FROM binding JOIN lineage ON lineage.id = binding.eid "
-                "JOIN definition ON definition.id = binding.definition_id "
-                "WHERE binding_set_id = ? AND (lineage.context_id != ? OR definition.parse_id != ?) LIMIT 1",
-                (binding_set, context_id, parse_id),
-            ).fetchone()
-            count = self.connection.execute(
-                "SELECT (SELECT count(*) FROM binding WHERE binding_set_id = ?) = "
-                "(SELECT count(*) FROM definition WHERE parse_id = ?)", (binding_set, parse_id),
-            ).fetchone()[0]
-            _require(mismatch is None and bool(count), "file bindings have wrong context or incomplete definitions")
+            if not (self._scope_active and (binding_set, parse_id, context_id) in self._verified_bindings):
+                result = self._parse_metadata(parse_id)
+                bindings = self._required("binding_set", binding_set)
+                _require(result["status"] == "complete" and bindings["parse_id"] == parse_id,
+                         "present binding set must belong to its complete parse")
+                mismatch = self.connection.execute(
+                    "SELECT 1 FROM binding JOIN lineage ON lineage.id = binding.eid "
+                    "JOIN definition ON definition.id = binding.definition_id "
+                    "WHERE binding_set_id = ? AND (lineage.context_id != ? OR definition.parse_id != ?) LIMIT 1",
+                    (binding_set, context_id, parse_id),
+                ).fetchone()
+                count = self.connection.execute(
+                    "SELECT (SELECT count(*) FROM binding WHERE binding_set_id = ?) = "
+                    "(SELECT count(*) FROM definition WHERE parse_id = ?)", (binding_set, parse_id),
+                ).fetchone()[0]
+                _require(mismatch is None and bool(count), "file bindings have wrong context or incomplete definitions")
 
     def put_file_state(
         self, generation: str, path: bytes, from_seq: int, to_seq: int | None, status: str,
         blob: GitOid | None, object_type: str | None, mode: int | None,
         parse_id: str | None, binding_set: str | None,
     ) -> int:
-        with self._write_bundle():
+        with self._write_single():
             record = self._staging(generation)
             self._member(generation, from_seq)
             if to_seq is not None:
@@ -1280,7 +1414,7 @@ class IndexStore:
                 )
 
     def set_frontier(self, generation: str, path: bytes, state: int) -> None:
-        with self._write_bundle():
+        with self._write_single():
             self._staging(generation)
             _path(path)
             _sqlite_bounds(state)
@@ -1337,7 +1471,7 @@ class IndexStore:
                      "accepted link cannot change language")
 
     def put_link(self, link: LineageLink) -> str:
-        with self._write_bundle():
+        with self._write_single():
             _require(type(link) is LineageLink, "expected LineageLink")
             link.__post_init__()
             link_id = link.id
@@ -1411,6 +1545,43 @@ class IndexStore:
         assert row is not None
         return row[0]
 
+    def _bound_occurrences_batch(
+        self, generation: str, sequence: int, endpoints: list[tuple[str, str]],
+    ) -> None:
+        member = self._member(generation, sequence)
+        context = self._context(self.generation(generation)["context_id"])
+        commit = self._row_oid(member, "commit")
+        assert commit is not None
+        expected = set(endpoints)
+        items = sorted(expected)
+        found: set[tuple[str, str]] = set()
+        for start in range(0, len(items), 400):
+            chunk = items[start:start + 400]
+            values = ",".join("(?, ?)" for _ in chunk)
+            for row in self.connection.execute(
+                f"WITH wanted(id, eid) AS (VALUES {values}) "
+                "SELECT wanted.id, wanted.eid FROM wanted "
+                "CROSS JOIN occurrence o ON o.id = wanted.id "
+                "CROSS JOIN file_state fs ON fs.path = o.path "
+                "JOIN generation_ancestor ga ON ga.generation_id = ? AND ga.ancestor_id = fs.generation_id "
+                "JOIN binding b ON b.binding_set_id = fs.binding_set_id "
+                "AND b.definition_id = o.definition_id AND b.eid = wanted.eid "
+                "JOIN parse_result p ON p.id = fs.parse_id "
+                "WHERE o.commit_format = ? AND o.commit_digest = ? AND p.parse_fp = ? "
+                "AND fs.from_seq <= ? AND fs.status = 'present' "
+                "AND fs.blob_format = o.blob_format AND fs.blob_digest = o.blob_digest "
+                "AND fs.object_type = o.object_type AND fs.mode = o.mode "
+                "AND ((fs.to_seq IS NOT NULL AND fs.to_seq > ?) "
+                "OR (fs.to_seq IS NULL AND NOT EXISTS ("
+                "SELECT 1 FROM file_state_close fc "
+                "JOIN generation_ancestor ga2 ON ga2.generation_id = ? AND ga2.ancestor_id = fc.generation_id "
+                "WHERE fc.file_state_id = fs.id AND fc.to_seq <= ?)))",
+                (*[value for pair in chunk for value in pair], generation, *commit.fields(),
+                 context.parse_fingerprint, sequence, sequence, generation, sequence),
+            ):
+                found.add((row[0], row[1]))
+        _require(found == expected, "occurrence is not bound at the selected generation state")
+
     def _link_sequence(self, generation: str, link: LineageLink) -> int:
         record = self.generation(generation)
         _require(record["context_id"] == link.context_id, "link belongs to another context")
@@ -1467,7 +1638,7 @@ class IndexStore:
                      "event decision must be the matching accepted edge and endpoints")
 
     def put_event(self, event: ChangeEvent) -> str:
-        with self._write_bundle():
+        with self._write_single():
             _require(type(event) is ChangeEvent, "expected ChangeEvent")
             event.__post_init__()
             event_id = event.id
@@ -1538,7 +1709,7 @@ class IndexStore:
             self._bound_occurrence(generation, sequence, event.destination, event.eid)
 
     def attach_event(self, generation: str, sequence: int, event_id: str) -> None:
-        with self._write_bundle():
+        with self._write_single():
             record = self._staging(generation)
             cached = self._tx_events.get(event_id)
             if cached is not None:
@@ -1564,8 +1735,8 @@ class IndexStore:
         self._bound_occurrence(generation, sequence - 1, occurrence_id, eid)
         present = self.connection.execute(
             "SELECT 1 FROM binding b "
-            "JOIN file_state fs ON fs.binding_set_id = b.binding_set_id "
-            "JOIN generation_ancestor ga ON ga.generation_id = ? AND ga.ancestor_id = fs.generation_id "
+            "CROSS JOIN file_state fs ON fs.binding_set_id = b.binding_set_id "
+            "CROSS JOIN generation_ancestor ga ON ga.generation_id = ? AND ga.ancestor_id = fs.generation_id "
             "WHERE b.eid = ? AND ((fs.to_seq IS NOT NULL AND fs.to_seq > ?) "
             "OR (fs.to_seq IS NULL AND NOT EXISTS ("
             "SELECT 1 FROM file_state_close fc "
@@ -1578,7 +1749,7 @@ class IndexStore:
     def put_departure(
         self, generation: str, sequence: int, eid: str, occurrence_id: str, status: str, reason: str,
     ) -> None:
-        with self._write_bundle():
+        with self._write_single():
             self._staging(generation)
             self._validate_departure(generation, sequence, eid, occurrence_id, status, reason)
             row = self.connection.execute(
@@ -1594,7 +1765,7 @@ class IndexStore:
     def put_coverage(
         self, generation: str, sequence: int, path: bytes | None, category: str, reason: str, omitted: int | None,
     ) -> None:
-        with self._write_bundle():
+        with self._write_single():
             self._staging(generation)
             self._member(generation, sequence)
             if path is not None:
@@ -1614,6 +1785,656 @@ class IndexStore:
                 "INSERT INTO coverage (generation_id, sequence, path, category, reason, omitted, count_known) "
                 "VALUES (?, ?, ?, ?, ?, ?, ?)", (generation, sequence, path, category, reason, omitted, int(omitted is not None)),
             )
+
+    def put_anchor_batch(
+        self,
+        generation: str,
+        files: list[tuple[
+            bytes, str, GitOid | None, str | None, int | None,
+            str | None, str, int | None, tuple[str, bytes | None] | None,
+        ]],
+    ) -> dict[bytes, tuple[str | None, int]]:
+        """Batch-write seq=0 occurrences, lineages, bindings, file states, frontier, coverage, and birth events."""
+        with self._write_bundle():
+            record = self._staging(generation)
+            _require(record["predecessor"] is None, "anchor batch requires a root generation")
+            member = self._member(generation, 0)
+            commit = self._row_oid(member, "commit")
+            assert commit is not None
+            context = self._context(record["context_id"])
+            _require(commit == context.anchor, "anchor batch commit must match context anchor")
+            self._commit(commit)
+            parents = self._parents(commit)
+            _require(not parents or context.boundary != "root",
+                     "parentless event must observe the context anchor without a source")
+            _require(
+                self.connection.execute(
+                    "SELECT 1 FROM file_state WHERE generation_id = ? LIMIT 1", (generation,),
+                ).fetchone() is None,
+                "anchor batch requires empty file_state",
+            )
+            _require(
+                self.connection.execute(
+                    "SELECT 1 FROM coverage WHERE generation_id = ? AND sequence = 0 AND category = 'extraction' LIMIT 1",
+                    (generation,),
+                ).fetchone() is None,
+                "anchor batch requires empty extraction coverage",
+            )
+            seen_paths: set[bytes] = set()
+            parse_ids: list[str] = []
+            present_parse_ids: list[str] = []
+            validated_seeds: set[tuple[str, bytes | None]] = set()
+            for path, status, blob, object_type, mode, parse_id, cov_reason, omitted, seed_spec in files:
+                _path(path)
+                _require(path not in seen_paths, "overlapping file intervals")
+                seen_paths.add(path)
+                _text(status)
+                _require(status in ("present", "unknown", "removed"), "unknown file status")
+                _text(cov_reason)
+                if omitted is not None:
+                    _sqlite_bounds(omitted)
+                if blob is None:
+                    _require(object_type is None and mode is None and parse_id is None,
+                             "missing blob cannot carry entry or parse metadata")
+                else:
+                    _oids(blob, context.anchor)
+                    blob.__post_init__()
+                    _sqlite_bounds(mode)
+                    _require((object_type, mode) in (("blob", 0o100644), ("blob", 0o100755),
+                             ("blob", 0o120000), ("commit", 0o160000), ("tree", 0o040000)), "invalid tree entry")
+                if status == "removed":
+                    _require(blob is None and parse_id is None and seed_spec is None, "removed entry must be empty")
+                elif status == "unknown":
+                    _require(seed_spec is None, "unknown population cannot carry bindings")
+                else:
+                    _require(blob is not None and parse_id is not None and seed_spec is not None,
+                             "present file requires blob, complete parse and seed spec")
+                    assert seed_spec is not None
+                    if seed_spec not in validated_seeds:
+                        s_reason, s_digest = seed_spec
+                        _text(s_reason)
+                        if s_reason in _GENESIS_REASONS:
+                            _require(s_digest is None, "genesis seeds cannot carry ignored evidence")
+                            _require(context.boundary == "root", "genesis seeds require a root context")
+                        else:
+                            _require(s_reason in _OBSERVED_REASONS, "invalid observed seed reason")
+                            _digest(s_digest)
+                            if s_reason in ("bounded", "shallow", "missing_parent"):
+                                _require(s_reason == context.boundary, "boundary seed must agree with context")
+                        validated_seeds.add(seed_spec)
+                    present_parse_ids.append(parse_id)
+                if parse_id is not None:
+                    _identifier(parse_id, ("par1",))
+                    parse_ids.append(parse_id)
+
+            parse_meta: dict[str, tuple[bytes, str, bytes, bytes, str]] = {}
+            for start in range(0, len(parse_ids), 500):
+                chunk = parse_ids[start:start + 500]
+                placeholders = ",".join("?" * len(chunk))
+                for row in self.connection.execute(
+                    f"SELECT id, path, blob_format, blob_digest, parse_fp, status "
+                    f"FROM parse_result{self._parse_metadata_hint} WHERE id IN ({placeholders})", chunk,
+                ):
+                    parse_meta[row[0]] = (row[1], row[2], row[3], row[4], row[5])
+
+            defs_by_parse: dict[str, list[str]] = {}
+            for start in range(0, len(present_parse_ids), 500):
+                chunk = present_parse_ids[start:start + 500]
+                placeholders = ",".join("?" * len(chunk))
+                for row in self.connection.execute(
+                    f"SELECT parse_id, id FROM definition WHERE parse_id IN ({placeholders})", chunk,
+                ):
+                    defs_by_parse.setdefault(row[0], []).append(row[1])
+
+            commit_fields = commit.fields()
+            commit_fmt, commit_dig = commit_fields
+            ctx_id = context.id
+            flags_cache = {
+                "eid1": (("added",), _dump(("added",)), int("added" in _MATERIAL_FLAGS)),
+                "oeid1": (("observed",), _dump(("observed",)), int("observed" in _MATERIAL_FLAGS)),
+            }
+
+            occ_map: dict[str, tuple[str, str, bytes, bytes, str, bytes, str, int, str]] = {}
+            lin_map: dict[str, tuple[str, str, str, bytes, str, str, bytes | None]] = {}
+            bs_map: dict[str, tuple[str, tuple[tuple[str, str], ...]]] = {}
+            evt_map: dict[str, tuple[str, str, str, None, None, str, bytes, None, str, str, int, None]] = {}
+            gen_event_rows: list[tuple[str, int, str]] = []
+            fs_rows: list[tuple[Any, ...]] = []
+            cov_rows: list[tuple[Any, ...]] = []
+            path_binding_set: dict[bytes, str | None] = {}
+
+            for path, status, blob, object_type, mode, parse_id, cov_reason, omitted, seed_spec in files:
+                if parse_id is not None:
+                    pm = parse_meta.get(parse_id)
+                    _require(pm is not None, "missing parse_result for file_state")
+                    assert pm is not None
+                    assert blob is not None
+                    _require(
+                        pm[0] == path and pm[1] == blob.object_format and pm[2] == blob.digest
+                        and pm[3] == context.parse_fingerprint
+                        and object_type == "blob" and mode in (0o100644, 0o100755),
+                        "file parse path, blob, interpretation or entry type disagrees",
+                    )
+                    if status == "present":
+                        _require(pm[4] == "complete", "present binding set must belong to its complete parse")
+                binding_set_id: str | None = None
+                if status == "present":
+                    assert blob is not None and parse_id is not None and seed_spec is not None and mode is not None
+                    blob_fields = blob.fields()
+                    blob_fmt, blob_dig = blob_fields
+                    s_reason, s_digest = seed_spec
+                    is_genesis = s_reason in _GENESIS_REASONS
+                    seed_domain = "eid1" if is_genesis else "oeid1"
+                    evt_flags, evt_flags_json, evt_material = flags_cache[seed_domain]
+                    def_ids = defs_by_parse.get(parse_id, ())
+                    members: list[tuple[str, str]] = []
+                    for def_id in def_ids:
+                        occ_id = content_id("occ1", (commit_fields, path, blob_fields, "blob", mode, def_id))
+                        occ_map[occ_id] = (occ_id, commit_fmt, commit_dig, path, blob_fmt, blob_dig, "blob", mode, def_id)
+                        seed_fields: tuple[CanonicalValue, ...] = (
+                            (ctx_id, commit_fields, occ_id, s_reason)
+                            if is_genesis
+                            else (ctx_id, commit_fields, occ_id, s_reason, s_digest)
+                        )
+                        seed_id = content_id(seed_domain, seed_fields)
+                        lin_map[seed_id] = (seed_id, ctx_id, commit_fmt, commit_dig, occ_id, s_reason, s_digest)
+                        members.append((def_id, seed_id))
+                        evt_id = content_id(
+                            "evt1",
+                            (ctx_id, seed_id, None, commit_fields, None, occ_id, evt_flags, None),
+                        )
+                        evt_map[evt_id] = (
+                            evt_id, ctx_id, seed_id, None, None, commit_fmt, commit_dig,
+                            None, occ_id, evt_flags_json, evt_material, None,
+                        )
+                        gen_event_rows.append((generation, 0, evt_id))
+                    pairs = tuple(sorted(members))
+                    binding_set_id = content_id("bnd1", (parse_id, pairs))
+                    bs_map[binding_set_id] = (parse_id, pairs)
+                path_binding_set[path] = binding_set_id
+                blob_cols = (None, None) if blob is None else blob.fields()
+                fs_rows.append((
+                    generation, path, 0, None, status, blob_cols[0], blob_cols[1],
+                    object_type, mode, parse_id, binding_set_id,
+                ))
+                cov_rows.append((
+                    generation, 0, path, "extraction", cov_reason, omitted, int(omitted is not None),
+                ))
+
+            # Insert content-addressed occurrences (checking any existing rows for collision).
+            if occ_map:
+                occ_ids = list(occ_map)
+                existing_occ: set[str] = set()
+                for start in range(0, len(occ_ids), 500):
+                    chunk = occ_ids[start:start + 500]
+                    placeholders = ",".join("?" * len(chunk))
+                    for row in self.connection.execute(
+                        "SELECT id, commit_format, commit_digest, path, blob_format, blob_digest, "
+                        f"object_type, mode, definition_id FROM occurrence WHERE id IN ({placeholders})", chunk,
+                    ):
+                        rid = row[0]
+                        existing_occ.add(rid)
+                        incoming = occ_map[rid]
+                        if tuple(row) != incoming:
+                            stored = EntityOccurrence(
+                                GitOid(row[1], row[2]), row[3], GitOid(row[4], row[5]), row[6], row[7], row[8],
+                            )
+                            inc = EntityOccurrence(
+                                commit, incoming[3], GitOid(incoming[4], incoming[5]),
+                                incoming[6], incoming[7], incoming[8],
+                            )
+                            require_same_payload(
+                                canonical_encode("occ1", stored.fields()),
+                                canonical_encode("occ1", inc.fields()),
+                            )
+                new_occs = [v for k, v in occ_map.items() if k not in existing_occ]
+                if new_occs:
+                    self.connection.executemany(
+                        "INSERT INTO occurrence VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", new_occs,
+                    )
+
+            # Insert content-addressed lineages (checking any existing rows for collision).
+            if lin_map:
+                lin_ids = list(lin_map)
+                existing_lin: set[str] = set()
+                for start in range(0, len(lin_ids), 500):
+                    chunk = lin_ids[start:start + 500]
+                    placeholders = ",".join("?" * len(chunk))
+                    for row in self.connection.execute(
+                        "SELECT id, context_id, commit_format, commit_digest, occurrence_id, reason, "
+                        f"evidence_digest FROM lineage WHERE id IN ({placeholders})", chunk,
+                    ):
+                        rid = row[0]
+                        existing_lin.add(rid)
+                        incoming = lin_map[rid]
+                        if tuple(row) != incoming:
+                            domain = "eid1" if rid.startswith("eid1_") else "oeid1"
+                            stored = LineageSeed(
+                                row[1], GitOid(row[2], row[3]), row[4], row[5], row[6],
+                            )
+                            inc = LineageSeed(
+                                incoming[1], commit, incoming[4], incoming[5], incoming[6],
+                            )
+                            require_same_payload(
+                                canonical_encode(domain, stored.fields()),
+                                canonical_encode(domain, inc.fields()),
+                            )
+                new_lins = [v for k, v in lin_map.items() if k not in existing_lin]
+                if new_lins:
+                    self.connection.executemany(
+                        "INSERT INTO lineage VALUES (?, ?, ?, ?, ?, ?, ?)", new_lins,
+                    )
+
+            # Insert content-addressed binding sets and bindings.
+            if bs_map:
+                bs_ids = list(bs_map)
+                existing_bs: set[str] = set()
+                for start in range(0, len(bs_ids), 500):
+                    chunk = bs_ids[start:start + 500]
+                    placeholders = ",".join("?" * len(chunk))
+                    for row in self.connection.execute(
+                        f"SELECT id, parse_id FROM binding_set WHERE id IN ({placeholders})", chunk,
+                    ):
+                        rid = row[0]
+                        existing_bs.add(rid)
+                        inc_parse_id, inc_pairs = bs_map[rid]
+                        stored_pairs = tuple(
+                            (b[0], b[1]) for b in self.connection.execute(
+                                "SELECT definition_id, eid FROM binding WHERE binding_set_id = ? "
+                                "ORDER BY definition_id, eid", (rid,),
+                            )
+                        )
+                        if row[1] != inc_parse_id or stored_pairs != inc_pairs:
+                            require_same_payload(
+                                canonical_encode("bnd1", (row[1], stored_pairs)),
+                                canonical_encode("bnd1", (inc_parse_id, inc_pairs)),
+                            )
+                new_bs = [(k, v[0]) for k, v in bs_map.items() if k not in existing_bs]
+                if new_bs:
+                    self.connection.executemany("INSERT INTO binding_set VALUES (?, ?)", new_bs)
+                    new_bindings = [
+                        (bs_id, def_id, eid)
+                        for bs_id, (_, pairs) in bs_map.items()
+                        if bs_id not in existing_bs
+                        for def_id, eid in pairs
+                    ]
+                    if new_bindings:
+                        self.connection.executemany("INSERT INTO binding VALUES (?, ?, ?)", new_bindings)
+
+            # Insert file states, frontier, and extraction coverage.
+            if fs_rows:
+                self.connection.executemany(
+                    "INSERT INTO file_state (generation_id, path, from_seq, to_seq, status, "
+                    "blob_format, blob_digest, object_type, mode, parse_id, binding_set_id) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    fs_rows,
+                )
+            state_ids: dict[bytes, int] = {
+                row[0]: row[1]
+                for row in self.connection.execute(
+                    "SELECT path, id FROM file_state WHERE generation_id = ? AND from_seq = 0",
+                    (generation,),
+                )
+            }
+            if state_ids:
+                self.connection.executemany(
+                    "INSERT INTO frontier VALUES (?, ?, ?) ON CONFLICT(generation_id, path) "
+                    "DO UPDATE SET file_state_id = excluded.file_state_id",
+                    [(generation, path, sid) for path, sid in state_ids.items()],
+                )
+            if cov_rows:
+                self.connection.executemany(
+                    "INSERT INTO coverage (generation_id, sequence, path, category, reason, omitted, count_known) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    cov_rows,
+                )
+
+            # Insert content-addressed birth/observed events and attach to generation.
+            if evt_map:
+                evt_ids = list(evt_map)
+                existing_evt: set[str] = set()
+                for start in range(0, len(evt_ids), 500):
+                    chunk = evt_ids[start:start + 500]
+                    placeholders = ",".join("?" * len(chunk))
+                    for row in self.connection.execute(
+                        "SELECT id, context_id, eid, parent_format, parent_digest, commit_format, commit_digest, "
+                        "source, destination, flags_json, material, decision_id "
+                        f"FROM event WHERE id IN ({placeholders})", chunk,
+                    ):
+                        rid = row[0]
+                        existing_evt.add(rid)
+                        incoming = evt_map[rid]
+                        if tuple(row) != incoming:
+                            stored = ChangeEvent(
+                                row[1], row[2], self._row_oid(row, "parent"),
+                                GitOid(row[5], row[6]), row[7], row[8], _load(row[9]), row[11],
+                            )
+                            inc = ChangeEvent(
+                                incoming[1], incoming[2], None, commit,
+                                None, incoming[8], _load(incoming[9]), None,
+                            )
+                            require_same_payload(
+                                canonical_encode("evt1", stored.fields()),
+                                canonical_encode("evt1", inc.fields()),
+                            )
+                new_evts = [v for k, v in evt_map.items() if k not in existing_evt]
+                if new_evts:
+                    self.connection.executemany(
+                        "INSERT INTO event VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", new_evts,
+                    )
+            if gen_event_rows:
+                self.connection.executemany(
+                    "INSERT OR IGNORE INTO generation_event VALUES (?, ?, ?)", gen_event_rows,
+                )
+            return {path: (path_binding_set[path], state_ids[path]) for path in path_binding_set}
+
+    def _upsert_occurrences_batch(
+        self, occurrences: list[EntityOccurrence], parse_fingerprint: bytes,
+    ) -> None:
+        """Validate and batch-insert content-addressed EntityOccurrence rows."""
+        if not occurrences:
+            return
+        occ_map: dict[str, tuple] = {}
+        occ_objs: dict[str, EntityOccurrence] = {}
+        def_ids: set[str] = set()
+        commits: set[GitOid] = set()
+        for occ in occurrences:
+            _require(type(occ) is EntityOccurrence, "expected EntityOccurrence")
+            occ.__post_init__()
+            oid = occ.id
+            if oid in occ_map:
+                continue
+            occ_map[oid] = (
+                oid, *occ.commit.fields(), occ.path, *occ.blob.fields(),
+                occ.object_type, occ.mode, occ.definition_id,
+            )
+            occ_objs[oid] = occ
+            def_ids.add(occ.definition_id)
+            commits.add(occ.commit)
+        for commit in commits:
+            self._commit(commit)
+        # Validate every referenced definition and parse_result once in chunks.
+        def_list = sorted(def_ids)
+        def_parse: dict[str, str] = {}
+        for start in range(0, len(def_list), 500):
+            chunk = def_list[start:start + 500]
+            ph = ",".join("?" * len(chunk))
+            for row in self.connection.execute(
+                f"SELECT id, parse_id FROM definition WHERE id IN ({ph})", chunk,
+            ):
+                def_parse[row[0]] = row[1]
+        _require(len(def_parse) == len(def_list), "missing required definition")
+        parse_ids = sorted(set(def_parse.values()))
+        parse_info: dict[str, tuple] = {}
+        for start in range(0, len(parse_ids), 500):
+            chunk = parse_ids[start:start + 500]
+            ph = ",".join("?" * len(chunk))
+            for row in self.connection.execute(
+                "SELECT id, path, blob_format, blob_digest, parse_fp, status "
+                f"FROM parse_result WHERE id IN ({ph})", chunk,
+            ):
+                parse_info[row[0]] = tuple(row)[1:]
+        for occ in occ_objs.values():
+            p_path, p_fmt, p_dig, p_fp, p_status = parse_info[def_parse[occ.definition_id]]
+            _require(p_path == occ.path and (p_fmt, p_dig) == occ.blob.fields()
+                     and p_fp == parse_fingerprint and p_status == "complete"
+                     and occ.object_type == "blob" and occ.mode in (0o100644, 0o100755),
+                     "occurrence does not match definition parse evidence")
+        occ_ids = list(occ_map)
+        existing_occ: set[str] = set()
+        for start in range(0, len(occ_ids), 500):
+            chunk = occ_ids[start:start + 500]
+            ph = ",".join("?" * len(chunk))
+            for row in self.connection.execute(
+                "SELECT id, commit_format, commit_digest, path, blob_format, blob_digest, "
+                f"object_type, mode, definition_id FROM occurrence WHERE id IN ({ph})", chunk,
+            ):
+                rid = row[0]
+                existing_occ.add(rid)
+                incoming = occ_map[rid]
+                if tuple(row) != incoming:
+                    stored = EntityOccurrence(
+                        GitOid(row[1], row[2]), row[3], GitOid(row[4], row[5]), row[6], row[7], row[8],
+                    )
+                    require_same_payload(
+                        canonical_encode("occ1", stored.fields()),
+                        canonical_encode("occ1", occ_objs[rid].fields()),
+                    )
+        new_occs = [v for k, v in occ_map.items() if k not in existing_occ]
+        if new_occs:
+            self.connection.executemany(
+                "INSERT INTO occurrence VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", new_occs,
+            )
+
+    def put_seeds_batch(
+        self, generation: str, commit: GitOid, items: list[tuple[EntityOccurrence, LineageSeed]],
+    ) -> list[str]:
+        """Batch-write occurrences and lineage seeds for one commit."""
+        if not items:
+            return []
+        with self._write_bundle():
+            record = self._staging(generation)
+            context_id = record["context_id"]
+            context = self._context(context_id)
+            self._upsert_occurrences_batch([occ for occ, _ in items], context.parse_fingerprint)
+            lin_map: dict[str, tuple] = {}
+            lin_objs: dict[str, LineageSeed] = {}
+            result_ids: list[str] = []
+            for occ, seed in items:
+                _require(type(seed) is LineageSeed, "expected LineageSeed")
+                seed.__post_init__()
+                _require(seed.context_id == context_id, "lineage seed belongs to another context")
+                _require(seed.commit == commit == occ.commit and seed.occurrence_id == occ.id,
+                         "lineage seed commit or occurrence disagrees")
+                if seed.reason == "root":
+                    _require(commit == context.anchor and context.boundary == "root",
+                             "root seed requires a root context anchor")
+                if seed.id.startswith("eid1_"):
+                    _require(context.boundary == "root", "genesis seeds require a root context")
+                if seed.reason in ("bounded", "shallow", "missing_parent"):
+                    _require(commit == context.anchor and context.boundary == seed.reason,
+                             "boundary lineage requires matching context anchor")
+                lid = seed.id
+                result_ids.append(lid)
+                if lid not in lin_map:
+                    lin_map[lid] = (
+                        lid, seed.context_id, *seed.commit.fields(),
+                        seed.occurrence_id, seed.reason, seed.evidence_digest,
+                    )
+                    lin_objs[lid] = seed
+            lin_ids = list(lin_map)
+            existing_lin: set[str] = set()
+            for start in range(0, len(lin_ids), 500):
+                chunk = lin_ids[start:start + 500]
+                ph = ",".join("?" * len(chunk))
+                for row in self.connection.execute(
+                    "SELECT id, context_id, commit_format, commit_digest, occurrence_id, reason, "
+                    f"evidence_digest FROM lineage WHERE id IN ({ph})", chunk,
+                ):
+                    rid = row[0]
+                    existing_lin.add(rid)
+                    incoming = lin_map[rid]
+                    if tuple(row) != incoming:
+                        domain = "eid1" if rid.startswith("eid1_") else "oeid1"
+                        stored = LineageSeed(row[1], GitOid(row[2], row[3]), row[4], row[5], row[6])
+                        require_same_payload(
+                            canonical_encode(domain, stored.fields()),
+                            canonical_encode(domain, lin_objs[rid].fields()),
+                        )
+            new_lins = [v for k, v in lin_map.items() if k not in existing_lin]
+            if new_lins:
+                self.connection.executemany(
+                    "INSERT INTO lineage VALUES (?, ?, ?, ?, ?, ?, ?)", new_lins,
+                )
+            return result_ids
+
+    def put_births_and_departures_batch(
+        self,
+        generation: str,
+        sequence: int,
+        parent: GitOid | None,
+        commit: GitOid,
+        births: list[ChangeEvent],
+        departures: list[tuple[str, EntityOccurrence, str, str, ChangeEvent]],
+    ) -> None:
+        """Batch-write birth events, departures, and departure events for one commit."""
+        if not births and not departures:
+            return
+        with self._write_bundle():
+            record = self._staging(generation)
+            context_id = record["context_id"]
+            context = self._context(context_id)
+            member = self._member(generation, sequence)
+            _require((member["commit_format"], member["commit_digest"]) == commit.fields(),
+                     "event commit disagrees with generation member")
+            if parent is None:
+                parents = self._parents(commit)
+                _require(sequence == 0 and commit == context.anchor
+                         and (not parents or context.boundary != "root"),
+                         "parentless event must observe the context anchor")
+            else:
+                _require(sequence > 0, "parented events require sequence > 0")
+                self._edge(parent, commit)
+                prev_member = self._member(generation, sequence - 1)
+                _require((prev_member["commit_format"], prev_member["commit_digest"]) == parent.fields(),
+                         "event parent disagrees with prior generation member")
+
+            if departures:
+                _require(sequence > 0 and parent is not None, "departure requires an in-scope parent")
+                self._upsert_occurrences_batch(
+                    [occ for _, occ, _, _, _ in departures], context.parse_fingerprint,
+                )
+                self._bound_occurrences_batch(
+                    generation, sequence - 1, [(occ.id, eid) for eid, occ, _, _, _ in departures],
+                )
+                dep_eids = sorted({eid for eid, _, _, _, _ in departures})
+                # Verify all departing EIDs belong to this context and are not active at sequence.
+                found_ctx: dict[str, str] = {}
+                for start in range(0, len(dep_eids), 500):
+                    chunk = dep_eids[start:start + 500]
+                    ph = ",".join("?" * len(chunk))
+                    for row in self.connection.execute(
+                        f"SELECT id, context_id FROM lineage WHERE id IN ({ph})", chunk,
+                    ):
+                        found_ctx[row[0]] = row[1]
+                    still_present = self.connection.execute(
+                        "SELECT b.eid FROM binding b "
+                        "CROSS JOIN file_state fs ON fs.binding_set_id = b.binding_set_id "
+                        "CROSS JOIN generation_ancestor ga ON ga.generation_id = ? AND ga.ancestor_id = fs.generation_id "
+                        f"WHERE b.eid IN ({ph}) AND ((fs.to_seq IS NOT NULL AND fs.to_seq > ?) "
+                        "OR (fs.to_seq IS NULL AND NOT EXISTS ("
+                        "SELECT 1 FROM file_state_close fc "
+                        "JOIN generation_ancestor ga2 ON ga2.generation_id = ? AND ga2.ancestor_id = fc.generation_id "
+                        "WHERE fc.file_state_id = fs.id AND fc.to_seq <= ?))) LIMIT 1",
+                        (generation, *chunk, sequence, generation, sequence),
+                    ).fetchone()
+                    _require(still_present is None, "departing lineage is still bound at this commit")
+                _require(len(found_ctx) == len(dep_eids), "missing required lineage")
+                for eid, ctx in found_ctx.items():
+                    _require(ctx == context_id, "departure belongs to another context")
+                existing_deps: dict[str, tuple] = {}
+                for start in range(0, len(dep_eids), 500):
+                    chunk = dep_eids[start:start + 500]
+                    ph = ",".join("?" * len(chunk))
+                    for row in self.connection.execute(
+                        "SELECT eid, sequence, occurrence_id, status, reason FROM effective_departure "
+                        f"WHERE generation_id = ? AND eid IN ({ph})",
+                        (generation, *chunk),
+                    ):
+                        existing_deps[row[0]] = (row[1], row[2], row[3], row[4])
+                new_dep_rows: list[tuple] = []
+                for eid, occ, status, reason, evt in departures:
+                    _text(status)
+                    _text(reason)
+                    _require(status in ("removed", "unknown"), "departure must be removed or unknown")
+                    _require(evt.eid == eid and evt.source == occ.id
+                             and evt.destination is None and evt.decision_id is None,
+                             "departure event must match its lineage and source occurrence")
+                    prev_dep = existing_deps.get(eid)
+                    if prev_dep is not None:
+                        _require(prev_dep == (sequence, occ.id, status, reason), "lineage already departed")
+                    else:
+                        existing_deps[eid] = (sequence, occ.id, status, reason)
+                        new_dep_rows.append((generation, sequence, eid, occ.id, status, reason))
+                if new_dep_rows:
+                    self.connection.executemany(
+                        "INSERT INTO departure VALUES (?, ?, ?, ?, ?, ?)", new_dep_rows,
+                    )
+
+            all_events: list[ChangeEvent] = list(births) + [evt for _, _, _, _, evt in departures]
+            evt_map: dict[str, tuple] = {}
+            evt_objs: dict[str, ChangeEvent] = {}
+            gen_evt_rows: list[tuple[str, int, str]] = []
+            parent_fields = (None, None) if parent is None else parent.fields()
+            commit_fields = commit.fields()
+            birth_checks: list[tuple[str, str]] = []
+            for event in births:
+                _require(event.source is None and event.destination is not None and event.decision_id is None,
+                         "birth event requires only a destination occurrence")
+            for event in all_events:
+                _require(type(event) is ChangeEvent, "expected ChangeEvent")
+                event.__post_init__()
+                _require(event.context_id == context_id and event.commit == commit and event.parent == parent,
+                         "event context or commit edge disagrees")
+                if event.source is None and event.destination is not None:
+                    birth_checks.append((event.eid, event.destination))
+                eid_str = event.id
+                if eid_str not in evt_map:
+                    flags_json = _dump(tuple(sorted(event.flags)))
+                    evt_map[eid_str] = (
+                        eid_str, event.context_id, event.eid, *parent_fields, *commit_fields,
+                        event.source, event.destination, flags_json, int(event.material), event.decision_id,
+                    )
+                    evt_objs[eid_str] = event
+                gen_evt_rows.append((generation, sequence, eid_str))
+            if birth_checks:
+                b_eids = sorted({eid for eid, _ in birth_checks})
+                seed_occs: dict[str, tuple[str, str]] = {}
+                for start in range(0, len(b_eids), 500):
+                    chunk = b_eids[start:start + 500]
+                    ph = ",".join("?" * len(chunk))
+                    for row in self.connection.execute(
+                        f"SELECT id, context_id, occurrence_id FROM lineage WHERE id IN ({ph})", chunk,
+                    ):
+                        seed_occs[row[0]] = (row[1], row[2])
+                for eid, dest in birth_checks:
+                    info = seed_occs.get(eid)
+                    _require(info is not None and info[0] == context_id and info[1] == dest,
+                             "birth event destination must match lineage seed occurrence")
+                self._bound_occurrences_batch(
+                    generation, sequence, [(dest, eid) for eid, dest in birth_checks],
+                )
+            evt_ids = list(evt_map)
+            existing_evt: set[str] = set()
+            for start in range(0, len(evt_ids), 500):
+                chunk = evt_ids[start:start + 500]
+                ph = ",".join("?" * len(chunk))
+                for row in self.connection.execute(
+                    "SELECT id, context_id, eid, parent_format, parent_digest, commit_format, commit_digest, "
+                    f"source, destination, flags_json, material, decision_id FROM event WHERE id IN ({ph})",
+                    chunk,
+                ):
+                    rid = row[0]
+                    existing_evt.add(rid)
+                    incoming = evt_map[rid]
+                    if tuple(row) != incoming:
+                        stored = ChangeEvent(
+                            row[1], row[2], self._row_oid(row, "parent"),
+                            GitOid(row[5], row[6]), row[7], row[8], _load(row[9]), row[11],
+                        )
+                        require_same_payload(
+                            canonical_encode("evt1", stored.fields()),
+                            canonical_encode("evt1", evt_objs[rid].fields()),
+                        )
+            new_evts = [v for k, v in evt_map.items() if k not in existing_evt]
+            if new_evts:
+                self.connection.executemany(
+                    "INSERT INTO event VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", new_evts,
+                )
+            if gen_evt_rows:
+                self.connection.executemany(
+                    "INSERT OR IGNORE INTO generation_event VALUES (?, ?, ?)", gen_evt_rows,
+                )
 
     def publish_generation(self, generation: str, *, max_storage_bytes: int = 10 * 1024 ** 3) -> None:
         """Validate stored checkpoints, not Git inventory completeness or F4 source/policy proofs."""
@@ -1748,10 +2569,14 @@ class IndexStore:
                     "JOIN binding b ON b.binding_set_id = fs.binding_set_id "
                     "WHERE fc.generation_id = ? AND fs.status = 'present'), "
                     "eid_intervals AS ("
-                    "SELECT b.eid, eff.id, eff.from_seq, eff.to_seq, eff.path, eff.blob_format, "
-                    "eff.blob_digest, eff.object_type, eff.mode, eff.binding_set_id "
-                    "FROM touched t JOIN binding b ON b.eid = t.eid "
-                    "JOIN eff ON eff.binding_set_id = b.binding_set_id AND eff.status = 'present') "
+                    "SELECT b.eid, fs.id, fs.from_seq, COALESCE(fs.to_seq, c.to_seq) AS to_seq, "
+                    "fs.path, fs.blob_format, fs.blob_digest, fs.object_type, fs.mode, fs.binding_set_id "
+                    "FROM touched t "
+                    "CROSS JOIN binding b INDEXED BY binding_eid ON b.eid = t.eid "
+                    "CROSS JOIN file_state fs INDEXED BY file_state_binding "
+                    "ON fs.binding_set_id = b.binding_set_id AND fs.status = 'present' "
+                    "CROSS JOIN anc ON anc.ancestor_id = fs.generation_id "
+                    "LEFT JOIN closes c ON c.file_state_id = fs.id) "
                 )
                 eid_params: tuple[Any, ...] = (generation, generation, generation)
             else:
@@ -1780,7 +2605,7 @@ class IndexStore:
                 "SELECT 1 FROM presence JOIN lineage seed ON seed.id = presence.eid "
                 "LEFT JOIN em ON em.commit_format = seed.commit_format AND em.commit_digest = seed.commit_digest "
                 "WHERE em.sequence IS NULL OR presence.first_seq != em.sequence OR NOT EXISTS ("
-                "SELECT 1 FROM occurrence occ JOIN eid_intervals ei ON ei.eid = seed.id "
+                "SELECT 1 FROM occurrence occ JOIN eff ei ON ei.status = 'present' "
                 "AND ei.path = occ.path AND ei.blob_format = occ.blob_format "
                 "AND ei.blob_digest = occ.blob_digest AND ei.object_type = occ.object_type AND ei.mode = occ.mode "
                 "JOIN binding b ON b.binding_set_id = ei.binding_set_id "
@@ -1922,7 +2747,7 @@ class IndexStore:
                 "d.sequence <= 0 OR l.context_id != ? OR cur.sequence IS NULL OR prev.sequence IS NULL "
                 "OR occ.id IS NULL OR occ.commit_format != prev.commit_format OR occ.commit_digest != prev.commit_digest "
                 "OR s_b.eid IS NULL OR EXISTS ("
-                "SELECT 1 FROM eff later JOIN binding lb ON lb.binding_set_id = later.binding_set_id "
+                "SELECT 1 FROM binding lb CROSS JOIN eff later ON later.binding_set_id = lb.binding_set_id "
                 "WHERE lb.eid = d.eid AND (later.to_seq IS NULL OR later.to_seq > d.sequence))) LIMIT 1",
                 (generation, generation, record["context_id"]),
             ).fetchone()

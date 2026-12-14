@@ -7,11 +7,12 @@ epistemic honesty for historical co-change and churn signals.
 
 from __future__ import annotations
 
-from collections import defaultdict
+from collections import OrderedDict, defaultdict
 from datetime import datetime, timezone
 import difflib
 from hashlib import blake2b
 import re
+import threading
 from typing import Any
 
 from ..context.tokens import count_tokens
@@ -33,6 +34,172 @@ _COMMIT_COUNT_RE = re.compile(r"^(\d+)(?:\s*commits?)?$", re.IGNORECASE)
 _ISO_DATE_RE = re.compile(r"^(\d{4})-(\d{2})-(\d{2})$")
 _HEAD_TILDE_RE = re.compile(r"^HEAD~(\d+)$", re.IGNORECASE)
 _VALID_CATEGORIES = frozenset({"code", "test", "config", "doc"})
+_CONTAINER_KINDS = frozenset({
+    "module", "file", "class", "struct", "interface", "trait", "impl", "enum", "namespace", "object",
+})
+_FULL_CHURN_SCAN_EVENT_LIMIT = 2500
+_CHURN_CACHE_LOCK = threading.RLock()
+_CHURN_CACHE_MAX = 8
+_CHURN_STATS_CACHE: OrderedDict[tuple[str, str, int, int, int], dict[str, Any]] = OrderedDict()
+
+
+def _single_entity_churn(
+    session: IndexSession,
+    eid: str,
+    *,
+    at_seq: int,
+    max_commit_entities: int,
+    seq_to_ts: dict[int, int],
+) -> dict[str, Any]:
+    """Fast O(events-of-eid) churn calculation avoiding a full-repo scan on large indexes."""
+    conn = session._store.connection
+    rows = conn.execute(
+        """
+        SELECT ge.sequence,
+               e.flags_json,
+               e.source IS NULL AS is_added,
+               e.destination IS NULL AS is_removed,
+               d_src.version_id AS src_version_id,
+               d_dst.version_id AS dst_version_id
+        FROM event e
+        JOIN generation_event ge ON ge.event_id = e.id
+        JOIN generation_ancestor ga ON ga.ancestor_id = ge.generation_id
+        LEFT JOIN occurrence o_src ON o_src.id = e.source
+        LEFT JOIN definition d_src ON d_src.id = o_src.definition_id
+        LEFT JOIN occurrence o_dst ON o_dst.id = e.destination
+        LEFT JOIN definition d_dst ON d_dst.id = o_dst.definition_id
+        WHERE e.eid = ?
+          AND ga.generation_id = ?
+          AND ge.sequence <= ?
+          AND (e.material = 1 OR (ge.sequence > 0 AND (e.source IS NULL OR e.destination IS NULL)))
+        ORDER BY ge.sequence ASC
+        """,
+        (eid, session.generation, at_seq),
+    ).fetchall()
+    if not rows:
+        return {
+            "total_commits": 0,
+            "commits_30d": 0 if seq_to_ts else None,
+            "commits_90d": 0 if seq_to_ts else None,
+            "signature_changes": 0,
+            "renames": 0,
+            "moves": 0,
+            "oscillations": 0,
+            "revert_commits": 0,
+            "hotspot_percentile": 0.0,
+            "hotspot_rank": None,
+            "total_touched_entities": None,
+            "risk_level": "low",
+            "risk_reasons": [],
+        }
+
+    touched_seqs = sorted({int(r["sequence"]) for r in rows})
+    bulk_seqs: set[int] = set()
+    revert_seqs: set[int] = set()
+    if touched_seqs:
+        ph = ",".join("?" for _ in touched_seqs)
+        cnt_rows = conn.execute(
+            f"""
+            SELECT ge.sequence, COUNT(DISTINCT e.eid) AS n
+            FROM generation_ancestor ga
+            CROSS JOIN generation_event ge ON ge.generation_id = ga.ancestor_id
+            CROSS JOIN event e ON e.id = ge.event_id
+            WHERE ga.generation_id = ?
+              AND ge.sequence IN ({ph})
+              AND (e.material = 1 OR (ge.sequence > 0 AND (e.source IS NULL OR e.destination IS NULL)))
+            GROUP BY ge.sequence
+            """,
+            (session.generation, *touched_seqs),
+        ).fetchall()
+        bulk_seqs = {int(r["sequence"]) for r in cnt_rows if int(r["n"]) > max_commit_entities}
+
+        msg_rows = conn.execute(
+            f"""
+            SELECT em.sequence, co.message
+            FROM effective_membership em
+            JOIN commit_object co
+              ON co.object_format = em.commit_format AND co.digest = em.commit_digest
+            WHERE em.generation_id = ? AND em.sequence IN ({ph})
+            """,
+            (session.generation, *touched_seqs),
+        ).fetchall()
+        for mr in msg_rows:
+            if _REVERT_RE.search(_commit_subject(mr["message"])):
+                revert_seqs.add(int(mr["sequence"]))
+
+    ref_ts = seq_to_ts.get(at_seq)
+    cutoff_30d = (ref_ts - 30 * 86400) if ref_ts is not None else None
+    cutoff_90d = (ref_ts - 90 * 86400) if ref_ts is not None else None
+
+    seqs: set[int] = set()
+    seqs_30d: set[int] = set()
+    seqs_90d: set[int] = set()
+    rev_hits: set[int] = set()
+    bd: dict[str, int] = defaultdict(int)
+    versions_seen: set[str] = set()
+    last_version: str | None = None
+    osc = 0
+
+    for row in rows:
+        seq = int(row["sequence"])
+        if seq in bulk_seqs:
+            continue
+        seqs.add(seq)
+        ts = seq_to_ts.get(seq)
+        if ts is not None and cutoff_30d is not None and ts >= cutoff_30d:
+            seqs_30d.add(seq)
+        if ts is not None and cutoff_90d is not None and ts >= cutoff_90d:
+            seqs_90d.add(seq)
+        if seq in revert_seqs:
+            rev_hits.add(seq)
+        flags = set(_load(row["flags_json"])) if row["flags_json"] else set()
+        if row["is_added"]:
+            bd["added"] += 1
+        elif row["is_removed"]:
+            bd["removed"] += 1
+        else:
+            if "renamed" in flags:
+                bd["renamed"] += 1
+            if "moved" in flags:
+                bd["moved"] += 1
+            if "signature_changed" in flags:
+                bd["signature_changed"] += 1
+            if "body_changed" in flags or "own_content_changed" in flags:
+                bd["body_changed"] += 1
+        src_ver = row["src_version_id"]
+        dst_ver = row["dst_version_id"]
+        if src_ver is not None and not versions_seen:
+            versions_seen.add(src_ver)
+            last_version = src_ver
+        if dst_ver is not None:
+            if dst_ver != last_version and dst_ver in versions_seen:
+                osc += 1
+            versions_seen.add(dst_ver)
+            last_version = dst_ver
+
+    churn_total = len(seqs)
+    sig_changes = bd.get("signature_changed", 0)
+    renames = bd.get("renamed", 0)
+    moves = bd.get("moved", 0)
+    reverts = len(rev_hits)
+    risk_level, risk_reasons = _risk_assessment(
+        churn_total, 0.0, sig_changes, osc, reverts, renames, moves,
+    )
+    return {
+        "total_commits": churn_total,
+        "commits_30d": len(seqs_30d) if seq_to_ts else None,
+        "commits_90d": len(seqs_90d) if seq_to_ts else None,
+        "signature_changes": sig_changes,
+        "renames": renames,
+        "moves": moves,
+        "oscillations": osc,
+        "revert_commits": reverts,
+        "hotspot_percentile": 0.0,
+        "hotspot_rank": None,
+        "total_touched_entities": None,
+        "risk_level": risk_level,
+        "risk_reasons": risk_reasons,
+    }
 
 
 def _commit_subject(raw_message: bytes | None) -> str:
@@ -78,6 +245,11 @@ def _read_verified_source(
     return raw
 
 
+_GLOBAL_TS_CACHE: OrderedDict[tuple[str, str, int], dict[int, int]] = OrderedDict()
+_GLOBAL_TS_CACHE_LOCK = threading.Lock()
+_GLOBAL_TS_CACHE_MAX = 64
+
+
 def _commit_timestamps(
     repo: Repo | None,
     session: IndexSession,
@@ -86,6 +258,14 @@ def _commit_timestamps(
     """Map generation sequence -> UNIX commit timestamp via one bounded git log call."""
     if repo is None or up_to_seq < 0:
         return {}
+    repo_key = str(getattr(repo, "root", ""))
+    global_key = (repo_key, session.generation, up_to_seq)
+    if repo_key:
+        with _GLOBAL_TS_CACHE_LOCK:
+            cached_global = _GLOBAL_TS_CACHE.get(global_key)
+            if cached_global is not None:
+                _GLOBAL_TS_CACHE.move_to_end(global_key)
+                return cached_global
     cache: dict[tuple[str, int], dict[int, int]] | None = getattr(session, "_gita_ts_cache", None)
     cache_key = (session.generation, up_to_seq)
     if cache is not None and cache_key in cache:
@@ -99,23 +279,49 @@ def _commit_timestamps(
     if not rows:
         return {}
     hex_to_seq = {bytes(r["commit_digest"]).hex(): int(r["sequence"]) for r in rows}
-    tip_hex = bytes(rows[0]["commit_digest"]).hex()
-    count = len(rows)
-    try:
-        out = repo.text(
-            "log", "--first-parent", "-n", str(count), "--format=%H%x00%ct", tip_hex,
-            check=False,
-        )
-    except GitError:
-        return {}
     seq_to_ts: dict[int, int] = {}
-    for line in out.splitlines():
-        if "\x00" not in line:
-            continue
-        sha, ts_str = line.split("\x00", 1)
-        seq = hex_to_seq.get(sha)
-        if seq is not None and ts_str.isdigit():
-            seq_to_ts[seq] = int(ts_str)
+    committed_repo = getattr(session, "_repository", None)
+    if committed_repo is not None and len(rows) <= 200 and getattr(committed_repo, "object_format", None) == "sha1":
+        all_ok = True
+        for r in rows:
+            try:
+                obj = committed_repo._fast_read_object(GitOid("sha1", bytes(r["commit_digest"])))
+            except Exception:
+                obj = None
+            if obj is None or obj.object_type != "commit":
+                all_ok = False
+                break
+            ts_val: int | None = None
+            for raw_line in obj.data.split(b"\n"):
+                if not raw_line:
+                    break
+                if raw_line.startswith(b"committer "):
+                    parts = raw_line.rsplit(b" ", 2)
+                    if len(parts) == 3 and parts[1].isdigit():
+                        ts_val = int(parts[1])
+                    break
+            if ts_val is not None:
+                seq_to_ts[int(r["sequence"])] = ts_val
+        if not all_ok:
+            seq_to_ts.clear()
+
+    if not seq_to_ts:
+        tip_hex = bytes(rows[0]["commit_digest"]).hex()
+        count = len(rows)
+        try:
+            out = repo.text(
+                "log", "--first-parent", "-n", str(count), "--format=%H%x00%ct", tip_hex,
+                check=False,
+            )
+        except GitError:
+            return {}
+        for line in out.splitlines():
+            if "\x00" not in line:
+                continue
+            sha, ts_str = line.split("\x00", 1)
+            seq = hex_to_seq.get(sha)
+            if seq is not None and ts_str.isdigit():
+                seq_to_ts[seq] = int(ts_str)
     if cache is None:
         cache = {}
         try:
@@ -123,6 +329,11 @@ def _commit_timestamps(
         except AttributeError:
             pass
     cache[cache_key] = seq_to_ts
+    if repo_key and seq_to_ts:
+        with _GLOBAL_TS_CACHE_LOCK:
+            _GLOBAL_TS_CACHE[global_key] = seq_to_ts
+            if len(_GLOBAL_TS_CACHE) > _GLOBAL_TS_CACHE_MAX:
+                _GLOBAL_TS_CACHE.popitem(last=False)
     return seq_to_ts
 
 
@@ -264,7 +475,7 @@ def _collect_churn_stats(
         WHERE ga.generation_id = ?
           AND ge.sequence > ?
           AND ge.sequence <= ?
-          AND e.material = 1
+          AND (e.material = 1 OR (ge.sequence > 0 AND (e.source IS NULL OR e.destination IS NULL)))
         ORDER BY ge.sequence ASC
         """,
         (session.generation, after_seq, at_seq),
@@ -649,8 +860,8 @@ def _recent_material_history(
     material_rows = [r for r in rows if r["material"]]
     total_material = len(material_rows)
 
-    # Include material events first; also preserve any newest boundary event (seq > 0)
-    # even if non-material (e.g., observed/lineage_gap) when it carries candidate leads.
+    # Include material events first; also preserve post-anchor (seq > 0) boundary
+    # events (observed births / lineage_gap departures) and candidate leads.
     selected_rows = list(material_rows[:history_limit])
     selected_ids = {r["event_id"] for r in selected_rows}
     if len(selected_rows) < history_limit:
@@ -668,7 +879,8 @@ def _recent_material_history(
     for row in selected_rows:
         seq = int(row["sequence"])
         ev = session._event_json(row["event_id"], seq)
-        if not ev["material"] and not ev.get("candidates"):
+        is_shallow_lifecycle = seq > 0 and (ev.get("source") is None or ev.get("destination") is None)
+        if not ev["material"] and not ev.get("candidates") and not is_shallow_lifecycle:
             continue
         commit_hex = ev["commit"]["hex"]
         src_occ = ev.get("source")
@@ -738,6 +950,440 @@ def _recent_material_history(
         events_out.append(entry)
 
     return events_out, total_material, total_events
+
+
+def _aggregated_container_history(
+    session: IndexSession,
+    path_str: str,
+    container_names: tuple[str, ...],
+    kind: str,
+    *,
+    at_seq: int,
+    history_limit: int,
+    include_patches: bool,
+    max_patch_lines: int,
+    seq_to_ts: dict[int, int],
+) -> tuple[list[dict[str, Any]], int, dict[str, Any] | None]:
+    """Aggregate indexed descendant/file commits when a module or container has 0 direct commits.
+
+    Strictly operates on committed index tables at ``0 < seq <= at_seq`` (zero future leakage).
+    """
+    if at_seq <= 0:
+        return [], 0, None
+    conn = session._store.connection
+    path_bytes = path_str.encode("utf-8", errors="strict")
+
+    # O(log N) via file_state_path index to find all commits touching this file up to at_seq.
+    fs_rows = conn.execute(
+        """
+        SELECT DISTINCT fs.from_seq
+        FROM generation_ancestor ga
+        JOIN file_state fs ON fs.generation_id = ga.ancestor_id
+        WHERE ga.generation_id = ?
+          AND fs.path = ?
+          AND fs.from_seq > 0
+          AND fs.from_seq <= ?
+        ORDER BY fs.from_seq DESC
+        """,
+        (session.generation, path_bytes, at_seq),
+    ).fetchall()
+    file_seqs = [int(r["from_seq"]) for r in fs_rows]
+    if not file_seqs:
+        return [], 0, None
+
+    is_file_scope = kind in ("module", "file") or container_names in ((), ("<module>",))
+    ph = ",".join("?" for _ in file_seqs)
+    ev_rows = conn.execute(
+        f"""
+        SELECT ge.sequence, e.id AS event_id, e.flags_json, e.material,
+               e.source IS NULL AS is_added,
+               e.destination IS NULL AS is_removed,
+               COALESCE(d_dst.names_json, d_src.names_json) AS names_json,
+               COALESCE(d_dst.synthetic_root, d_src.synthetic_root, 0) AS synth,
+               co.message AS commit_message
+        FROM generation_ancestor ga
+        JOIN generation_event ge ON ge.generation_id = ga.ancestor_id
+        JOIN event e ON e.id = ge.event_id
+        LEFT JOIN occurrence o_dst ON o_dst.id = e.destination
+        LEFT JOIN definition d_dst ON d_dst.id = o_dst.definition_id
+        LEFT JOIN occurrence o_src ON o_src.id = e.source
+        LEFT JOIN definition d_src ON d_src.id = o_src.definition_id
+        LEFT JOIN commit_object co
+               ON co.object_format = e.commit_format AND co.digest = e.commit_digest
+        WHERE ga.generation_id = ?
+          AND e.context_id = ?
+          AND ge.sequence IN ({ph})
+          AND (e.material = 1 OR e.flags_json LIKE '%"descendant_changed"%')
+          AND COALESCE(o_dst.path, o_src.path) = ?
+        ORDER BY ge.sequence DESC, e.material DESC, e.id DESC
+        """,
+        (session.generation, session.context.id, *file_seqs, path_bytes),
+    ).fetchall()
+
+    by_seq: dict[int, list[Any]] = defaultdict(list)
+    desc_only_by_seq: dict[int, list[Any]] = defaultdict(list)
+    for row in ev_rows:
+        if row["synth"]:
+            continue
+        row_names = tuple(_load(row["names_json"])) if row["names_json"] else ()
+        if not is_file_scope:
+            if len(row_names) < len(container_names) or row_names[: len(container_names)] != container_names:
+                continue
+        if row["material"]:
+            by_seq[int(row["sequence"])].append((row, row_names))
+        elif row_names == container_names:
+            desc_only_by_seq[int(row["sequence"])].append((row, row_names))
+    for seq, items in desc_only_by_seq.items():
+        if seq not in by_seq:
+            by_seq[seq].extend(items)
+
+    now_ts = seq_to_ts.get(at_seq)
+    cutoff_30 = (now_ts - 30 * 86400) if now_ts is not None else None
+    cutoff_90 = (now_ts - 90 * 86400) if now_ts is not None else None
+
+    if by_seq:
+        sorted_seqs = sorted(by_seq.keys(), reverse=True)
+        total_commits = len(sorted_seqs)
+        sig_changes = 0
+        renames = 0
+        moves = 0
+        revert_seqs: set[int] = set()
+        seqs_30d: set[int] = set()
+        seqs_90d: set[int] = set()
+        for seq in sorted_seqs:
+            ts = seq_to_ts.get(seq)
+            if ts is not None:
+                if cutoff_30 is not None and ts >= cutoff_30:
+                    seqs_30d.add(seq)
+                if cutoff_90 is not None and ts >= cutoff_90:
+                    seqs_90d.add(seq)
+            for row, _ in by_seq[seq]:
+                flags = set(_load(row["flags_json"])) if row["flags_json"] else set()
+                if "signature_changed" in flags:
+                    sig_changes += 1
+                if "renamed" in flags:
+                    renames += 1
+                if "moved" in flags:
+                    moves += 1
+                if _REVERT_RE.search(_commit_subject(row["commit_message"])):
+                    revert_seqs.add(seq)
+
+        events_out: list[dict[str, Any]] = []
+        blob_cache: dict[tuple[str, bytes], bytes] = {}
+        for seq in sorted_seqs[:history_limit]:
+            items = by_seq[seq]
+            primary_row, _ = items[0]
+            ev = session._event_json(primary_row["event_id"], seq)
+            commit_hex = ev["commit"]["hex"]
+            src_occ = ev.get("source")
+            dst_occ = ev.get("destination")
+            flags = ev.get("flags") or []
+            if dst_occ is None:
+                change_kind = "removed"
+            elif src_occ is None:
+                change_kind = "added"
+            elif "renamed" in flags:
+                change_kind = "renamed"
+            elif "moved" in flags:
+                change_kind = "moved"
+            elif "signature_changed" in flags:
+                change_kind = "signature_changed"
+            elif "descendant_changed" in flags and not primary_row["material"]:
+                change_kind = "descendant_changed"
+            else:
+                change_kind = "body_changed"
+
+            affected = list(dict.fromkeys(
+                "::".join(rn) for _, rn in items if rn and rn != container_names
+            ))[:4]
+            entry: dict[str, Any] = {
+                "commit": commit_hex,
+                "short_commit": commit_hex[:8],
+                "date": _iso_date(seq_to_ts.get(seq)),
+                "subject": _commit_subject(primary_row["commit_message"]),
+                "change_kind": change_kind,
+                "flags": flags,
+                "material": True,
+            }
+            if affected:
+                entry["affected_entities"] = affected
+            if include_patches and src_occ is not None and dst_occ is not None:
+                try:
+                    before_text = _read_verified_source(session, src_occ, blob_cache).decode("utf-8", errors="strict")
+                    after_text = _read_verified_source(session, dst_occ, blob_cache).decode("utf-8", errors="strict")
+                    patch_text, patch_trunc = _unified_patch(
+                        before_text,
+                        after_text,
+                        f"a/{src_occ['path']}",
+                        f"b/{dst_occ['path']}",
+                        max_lines=max_patch_lines,
+                    )
+                    if patch_text:
+                        entry["patch"] = patch_text
+                        if patch_trunc:
+                            entry["patch_truncated"] = True
+                except (QueryError, UnicodeDecodeError, GitObjectError):
+                    pass
+            events_out.append(entry)
+
+        risk_level, risk_reasons = _risk_assessment(
+            total_commits, 0.0, sig_changes, 0, len(revert_seqs), renames, moves,
+        )
+        churn_out = {
+            "total_commits": total_commits,
+            "commits_30d": len(seqs_30d) if seq_to_ts else None,
+            "commits_90d": len(seqs_90d) if seq_to_ts else None,
+            "signature_changes": sig_changes,
+            "renames": renames,
+            "moves": moves,
+            "oscillations": 0,
+            "revert_commits": len(revert_seqs),
+            "hotspot_percentile": 0.0,
+            "hotspot_rank": None,
+            "total_touched_entities": 0,
+            "risk_level": risk_level,
+            "risk_reasons": risk_reasons,
+            "aggregated_from": "file_children" if is_file_scope else "container_children",
+        }
+        return events_out, total_commits, churn_out
+
+    # File-level commit fallback (strictly indexed file_state + effective_membership)
+    if not is_file_scope:
+        return [], 0, None
+    meta_rows = conn.execute(
+        f"""
+        SELECT em.sequence, em.commit_digest, co.message AS commit_message
+        FROM effective_membership em
+        LEFT JOIN commit_object co
+               ON co.object_format = em.commit_format AND co.digest = em.commit_digest
+        WHERE em.generation_id = ?
+          AND em.sequence IN ({ph})
+        ORDER BY em.sequence DESC
+        """,
+        (session.generation, *file_seqs),
+    ).fetchall()
+    if not meta_rows:
+        return [], 0, None
+
+    total_commits = len(meta_rows)
+    revert_count = 0
+    seqs_30d_f = 0
+    seqs_90d_f = 0
+    events_out = []
+    for row in meta_rows:
+        seq = int(row["sequence"])
+        subj = _commit_subject(row["commit_message"])
+        if _REVERT_RE.search(subj):
+            revert_count += 1
+        ts = seq_to_ts.get(seq)
+        if ts is not None:
+            if cutoff_30 is not None and ts >= cutoff_30:
+                seqs_30d_f += 1
+            if cutoff_90 is not None and ts >= cutoff_90:
+                seqs_90d_f += 1
+        if len(events_out) < history_limit:
+            commit_hex = bytes(row["commit_digest"]).hex()
+            events_out.append({
+                "commit": commit_hex,
+                "short_commit": commit_hex[:8],
+                "date": _iso_date(ts),
+                "subject": subj,
+                "change_kind": "file_modified",
+                "flags": [],
+                "material": True,
+            })
+
+    risk_level, risk_reasons = _risk_assessment(
+        total_commits, 0.0, 0, 0, revert_count, 0, 0,
+    )
+    churn_out = {
+        "total_commits": total_commits,
+        "commits_30d": seqs_30d_f if seq_to_ts else None,
+        "commits_90d": seqs_90d_f if seq_to_ts else None,
+        "signature_changes": 0,
+        "renames": 0,
+        "moves": 0,
+        "oscillations": 0,
+        "revert_commits": revert_count,
+        "hotspot_percentile": 0.0,
+        "hotspot_rank": None,
+        "total_touched_entities": 0,
+        "risk_level": risk_level,
+        "risk_reasons": risk_reasons,
+        "aggregated_from": "file_commits",
+    }
+    return events_out, total_commits, churn_out
+
+
+def _file_level_coupled_items(
+    session: IndexSession,
+    path_str: str,
+    at_seq: int,
+    *,
+    related_limit: int,
+) -> list[dict[str, Any]]:
+    """Indexed file_state co-change fallback for context_pack when entity co-change is empty."""
+    if at_seq <= 0 or not path_str:
+        return []
+    fc_items, _, _, _ = coupling._file_level_co_change_fallback(
+        session,
+        {path_str},
+        at_seq,
+        at_seq,
+        min_confidence=0.2,
+        limit=related_limit,
+    )
+    out: list[dict[str, Any]] = []
+    for item in fc_items[:related_limit]:
+        triggers = item.get("triggers") or []
+        commits = [c[:8] for c in (triggers[0].get("commits") or [])[:3]] if triggers else []
+        out.append({
+            "eid": None,
+            "locator": item["locator"],
+            "category": item["category"],
+            "language": item.get("language", ""),
+            "co_change_count": item["co_change_count"],
+            "support_a": item["support"],
+            "confidence": item["confidence"],
+            "recency_score": item["recency_score"],
+            "cross_file": True,
+            "cross_language": False,
+            "commits": commits,
+        })
+    return out
+
+
+def _file_context_fallback(
+    repo: Repo,
+    committed: CommittedRepo,
+    session: IndexSession,
+    path_str: str,
+    *,
+    at: GitOid | str | None,
+    at_seq: int,
+    history_limit: int,
+    related_limit: int,
+    include_source: bool,
+    include_patches: bool,
+    include_worktree: bool,
+    max_source_lines: int,
+    max_patch_lines: int,
+    budget: int,
+) -> dict[str, Any] | None:
+    """Return an indexed file-level context pack when a plain file path is live in file_state."""
+    norm_path = path_str.strip().replace("\\", "/").lstrip("./")
+    if not norm_path or "::" in norm_path:
+        return None
+    row = session._store.connection.execute(
+        """
+        SELECT id, status, blob_format, blob_digest
+        FROM effective_file_state
+        WHERE generation_id = ?
+          AND path = ?
+          AND from_seq <= ?
+          AND (to_seq IS NULL OR to_seq >= ?)
+        ORDER BY from_seq DESC
+        LIMIT 1
+        """,
+        (session.generation, norm_path.encode("utf-8", errors="strict"), at_seq, at_seq),
+    ).fetchone()
+    if row is None:
+        return None
+
+    source_block: dict[str, Any] | None = None
+    total_lines = 0
+    if include_source and row["blob_format"] and row["blob_digest"]:
+        try:
+            blob_oid = GitOid(row["blob_format"], bytes(row["blob_digest"]))
+            raw = committed.blob(blob_oid)
+            text = raw.decode("utf-8", errors="strict")
+            shown_text, lines_shown, total_lines, truncated = _truncate_lines(text, max_source_lines)
+            source_block = {
+                "content": shown_text,
+                "encoding": "utf-8",
+                "byte_length": len(raw),
+                "lines_shown": lines_shown,
+                "total_lines": total_lines,
+                "truncated": truncated,
+            }
+        except (QueryError, UnicodeDecodeError, GitObjectError):
+            source_block = {"status": "unavailable"}
+
+    seq_to_ts = _commit_timestamps(repo, session, at_seq)
+    recent_events, total_material, agg_churn = _aggregated_container_history(
+        session,
+        norm_path,
+        (),
+        "file",
+        at_seq=at_seq,
+        history_limit=history_limit,
+        include_patches=include_patches,
+        max_patch_lines=max_patch_lines,
+        seq_to_ts=seq_to_ts,
+    )
+    churn_block = agg_churn or {
+        "total_commits": 0,
+        "commits_30d": 0 if seq_to_ts else None,
+        "commits_90d": 0 if seq_to_ts else None,
+        "signature_changes": 0,
+        "renames": 0,
+        "moves": 0,
+        "oscillations": 0,
+        "revert_commits": 0,
+        "hotspot_percentile": 0.0,
+        "hotspot_rank": None,
+        "total_touched_entities": 0,
+        "risk_level": "low",
+        "risk_reasons": [],
+    }
+    coupled_items = _file_level_coupled_items(session, norm_path, at_seq, related_limit=related_limit)
+    coupled_tests = [
+        {
+            "locator": c["locator"],
+            "co_change_count": c["co_change_count"],
+            "support_a": c["support_a"],
+            "confidence": c["confidence"],
+        }
+        for c in coupled_items
+        if c["category"] == "test"
+    ]
+
+    identity: dict[str, Any] = {
+        "eid": None,
+        "locator": norm_path,
+        "path": norm_path,
+        "names": [],
+        "kind": "file",
+        "category": coupling.classify_category(norm_path, "file"),
+        "language": "",
+        "lifecycle": "present",
+        "occurrence_id": None,
+        "span": {"start_line": 1, "end_line": max(1, total_lines)},
+    }
+    pack: dict[str, Any] = {
+        "identity": identity,
+        "worktree": {"status": "out_of_scope"},
+        "churn": churn_block,
+        "recent_history": {
+            "shown": len(recent_events),
+            "total_material_events": total_material,
+            "total_events": total_material,
+            "events": recent_events,
+        },
+        "coupled": coupled_items,
+        "coupled_tests": coupled_tests,
+        "coupling_analysis": {"kind": "file_co_change"},
+    }
+    if source_block is not None:
+        pack["source"] = source_block
+    pack = _fit_context_budget(pack, budget)
+    return {
+        "status": "unique",
+        "working_tree": "included" if (include_worktree and at is None) else "out_of_scope",
+        "results": [pack],
+        "page": {"shown": 1, "total": 1, "next_cursor": None},
+        "omitted": {"count": 0, "count_known": True},
+    }
 
 
 def _fit_context_budget(pack: dict[str, Any], budget: int) -> dict[str, Any]:
@@ -896,6 +1542,25 @@ def entity_context(
         else:
             resolved = session.resolve(entity, at=commit_oid, historical=False, limit=20)
             if resolved["status"] != "unique":
+                if resolved["status"] == "not_found" and "::" not in entity:
+                    file_pack = _file_context_fallback(
+                        repo,
+                        committed,
+                        session,
+                        entity,
+                        at=at,
+                        at_seq=at_seq,
+                        history_limit=history_limit,
+                        related_limit=related_limit,
+                        include_source=include_source,
+                        include_patches=include_patches,
+                        include_worktree=include_worktree,
+                        max_source_lines=max_source_lines,
+                        max_patch_lines=max_patch_lines,
+                        budget=budget,
+                    )
+                    if file_pack is not None:
+                        return file_pack
                 return resolved
             match = resolved["results"][0]
             eid = match["eid"]
@@ -999,62 +1664,123 @@ def entity_context(
             max_patch_lines=max_patch_lines,
             seq_to_ts=seq_to_ts,
         )
+        agg_churn: dict[str, Any] | None = None
+        has_container_edits = any(ev.get("change_kind") != "added" for ev in recent_events)
+        if (
+            not has_container_edits
+            and (kind in _CONTAINER_KINDS or names == ("<module>",))
+        ):
+            agg_events, agg_total, agg_churn = _aggregated_container_history(
+                session,
+                path_str,
+                names,
+                kind,
+                at_seq=at_seq,
+                history_limit=history_limit,
+                include_patches=include_patches,
+                max_patch_lines=max_patch_lines,
+                seq_to_ts=seq_to_ts,
+            )
+            if agg_events:
+                seen_commits = {ev["commit"] for ev in agg_events}
+                tail_added = [ev for ev in recent_events if ev["commit"] not in seen_commits]
+                recent_events = (agg_events + tail_added)[:history_limit]
+                total_material = agg_total + len(tail_added)
+                total_events = max(total_events, total_material)
 
         # 4. Churn, oscillation & repo hotspot percentile
-        stats = _collect_churn_stats(
-            session,
-            after_seq=0,
-            at_seq=at_seq,
-            max_commit_entities=max_commit_entities,
-            seq_to_ts=seq_to_ts,
-        )
-        per_eid = stats["per_eid"]
-        pcts, ranks = _percentiles(per_eid)
-        rec = per_eid.get(eid)
-        if rec is not None:
-            churn_total = len(rec["seqs"])
-            bd = dict(rec["breakdown"])
-            sig_changes = bd.get("signature_changed", 0)
-            renames = bd.get("renamed", 0)
-            moves = bd.get("moved", 0)
-            osc = rec["oscillations"]
-            reverts = len(rec["revert_seqs"])
-            pct = pcts.get(eid, 0.0)
-            rank = ranks.get(eid, 0)
-            risk_level, risk_reasons = _risk_assessment(
-                churn_total, pct, sig_changes, osc, reverts, renames, moves,
-            )
-            churn_block = {
-                "total_commits": churn_total,
-                "commits_30d": len(rec["seqs_30d"]) if seq_to_ts else None,
-                "commits_90d": len(rec["seqs_90d"]) if seq_to_ts else None,
-                "signature_changes": sig_changes,
-                "renames": renames,
-                "moves": moves,
-                "oscillations": osc,
-                "revert_commits": reverts,
-                "hotspot_percentile": pct,
-                "hotspot_rank": rank,
-                "total_touched_entities": len(per_eid),
-                "risk_level": risk_level,
-                "risk_reasons": risk_reasons,
-            }
+        db_key = str(getattr(session._store, "path", ""))
+        global_key = (db_key, session.generation, 0, at_seq, max_commit_entities)
+        cached_stats = None
+        with _CHURN_CACHE_LOCK:
+            cached_stats = _CHURN_STATS_CACHE.get(global_key)
+            if cached_stats is not None:
+                _CHURN_STATS_CACHE.move_to_end(global_key)
+
+        if cached_stats is None:
+            ev_count_row = session._store.connection.execute(
+                """
+                SELECT COUNT(*) AS n
+                FROM generation_ancestor ga
+                CROSS JOIN generation_event ge ON ge.generation_id = ga.ancestor_id
+                WHERE ga.generation_id = ? AND ge.sequence <= ?
+                """,
+                (session.generation, at_seq),
+            ).fetchone()
+            ev_count = int(ev_count_row["n"]) if ev_count_row is not None else 0
+            if ev_count <= _FULL_CHURN_SCAN_EVENT_LIMIT:
+                cached_stats = _collect_churn_stats(
+                    session,
+                    after_seq=0,
+                    at_seq=at_seq,
+                    max_commit_entities=max_commit_entities,
+                    seq_to_ts=seq_to_ts,
+                )
+                with _CHURN_CACHE_LOCK:
+                    _CHURN_STATS_CACHE[global_key] = cached_stats
+                    _CHURN_STATS_CACHE.move_to_end(global_key)
+                    while len(_CHURN_STATS_CACHE) > _CHURN_CACHE_MAX:
+                        _CHURN_STATS_CACHE.popitem(last=False)
+
+        if cached_stats is not None:
+            per_eid = cached_stats["per_eid"]
+            pcts, ranks = _percentiles(per_eid)
+            rec = per_eid.get(eid)
+            if rec is not None:
+                churn_total = len(rec["seqs"])
+                bd = dict(rec["breakdown"])
+                sig_changes = bd.get("signature_changed", 0)
+                renames = bd.get("renamed", 0)
+                moves = bd.get("moved", 0)
+                osc = rec["oscillations"]
+                reverts = len(rec["revert_seqs"])
+                pct = pcts.get(eid, 0.0)
+                rank = ranks.get(eid, 0)
+                risk_level, risk_reasons = _risk_assessment(
+                    churn_total, pct, sig_changes, osc, reverts, renames, moves,
+                )
+                churn_block = {
+                    "total_commits": churn_total,
+                    "commits_30d": len(rec["seqs_30d"]) if seq_to_ts else None,
+                    "commits_90d": len(rec["seqs_90d"]) if seq_to_ts else None,
+                    "signature_changes": sig_changes,
+                    "renames": renames,
+                    "moves": moves,
+                    "oscillations": osc,
+                    "revert_commits": reverts,
+                    "hotspot_percentile": pct,
+                    "hotspot_rank": rank,
+                    "total_touched_entities": len(per_eid),
+                    "risk_level": risk_level,
+                    "risk_reasons": risk_reasons,
+                }
+            else:
+                churn_block = {
+                    "total_commits": 0,
+                    "commits_30d": 0 if seq_to_ts else None,
+                    "commits_90d": 0 if seq_to_ts else None,
+                    "signature_changes": 0,
+                    "renames": 0,
+                    "moves": 0,
+                    "oscillations": 0,
+                    "revert_commits": 0,
+                    "hotspot_percentile": 0.0,
+                    "hotspot_rank": None,
+                    "total_touched_entities": len(per_eid),
+                    "risk_level": "low",
+                    "risk_reasons": [],
+                }
         else:
-            churn_block = {
-                "total_commits": 0,
-                "commits_30d": 0 if seq_to_ts else None,
-                "commits_90d": 0 if seq_to_ts else None,
-                "signature_changes": 0,
-                "renames": 0,
-                "moves": 0,
-                "oscillations": 0,
-                "revert_commits": 0,
-                "hotspot_percentile": 0.0,
-                "hotspot_rank": None,
-                "total_touched_entities": len(per_eid),
-                "risk_level": "low",
-                "risk_reasons": [],
-            }
+            churn_block = _single_entity_churn(
+                session,
+                eid,
+                at_seq=at_seq,
+                max_commit_entities=max_commit_entities,
+                seq_to_ts=seq_to_ts,
+            )
+
+        if agg_churn is not None and (churn_block.get("total_commits") or 0) == 0:
+            churn_block = agg_churn
 
         # 5. Coupled siblings & tests (reusing WI-15 co-change engine)
         rel = coupling.related_entities(
@@ -1083,6 +1809,15 @@ def entity_context(
             }
             for item in rel["results"]
         ]
+        if not coupled_items and at_seq > 0 and (
+            kind in _CONTAINER_KINDS or names == ("<module>",) or agg_churn is not None
+        ):
+            coupled_items = _file_level_coupled_items(
+                session,
+                path_str,
+                at_seq,
+                related_limit=related_limit,
+            )
         coupled_tests = [
             {
                 "locator": c["locator"],

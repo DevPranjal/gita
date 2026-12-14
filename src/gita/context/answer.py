@@ -26,7 +26,7 @@ from ..vcs.git import Repo
 from .layers import fit_text
 from .patch import DisplayDiffs, change_diff, display_change_diffs, entity_diff
 from .rank import Intent, score_change
-from .references import unreferenced
+from .references import ExternalRef, diff_references
 from .rollup import MAX_DEPTH, SummaryRow, fit_rows, rollup_lines
 from .tokens import count_tokens
 
@@ -42,6 +42,9 @@ MAX_DETAILED = 200
 
 #: Beyond a handful the list stops being a finding and becomes a wall.
 MAX_ORPHANS_SHOWN = 5
+
+#: Cap external-caller alerts so a broad refactor never crowds out diff hunks.
+MAX_EXTERNAL_REFS_SHOWN = 4
 
 
 @dataclass(slots=True)
@@ -130,6 +133,26 @@ def _named(changeset: ChangeSet, files: list[str], worktree: bool) -> list[str]:
 
 
 _ORPHAN_PREFIX = "unreferenced (name appears nowhere else): "
+_EXTREF_PREFIX = "unmodified refs (interface change): "
+_MAX_COMMITS_SHOWN = 5
+
+
+def _commit_summary_line(repo: Repo, base: str, head: str | None) -> str:
+    """One-line summary of non-merge commits in ``base..head`` for PR context."""
+    if not head:
+        return ""
+    raw = repo.text(
+        "log", "--no-merges", "--format=%h %s", "-n", str(_MAX_COMMITS_SHOWN + 1),
+        f"{base}..{head}", check=False,
+    )
+    items = [line.strip() for line in raw.splitlines() if line.strip()]
+    if not items:
+        return ""
+    has_more = len(items) > _MAX_COMMITS_SHOWN
+    shown = items[:_MAX_COMMITS_SHOWN]
+    clipped = [s if len(s) <= 80 else s[:77] + "..." for s in shown]
+    count_lbl = f"{len(shown)}+" if has_more else str(len(shown))
+    return f"commits ({count_lbl}): " + "; ".join(clipped)
 
 
 def _orphan_line(orphans: list[str], spare: int) -> str:
@@ -141,6 +164,23 @@ def _orphan_line(orphans: list[str], spare: int) -> str:
         if count_tokens(line) <= spare:
             return line
     return ""
+
+
+def _external_ref_lines(external_refs: list[ExternalRef], spare: int) -> list[str]:
+    """Compact unmodified-caller alerts for removed/signature-changed symbols."""
+    if not external_refs or spare <= 0:
+        return []
+    rendered: list[str] = []
+    for ref in external_refs[:MAX_EXTERNAL_REFS_SHOWN]:
+        more = ref.file_count - len(ref.locations)
+        tail = f" (+{more} files)" if more > 0 else ""
+        item = f"{ref.entity_id} ({ref.kind}) -> {', '.join(ref.locations)}{tail}"
+        cand = [*rendered, f"{_EXTREF_PREFIX}{item}" if not rendered else f"  {item}"]
+        if count_tokens("\n".join(cand)) <= spare:
+            rendered = cand
+        else:
+            break
+    return rendered
 
 
 def _ranked_details(plan: DisplayDiffs, lookup: dict[str, EntityChange],
@@ -250,7 +290,8 @@ def _detail(repo: Repo, base: str, head: str | None, change: EntityChange,
 
 def _summary_lines(material: list[EntityChange], headline: str, budget: int,
                    summary_budget: int, orphans: list[str],
-                   intent: Intent | None = None
+                   intent: Intent | None = None,
+                   external_refs: list[ExternalRef] | None = None,
                    ) -> tuple[list[SummaryRow], str, str]:
     """Entity lines and the assembled summary, inside both the share and the cap."""
     rows, _ = fit_rows(material, summary_budget, intent=intent, group_paths=True)
@@ -265,7 +306,12 @@ def _summary_lines(material: list[EntityChange], headline: str, budget: int,
     # everything else: appending it unmeasured made `--budget 120` emit 211.
     spare = budget - count_tokens("\n".join([headline, "", *lines]))
     shown = _orphan_line(orphans, spare)
-    display_lines = [*lines, shown] if shown else lines
+    display_lines = [*lines, shown] if shown else list(lines)
+    if external_refs:
+        ext_spare = budget - count_tokens("\n".join([headline, "", *display_lines]))
+        ext_lines = _external_ref_lines(external_refs, ext_spare)
+        if ext_lines and count_tokens("\n".join([headline, "", *display_lines, *ext_lines])) <= budget:
+            display_lines.extend(ext_lines)
     summary = "\n".join([headline, "", *display_lines]) if display_lines else headline
     return rows, summary, shown
 
@@ -293,6 +339,8 @@ def _try_compact_complete(
     metadata_only_moves: set[str],
     cache: dict,
     intent: Intent | None,
+    external_refs: list[ExternalRef] | None = None,
+    commit_line: str = "",
 ) -> tuple[str, list[str], list[str], set[str]] | None:
     """Fit 100% of hunks by dropping redundant L1 summary rows when possible.
 
@@ -336,19 +384,32 @@ def _try_compact_complete(
         base_summary = "\n".join([cand_head, "", *move_lines]) if move_lines else cand_head
         if count_tokens(_assemble(base_summary, all_sections)) > budget:
             continue
+        extra_lines = list(move_lines)
         if orphans:
-            matched: str | None = None
+            matched_orphan: str | None = None
             for count in range(min(len(orphans), MAX_ORPHANS_SHOWN), 0, -1):
                 orphan_line = _ORPHAN_PREFIX + ", ".join(orphans[:count])
-                cand_summary = "\n".join([cand_head, "", *move_lines, orphan_line])
-                cand_text = _assemble(cand_summary, all_sections)
-                if count_tokens(cand_text) <= budget:
-                    matched = cand_text
+                cand_summary = "\n".join([cand_head, "", *extra_lines, orphan_line])
+                if count_tokens(_assemble(cand_summary, all_sections)) <= budget:
+                    matched_orphan = orphan_line
                     break
-            if matched is None:
+            if matched_orphan is None:
                 continue
-            return matched, all_sections, all_detailed, all_shown
-        return _assemble(base_summary, all_sections), all_sections, all_detailed, all_shown
+            extra_lines.append(matched_orphan)
+        if external_refs:
+            cur_summary = "\n".join([cand_head, "", *extra_lines]) if extra_lines else cand_head
+            ext_spare = budget - count_tokens(_assemble(cur_summary, all_sections))
+            ext_lines = _external_ref_lines(external_refs, ext_spare)
+            if ext_lines:
+                cand_summary = "\n".join([cand_head, "", *extra_lines, *ext_lines])
+                if count_tokens(_assemble(cand_summary, all_sections)) <= budget:
+                    extra_lines.extend(ext_lines)
+        if commit_line:
+            cand_summary = "\n".join([cand_head, commit_line, "", *extra_lines]) if extra_lines else f"{cand_head}\n{commit_line}"
+            if count_tokens(_assemble(cand_summary, all_sections)) <= budget:
+                return _assemble(cand_summary, all_sections), all_sections, all_detailed, all_shown
+        final_summary = "\n".join([cand_head, "", *extra_lines]) if extra_lines else cand_head
+        return _assemble(final_summary, all_sections), all_sections, all_detailed, all_shown
     return None
 
 
@@ -357,11 +418,31 @@ def compose(repo: Repo, base: str, head: str | None, changeset: ChangeSet,
             respect_raw_diff: bool = True,
             check_references: bool = True,
             intent: Intent | None = None,
-            surface: Literal["cli", "mcp"] = "cli") -> Answer:
+            surface: Literal["cli", "mcp"] = "cli",
+            matches: list[EntityChange] | None = None) -> Answer:
     """A complete answer in one call, within budget and never costlier than git."""
     material = changeset.material()
     material_ids = {c.id for c in material}
     lookup = {change.id: change for change in changeset}
+    by_mat_id: dict[str, list[EntityChange]] = {}
+    for c in material:
+        by_mat_id.setdefault(c.id, []).append(c)
+    for cid, group in by_mat_id.items():
+        if len(group) == 2:
+            rems = [c for c in group if c.kind is ChangeKind.REMOVED and c.previous is not None]
+            adds = [c for c in group if c.kind is ChangeKind.ADDED and c.current is not None]
+            if len(rems) == 1 and len(adds) == 1:
+                prev_e, curr_e = rems[0].previous, adds[0].current
+                paired_kind = (
+                    ChangeKind.SIGNATURE_CHANGED
+                    if prev_e.signature_hash != curr_e.signature_hash
+                    else ChangeKind.BODY_CHANGED
+                )
+                lookup[cid] = EntityChange(
+                    kind=paired_kind,
+                    previous=prev_e,
+                    current=curr_e,
+                )
     worktree = head is None or head == ""
     capped_by_raw = False
 
@@ -380,13 +461,17 @@ def compose(repo: Repo, base: str, head: str | None, changeset: ChangeSet,
                       capped_by_raw=capped_by_raw, budget=budget,
                       truncated=headline != raw_headline or bool(omitted))
 
-    orphans = unreferenced(repo, changeset) if check_references else []
+    if check_references:
+        orphans, external_refs = diff_references(repo, changeset, head=head or None)
+    else:
+        orphans, external_refs = [], []
     # A brief answer has no hunks to protect, so reserving a share for them
     # would cap the summary below the budget the caller actually granted.
     summary_budget = (_summary_budget(budget, count_tokens(headline)) if detail
                       else max(0, budget - count_tokens(headline)))
     rows, summary, shown = _summary_lines(material, headline, budget,
-                                          summary_budget, orphans, intent=intent)
+                                          summary_budget, orphans, intent=intent,
+                                          external_refs=external_refs)
     lost_orphans = bool(orphans) and not shown
 
     if not detail:
@@ -414,7 +499,7 @@ def compose(repo: Repo, base: str, head: str | None, changeset: ChangeSet,
     sections: list[str] = []
     detailed: list[str] = []
     cache: dict = {}
-    plan = display_change_diffs(repo, base, head, list(changeset), cache=cache)
+    plan = display_change_diffs(repo, base, head, list(changeset), cache=cache, matches=matches)
     ranked = _ranked_details(plan, lookup, intent)
     shown_details: set[str] = set()
     attempted = 0
@@ -455,7 +540,7 @@ def compose(repo: Repo, base: str, head: str | None, changeset: ChangeSet,
         if spare > 0:
             grown, grown_summary, grown_shown = _summary_lines(
                 material, headline, budget, summary_budget + spare, orphans,
-                intent=intent)
+                intent=intent, external_refs=external_refs)
             if (len(grown) >= len(rows) and grown != rows
                     and count_tokens(_assemble(grown_summary, sections)) <= budget):
                 rows, summary, shown = grown, grown_summary, grown_shown
@@ -473,13 +558,17 @@ def compose(repo: Repo, base: str, head: str | None, changeset: ChangeSet,
 
     names_missing, code_missing = omissions()
 
-    # If hunks were dropped only because L1 summary rows consumed budget, check
-    # whether omitting those redundant summary rows lets 100% of hunks fit.
+    # If hunks were dropped only because L1 summary rows consumed budget, or on
+    # the compact MCP surface when every hunk fits in full, drop redundant L1
+    # summary rows that duplicate the section headers already shown below.
+    commit_line = _commit_summary_line(repo, base, head) if (surface == "mcp" and not worktree) else ""
     rescued = None
-    if code_missing:
+    if code_missing or (surface == "mcp" and not code_missing and sections):
         rescued = _try_compact_complete(
             repo, base, head, headline, worktree, budget, material, orphans,
             plan, ranked, metadata_only_moves, cache, intent,
+            external_refs=external_refs,
+            commit_line=commit_line,
         )
 
     if rescued is not None:
@@ -527,7 +616,8 @@ def compose(repo: Repo, base: str, head: str | None, changeset: ChangeSet,
 
 def material_patch(repo: Repo, base: str, head: str | None,
                    changeset: ChangeSet, budget: int = DEFAULT_BUDGET,
-                   respect_raw_diff: bool = True) -> PatchAnswer:
+                   respect_raw_diff: bool = True,
+                   matches: list[EntityChange] | None = None) -> PatchAnswer:
     """Budgeted patch content with explicit emission coverage.
 
     Coverage follows shared ownership: a child represented by a parent hunk
@@ -542,7 +632,7 @@ def material_patch(repo: Repo, base: str, head: str | None,
     cache: dict = {}
     parts: list[str] = []
     detailed: list[str] = []
-    plan = display_change_diffs(repo, base, head, list(changeset), cache=cache)
+    plan = display_change_diffs(repo, base, head, list(changeset), cache=cache, matches=matches)
     lookup = {change.id: change for change in changeset}
 
     for change in _ranked_details(plan, lookup):

@@ -2,14 +2,20 @@
 
 `gita serve` exposes 6 read-only tools over `stdio` via `src/gita/mcp/server.py`. Every tool accepts an optional `repo: str = ""` parameter (defaulting to the server's repository path or `GITA_REPO`), calls `gita.mcp.tools` in-process, and returns compact plain text with 1-based head-file line numbers formatted by `src/gita/mcp/format.py`.
 
-Immutable commit-to-commit diff ranges (`gita_diff` and `gita_show`) reuse a bounded in-memory LRU cache inside the server process so drilling into symbols after an overview avoids re-parsing the same commit range. Working-tree and staged diffs (`head=None`) are always computed fresh.
+All six tools use the committed entity index. Run `gita index` before starting queries. Missing or out-of-scope evidence is an error, never an implicit switch to the derived engine. Working-tree diffs (`head=None`) overlay only dirty and untracked files on the indexed baseline.
+
+Committed comparisons and impact analysis require both endpoints in the selected first-parent generation. Merge side-parent attribution does not make every side-branch commit queryable: an uncovered PR base returns `outside_scope`, without heuristic re-matching.
+
+Optional reference hints use whole-word name searches, not a call graph. Generic accessor names and non-identifier callback labels are excluded from orphan/caller inference.
+
+The AACR evaluation adapter requires indexed engine provenance for every successful Gita call and records it in the tool audit. Its runner verifies all selected repositories, including cached endpoint membership, before starting model sessions; a setup failure stops the run before either review arm. Saved treatment calls without indexed provenance cannot be resumed into the same output directory.
 
 ## Tool summary
 
 | Tool | Engine | Mutates local index? | Default budget | Purpose |
 | --- | --- | --- | ---: | --- |
-| `gita_diff` | Stateless or indexed | No | 2,000 | Entity-level diff with noise filtered, interface flags, and line-numbered hunks. |
-| `gita_show` | Stateless | No | none | Exact line-numbered diff hunks for one entity, container, or file path. |
+| `gita_diff` | Indexed + overlay | No | 2,000 | Entity-level diff with noise filtered, interface flags, and line-numbered hunks. |
+| `gita_show` | Indexed + overlay | No | none | Exact line-numbered diff hunks for one entity, container, or file path. |
 | `gita_context` | Indexed + overlay | No | 1,800 | One-shot pre-edit briefing: numbered source, worktree delta, churn risk, recent commits, and coupled siblings/tests. |
 | `gita_impact` | Indexed + overlay | No | 2,000 | Historically coupled live code and tests not yet modified in `base..head` or working tree. |
 | `gita_related` | Indexed | No | 2,000 | Top historically co-changed functions, files, and tests for one entity across renames. |
@@ -21,10 +27,10 @@ Immutable commit-to-commit diff ranges (`gita_diff` and `gita_show`) reuse a bou
 
 MCP `gita_diff` and `gita_show` default to `base="HEAD^", head="HEAD"`, whereas CLI `gita diff` defaults to the uncommitted working tree. Pass `base="HEAD", head=None` in MCP calls to inspect uncommitted working-tree changes.
 
-- `gita_diff(base="HEAD^", head="HEAD", budget=2000, filter="", interface_only=False, brief=False, intent="", patch=False, indexed=False, scope=None, repo="")`
-  Compares `base` and `head` (pass `base="HEAD", head=None` for uncommitted working-tree changes). Strips formatting noise, flags interface changes, and includes 1-based head line numbers on code hunks. If output is truncated to fit `budget`, the response names the omitted entities so you can follow up with `gita_show` or `gita_diff(filter=...)`. When `indexed=True`, uses persistent indexed identities and overlays dirty working-tree files read-only when `head` is `None`.
-- `gita_show(entity, base="HEAD^", head="HEAD", repo="")`
-  Returns exact 1-based line-numbered diff hunks for one entity ID, bare name, rolled-up container, or file path. Reuses the cached commit-to-commit diff when `head` is a committed revision.
+- `gita_diff(base="HEAD^", head="HEAD", budget=2000, filter="", interface_only=False, brief=False, intent="", patch=False, indexed=True, scope=None, repo="")`
+  Compares persistent endpoint states (pass `base="HEAD", head=None` for a read-only working-tree overlay). Strips formatting noise, flags interface changes, and includes 1-based head line numbers. Truncated responses name omitted entities. The server rejects `indexed=False`.
+- `gita_show(entity, base="HEAD^", head="HEAD", scope=None, repo="")`
+  Returns exact 1-based line-numbered diff hunks using indexed pairings for one entity ID, bare name, rolled-up container, or file path, including cross-file moves. A move without source edits returns rename metadata. When the index records separate removal and addition at one locator, both patches are retained with an explicit unproven-continuity notice, rather than silently selecting one.
 
 ### Agent orientation and co-change tools
 

@@ -22,7 +22,14 @@ from gita.mcp.tools import (
 )
 
 
-class TestDiffTool:
+class IndexedRepoTests:
+    @pytest.fixture(autouse=True)
+    def indexed_repo(self, repo):
+        built = index_tool(str(repo.root), action="build", workers=1, budget=20000)
+        assert built["error"] is None, built
+
+
+class TestDiffTool(IndexedRepoTests):
     def test_returns_a_complete_answer_and_entity_ids(self, repo):
         result = diff_tool(str(repo.root))
         assert result["answer"]
@@ -43,7 +50,7 @@ class TestDiffTool:
         assert diff_tool(str(repo.root))["noise_filtered"] > 0
 
 
-class TestExpandTool:
+class TestExpandTool(IndexedRepoTests):
     def test_lists_children(self, repo):
         result = expand_tool(str(repo.root), "app.py::Store")
         assert any("get" in line for line in result["lines"])
@@ -52,7 +59,7 @@ class TestExpandTool:
         assert "error" in expand_tool(str(repo.root), "app.py::nope")
 
 
-class TestShowTool:
+class TestShowTool(IndexedRepoTests):
     def test_returns_a_patch(self, repo):
         result = show_tool(str(repo.root), "app.py::Store::get")
         assert "self.data[key]" in result["patch"]
@@ -64,7 +71,7 @@ class TestShowTool:
         assert "error" in show_tool(str(repo.root), "app.py::nope")
 
 
-class TestFiltering:
+class TestFiltering(IndexedRepoTests):
     def test_filter_narrows_changes(self, repo):
         result = diff_tool(str(repo.root), filter="handle")
         assert "handle" in result["answer"]
@@ -86,7 +93,7 @@ class TestFailureModes:
         assert "error" in diff_tool(str(repo.root), base="nope123")
 
 
-class TestServer:
+class TestServer(IndexedRepoTests):
     """Wiring only -- the contract itself is covered above."""
 
     @pytest.fixture
@@ -129,6 +136,16 @@ class TestServer:
         assert "self.data[key]" in show_res
         assert re.search(r"\d+:[+ ]", show_res)
 
+    def test_server_refuses_explicit_legacy_diff(self, server):
+        import asyncio
+        try:
+            from mcp.server.mcpserver.exceptions import ToolError
+        except ImportError:
+            from mcp.server.fastmcp.exceptions import ToolError
+
+        with pytest.raises(ToolError, match="require the indexed engine"):
+            asyncio.run(server.call_tool("gita_diff", {"indexed": False}))
+
     def test_entity_tool_supports_file_outline_and_numbered_source(self, repo):
         import re
 
@@ -151,14 +168,14 @@ class TestServer:
                SERVER_INSTRUCTIONS.index("gita_show")
 
 
-class TestHistoryTool:
-    def test_entity_history_needs_no_index(self, repo):
-        result = history_tool(str(repo.root), entity="handle", brief=True)
+class TestHistoryTool(IndexedRepoTests):
+    def test_derived_entity_history_requires_explicit_selection(self, repo):
+        result = history_tool(str(repo.root), entity="handle", brief=True, indexed=False)
         assert result["entity"] == "handle"
         assert result["events"][0]["kind"] == "signature_changed"
 
     def test_range_history_selects_commits(self, repo):
-        result = history_tool(str(repo.root), base="HEAD^", head="HEAD")
+        result = history_tool(str(repo.root), base="HEAD^", head="HEAD", indexed=False)
         assert [commit["subject"] for commit in result["commits"]] == ["second"]
 
     def test_missing_selector_is_an_error(self, repo):
@@ -342,6 +359,69 @@ class TestIndexedTools:
         assert src["error"] is None
         assert src["results"][0]["content"] == item["source"]["content"]
 
+    def test_entity_tool_batch_shares_session_and_formats_compactly(self, repo, built):
+        from gita.mcp.tools import entity_tool
+
+        batch = entity_tool(str(repo.root), entities=["handle", "Store::get"])
+        assert batch["command"] == "entity_batch"
+        assert batch["error"] is None
+        assert len(batch["items"]) == 2
+        rendered = mcp_fmt.format_entity(batch)
+        assert "handle" in rendered
+        assert "Store::get" in rendered
+        assert "def handle(" in rendered
+        assert "def get(" in rendered
+
+    def test_dotted_module_resolution_and_unparsed_file_diagnostic(self, tmp_path):
+        from gita.mcp import format as mcp_fmt
+        from gita.mcp.tools import context_tool, entity_tool
+        from gita.vcs.git import Repo
+
+        root = tmp_path / "wave5_repo"
+        (root / "pkg").mkdir(parents=True)
+        (root / "pkg" / "mod.py").write_text(
+            "class Helper:\n"
+            "    def compute(self, x):\n"
+            "        return x + 1\n\n"
+            "def top_fn(y):\n"
+            "    return y * 2\n",
+            encoding="utf-8",
+        )
+        (root / "broken.py").write_text("def broken(:\n    pass\n", encoding="utf-8")
+        (root / "notes.txt").write_text("plain text unsupported\n", encoding="utf-8")
+        r = Repo(root)
+        r.text("init")
+        r.text("config", "user.email", "t@example.com")
+        r.text("config", "user.name", "t")
+        r.text("add", ".")
+        r.text("commit", "-m", "initial")
+
+        res_idx = index_tool(str(root), action="build")
+        assert res_idx["error"] is None
+
+        # Dotted module notation resolves both top-level function and Class.method
+        res_fn = entity_tool(str(root), entity="pkg.mod.top_fn")
+        assert res_fn["status"] == "unique"
+        assert res_fn["results"][0]["occurrence"]["path"] == "pkg/mod.py"
+        assert res_fn["results"][0]["occurrence"]["names"] == ["top_fn"]
+
+        res_meth = entity_tool(str(root), entity="pkg.mod.Helper.compute")
+        assert res_meth["status"] == "unique"
+        assert res_meth["results"][0]["occurrence"]["path"] == "pkg/mod.py"
+        assert res_meth["results"][0]["occurrence"]["names"] == ["Helper", "compute"]
+
+        # Unparsed file lookup returns actionable diagnostic instead of opaque not_found
+        res_bad = context_tool(str(root), "broken.py::broken")
+        assert res_bad["status"] == "not_found"
+        assert res_bad["file_diagnostic"]["status"] == "parse_error"
+        rendered_bad = mcp_fmt.format_context(res_bad)
+        assert "broken.py" in rendered_bad
+        assert "parse_error" in rendered_bad
+
+        res_outline = entity_tool(str(root), path="broken.py")
+        rendered_outline = mcp_fmt.format_entity(res_outline, path="broken.py")
+        assert "unparsed in index" in rendered_outline
+
     def test_compact_envelope_cuts_metadata_tokens_and_provenance_opt_in_restores_full_audit(self, repo, built):
         import json
         from gita.context import count_tokens
@@ -394,7 +474,7 @@ class TestIndexedTools:
         assert "policy" in verbose_payload and "boundary" in verbose_payload
 
 
-class TestFrictionFreeMcpNavigation:
+class TestFrictionFreeMcpNavigation(IndexedRepoTests):
     """WI-08: eliminate raw-diff fallback, bad tool errors, and wrong follow-up hints."""
 
     def test_expand_accepts_file_paths_and_returns_show_hints(self, repo):
@@ -475,6 +555,7 @@ class TestFrictionFreeMcpNavigation:
         )
         repo._run("add", "discounts.py")
         repo._run("commit", "-qm", "add discounts")
+        assert index_tool(str(repo.root), action="build", workers=1)["error"] is None
 
         expanded = expand_tool(str(repo.root), "discounts.py", base="HEAD^", head="HEAD")
         assert "error" not in expanded
@@ -496,7 +577,7 @@ class TestFrictionFreeMcpNavigation:
         assert cut["next"]
         assert all(step["entity"] in cut["omitted"] for step in cut["next"])
 
-    def test_rev_to_rev_diff_and_show_reuse_cached_changeset(self, repo, monkeypatch):
+    def test_explicit_derived_diff_and_show_reuse_cached_changeset(self, repo, monkeypatch):
         from gita.mcp import tools as mcp_tools
 
         mcp_tools.clear_caches()
@@ -510,20 +591,20 @@ class TestFrictionFreeMcpNavigation:
 
         monkeypatch.setattr(mcp_tools, "diff_revisions", counting_diff)
 
-        first = diff_tool(str(repo.root), base="HEAD^", head="HEAD")
+        first = diff_tool(str(repo.root), base="HEAD^", head="HEAD", indexed=False)
         assert "error" not in first
         assert calls == 1
 
         # Second diff with a filter and a bare-name show both reuse the cached ChangeSet.
-        second = diff_tool(str(repo.root), base="HEAD^", head="HEAD", filter="app.py")
+        second = diff_tool(str(repo.root), base="HEAD^", head="HEAD", filter="app.py", indexed=False)
         assert "error" not in second
-        shown = show_tool(str(repo.root), "handle", base="HEAD^", head="HEAD")
+        shown = show_tool(str(repo.root), "handle", base="HEAD^", head="HEAD", indexed=False)
         assert "error" not in shown
         assert shown["entity"] == "app.py::handle"
         assert calls == 1
 
         mcp_tools.clear_caches()
-        diff_tool(str(repo.root), base="HEAD^", head="HEAD")
+        diff_tool(str(repo.root), base="HEAD^", head="HEAD", indexed=False)
         assert calls == 2
 
     def test_working_tree_diff_is_never_cached(self, repo):
@@ -541,3 +622,293 @@ class TestFrictionFreeMcpNavigation:
         second = diff_tool(str(repo.root), base="HEAD", head=None)
         assert "draft_two" in second["answer"]
         assert "draft_one" not in second["answer"]
+
+
+class TestIndexedBenchmarkBugRegressions:
+    def test_format_context_related_entity_surface_ambiguous_candidates_with_eids(self):
+        ambiguous_res = {
+            "status": "ambiguous",
+            "error": {"code": "ambiguous", "message": "More than one identity matches."},
+            "page": {"shown": 2, "total": 2, "next_cursor": None},
+            "results": [
+                {
+                    "eid": "oeid1_230554f808880000",
+                    "lifecycle": "present",
+                    "occurrence": {
+                        "path": "Conn.cs",
+                        "names": ["NS", "SSH", "StartSSHProcess"],
+                        "kind": "method",
+                        "span": {"start_line": 100, "end_line": 200},
+                    },
+                },
+                {
+                    "eid": "oeid1_1801727c434d0000",
+                    "lifecycle": "present",
+                    "occurrence": {
+                        "path": "Conn.cs",
+                        "names": ["NS", "SSH", "StartSSHProcess"],
+                        "kind": "method",
+                        "span": {"start_line": 250, "end_line": 310},
+                    },
+                },
+            ],
+        }
+        for formatted in (
+            mcp_fmt.format_context(ambiguous_res),
+            mcp_fmt.format_related(ambiguous_res),
+            mcp_fmt.format_entity(ambiguous_res),
+        ):
+            assert formatted.startswith("ambiguous (2 matches, showing 2):")
+            assert "eid=oeid1_230554f80888" in formatted
+            assert "eid=oeid1_1801727c434d" in formatted
+            assert "L100-200" in formatted
+            assert "L250-310" in formatted
+
+    def test_cpp_out_of_line_and_namespace_suffix_resolution(self, tmp_path):
+        import subprocess
+        from gita.mcp.tools import context_tool
+
+        subprocess.run(["git", "init", "-q", "-b", "main"], cwd=tmp_path, check=True)
+        subprocess.run(["git", "config", "user.name", "Test"], cwd=tmp_path, check=True)
+        subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=tmp_path, check=True)
+        (tmp_path / "FemVTKTools.cpp").write_text(
+            "namespace Fem {\nvoid FemVTKTools::frdToVTK(int x) {\n    int y = x + 1;\n}\n}\n",
+            encoding="utf-8",
+        )
+        (tmp_path / "GetModuleCommand.cs").write_text(
+            "namespace Microsoft.PowerShell.Commands {\n"
+            "  public class GetModuleCommand {\n"
+            "    private void GetLoadedModules() { int a = 1; }\n"
+            "  }\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        subprocess.run(["git", "add", "."], cwd=tmp_path, check=True)
+        subprocess.run(["git", "commit", "-qm", "init"], cwd=tmp_path, check=True)
+        assert index_tool(str(tmp_path), action="build", workers=1)["error"] is None
+
+        cpp_loc = entity_tool(str(tmp_path), entity="FemVTKTools.cpp::Fem::FemVTKTools::frdToVTK")
+        assert cpp_loc["status"] == "unique", cpp_loc
+        assert "int y = x + 1;" in cpp_loc["results"][0]["source"]["content"]
+
+        cpp_short = entity_tool(str(tmp_path), entity="FemVTKTools::frdToVTK")
+        assert cpp_short["status"] == "unique", cpp_short
+
+        cs_suffix = entity_tool(str(tmp_path), entity="GetModuleCommand::GetLoadedModules")
+        assert cs_suffix["status"] == "unique", cs_suffix
+        assert "GetLoadedModules" in cs_suffix["results"][0]["source"]["content"]
+
+        cs_ctx = context_tool(str(tmp_path), entity="GetModuleCommand::GetLoadedModules")
+        assert cs_ctx["status"] == "ok", cs_ctx
+
+    def test_show_falls_back_to_raw_diff_for_excluded_files(self, tmp_path):
+        import subprocess
+
+        subprocess.run(["git", "init", "-q", "-b", "main"], cwd=tmp_path, check=True)
+        subprocess.run(["git", "config", "user.name", "Test"], cwd=tmp_path, check=True)
+        subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=tmp_path, check=True)
+        (tmp_path / "config.json").write_text('{"version": 1}\n', encoding="utf-8")
+        subprocess.run(["git", "add", "."], cwd=tmp_path, check=True)
+        subprocess.run(["git", "commit", "-qm", "init"], cwd=tmp_path, check=True)
+        (tmp_path / "config.json").write_text('{"version": 2}\n', encoding="utf-8")
+        subprocess.run(["git", "add", "."], cwd=tmp_path, check=True)
+        subprocess.run(["git", "commit", "-qm", "bump"], cwd=tmp_path, check=True)
+        assert index_tool(str(tmp_path), action="build", workers=1)["error"] is None
+
+        shown = show_tool(str(tmp_path), "config.json", base="HEAD^", head="HEAD")
+        assert "error" not in shown, shown
+        assert shown["engine"] == "indexed"
+        assert '"version": 2' in shown["patch"]
+
+    def test_entity_truncates_oversized_source_instead_of_budget_error(self, tmp_path):
+        import subprocess
+
+        subprocess.run(["git", "init", "-q", "-b", "main"], cwd=tmp_path, check=True)
+        subprocess.run(["git", "config", "user.name", "Test"], cwd=tmp_path, check=True)
+        subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=tmp_path, check=True)
+        body = "\n".join(f"    total += {i} * value" for i in range(180))
+        (tmp_path / "big.py").write_text(
+            f"def big_compute(value):\n    total = 0\n{body}\n    return total\n",
+            encoding="utf-8",
+        )
+        subprocess.run(["git", "add", "."], cwd=tmp_path, check=True)
+        subprocess.run(["git", "commit", "-qm", "init"], cwd=tmp_path, check=True)
+        assert index_tool(str(tmp_path), action="build", workers=1)["error"] is None
+
+        res = entity_tool(str(tmp_path), entity="big_compute", budget=400)
+        assert res["error"] is None, res
+        assert res["status"] == "unique"
+        src = res["results"][0]["source"]
+        assert src["truncated"] is True
+        assert 0 < src["shown_lines"] < src["total_lines"]
+        formatted = mcp_fmt.format_entity(res)
+        assert "truncated: showing" in formatted
+
+    def test_overloaded_method_diff_and_show_emit_compact_hunk_without_bogus_removed_ref(self, tmp_path):
+        import subprocess
+
+        subprocess.run(["git", "init", "-q", "-b", "main"], cwd=tmp_path, check=True)
+        subprocess.run(["git", "config", "user.name", "Test"], cwd=tmp_path, check=True)
+        subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=tmp_path, check=True)
+        filler = "\n".join(f"            x += {i};" for i in range(40))
+        v1 = (
+            "namespace Demo {\n  public class Conn {\n"
+            f"    public int Start(int a) {{\n      int x = a;\n{filler}\n      return x + 1;\n    }}\n"
+            "    public int Start(string s) { return s.Length; }\n"
+            "  }\n}\n"
+        )
+        v2 = (
+            "namespace Demo {\n  public class Conn {\n"
+            f"    public int Start(int a) {{\n      int x = a;\n{filler}\n      return x + 99;\n    }}\n"
+            "    public int Start(string s) { return s.Length; }\n"
+            "  }\n}\n"
+        )
+        (tmp_path / "Conn.cs").write_text(v1, encoding="utf-8")
+        (tmp_path / "Caller.cs").write_text("namespace Demo { class C { void F(Conn c) { c.Start(1); } } }\n", encoding="utf-8")
+        subprocess.run(["git", "add", "."], cwd=tmp_path, check=True)
+        subprocess.run(["git", "commit", "-qm", "v1"], cwd=tmp_path, check=True)
+        (tmp_path / "Conn.cs").write_text(v2, encoding="utf-8")
+        subprocess.run(["git", "add", "."], cwd=tmp_path, check=True)
+        subprocess.run(["git", "commit", "-qm", "v2"], cwd=tmp_path, check=True)
+        assert index_tool(str(tmp_path), action="build", workers=1)["error"] is None
+
+        diff = diff_tool(str(tmp_path), base="HEAD^", head="HEAD")
+        assert diff["truncated"] is False, diff
+        assert "return x + 99;" in diff["answer"]
+        assert "Start (removed)" not in diff["answer"]
+
+        shown = show_tool(str(tmp_path), "Start", base="HEAD^", head="HEAD")
+        assert "error" not in shown, shown
+        assert "continuity is not established" in shown["patch"]
+        assert "return x + 99;" in shown["patch"]
+        assert "s.Length" not in shown["patch"]
+        # Compact unified diff, not a full 40-line deletion + 40-line addition dump.
+        assert shown["patch"].count("\n-") <= 3
+        assert shown["patch"].count("\n+") <= 3
+
+    def test_diff_includes_changed_excluded_non_ast_files_without_marking_parse_errors(self, tmp_path):
+        import subprocess
+
+        subprocess.run(["git", "init", "-q", "-b", "main"], cwd=tmp_path, check=True)
+        subprocess.run(["git", "config", "user.name", "Test"], cwd=tmp_path, check=True)
+        subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=tmp_path, check=True)
+        (tmp_path / "app.py").write_text("def greet():\n    return 'hi'\n", encoding="utf-8")
+        (tmp_path / "view.svelte").write_text("<script>let x = 1;</script>\n<p>{x}</p>\n", encoding="utf-8")
+        (tmp_path / "icon.bin").write_bytes(b"\x00\x01\x02\x03")
+        subprocess.run(["git", "add", "."], cwd=tmp_path, check=True)
+        subprocess.run(["git", "commit", "-qm", "v1"], cwd=tmp_path, check=True)
+        (tmp_path / "app.py").write_text("def greet():\n    return 'hello'\n", encoding="utf-8")
+        (tmp_path / "view.svelte").write_text("<script>let x = 2;</script>\n<p>{x}</p>\n", encoding="utf-8")
+        (tmp_path / "icon.bin").write_bytes(b"\x00\x01\x02\x04")
+        subprocess.run(["git", "add", "."], cwd=tmp_path, check=True)
+        subprocess.run(["git", "commit", "-qm", "v2"], cwd=tmp_path, check=True)
+        assert index_tool(str(tmp_path), action="build", workers=1)["error"] is None
+
+        diff = diff_tool(str(tmp_path), base="HEAD^", head="HEAD")
+        assert diff["truncated"] is False, diff
+        assert "view.svelte" in diff["answer"]
+        assert "let x = 2;" in diff["answer"]
+        assert "icon.bin" not in diff["answer"]
+        cov = diff.get("coverage") or {}
+        assert (cov.get("gaps") or 0) == 0
+        assert "unparsed_changed_files" not in cov
+
+    def test_diff_keeps_new_namespace_contiguous_and_skips_unchanged_repeated_comments(self, tmp_path):
+        import subprocess
+
+        subprocess.run(["git", "init", "-q", "-b", "main"], cwd=tmp_path, check=True)
+        subprocess.run(["git", "config", "user.name", "Test"], cwd=tmp_path, check=True)
+        subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=tmp_path, check=True)
+        (tmp_path / "mod.cpp").write_text("int keep() { return 0; }\n", encoding="utf-8")
+        (tmp_path / "notes.py").write_text(
+            "def f1():\n    return 1\n# sep\ndef f2():\n    return 2\n# sep\ndef f3():\n    return 3\n",
+            encoding="utf-8",
+        )
+        subprocess.run(["git", "add", "."], cwd=tmp_path, check=True)
+        subprocess.run(["git", "commit", "-qm", "v1"], cwd=tmp_path, check=True)
+        (tmp_path / "mod.cpp").write_text(
+            "int keep() { return 0; }\n"
+            "namespace NewMod {\n"
+            "int alpha() { return 1; }\n"
+            "int beta() { return 2; }\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        (tmp_path / "notes.py").write_text(
+            "def f0():\n    return 0\n"
+            "def f1():\n    return 1\n# sep\ndef f2():\n    return 2\n# sep\ndef f3():\n    return 3\n",
+            encoding="utf-8",
+        )
+        subprocess.run(["git", "add", "."], cwd=tmp_path, check=True)
+        subprocess.run(["git", "commit", "-qm", "v2"], cwd=tmp_path, check=True)
+        assert index_tool(str(tmp_path), action="build", workers=1)["error"] is None
+
+        diff = diff_tool(str(tmp_path), base="HEAD^", head="HEAD")
+        assert diff["truncated"] is False, diff
+        assert "--- added mod.cpp::NewMod" in diff["answer"]
+        assert "--- added ::NewMod::alpha" not in diff["answer"]
+        assert "removed comment" not in diff["answer"]
+        assert "added comment" not in diff["answer"]
+
+    def test_shallow_repo_observed_events_and_file_co_change_fallback_in_impact_and_context(self, tmp_path):
+        import subprocess
+        from gita.mcp.tools import context_tool, impact_tool
+
+        origin = tmp_path / "origin"
+        origin.mkdir()
+        subprocess.run(["git", "init", "-q", "-b", "main"], cwd=origin, check=True)
+        subprocess.run(["git", "config", "user.name", "Test"], cwd=origin, check=True)
+        subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=origin, check=True)
+        (origin / "core.py").write_text("def base_fn():\n    return 0\n", encoding="utf-8")
+        (origin / "helper.py").write_text("def helper_fn():\n    return 0\n", encoding="utf-8")
+        subprocess.run(["git", "add", "."], cwd=origin, check=True)
+        subprocess.run(["git", "commit", "-qm", "c0"], cwd=origin, check=True)
+
+        # c1 & c2: core.py and helper.py co-change together (and introduce a new entity at seq > 0).
+        (origin / "core.py").write_text("def base_fn():\n    return 1\n\ndef added_c1():\n    return 1\n", encoding="utf-8")
+        (origin / "helper.py").write_text("def helper_fn():\n    return 1\n", encoding="utf-8")
+        subprocess.run(["git", "add", "."], cwd=origin, check=True)
+        subprocess.run(["git", "commit", "-qm", "fix: sync core and helper v1"], cwd=origin, check=True)
+
+        (origin / "core.py").write_text("def base_fn():\n    return 2\n\ndef added_c1():\n    return 2\n", encoding="utf-8")
+        (origin / "helper.py").write_text("def helper_fn():\n    return 2\n", encoding="utf-8")
+        subprocess.run(["git", "add", "."], cwd=origin, check=True)
+        subprocess.run(["git", "commit", "-qm", "fix: sync core and helper v2"], cwd=origin, check=True)
+
+        # c3 (the PR): adds a brand-new function in core.py (only an 'observed' birth on a shallow clone).
+        (origin / "core.py").write_text(
+            "def base_fn():\n    return 2\n\ndef added_c1():\n    return 2\n\ndef brand_new_pr_fn():\n    return 3\n",
+            encoding="utf-8",
+        )
+        subprocess.run(["git", "add", "."], cwd=origin, check=True)
+        subprocess.run(["git", "commit", "-qm", "pr: add brand_new_pr_fn"], cwd=origin, check=True)
+
+        # Shallow clone with depth=3 -> boundary="shallow" (c1 is seq=0 anchor, c2 is seq=1, c3 is seq=2).
+        shallow = tmp_path / "shallow"
+        subprocess.run(
+            ["git", "clone", "-q", "--depth", "3", origin.resolve().as_uri(), str(shallow)],
+            check=True,
+        )
+        assert index_tool(str(shallow), action="build", workers=1)["error"] is None
+
+        # Bug #10A: brand_new_pr_fn (observed birth at seq > 0) MUST appear in changed_entities,
+        # NOT 0 changed entities; and Bug #10B: file-level co-change MUST surface helper.py.
+        imp = impact_tool(str(shallow), base="HEAD^", head="HEAD", min_co_changes=2, min_confidence=0.25)
+        assert imp.get("error") is None, imp
+        assert imp["engine"] == "indexed"
+        chg = imp["changed_entities"]
+        assert chg["total"] >= 1, chg
+        assert any("brand_new_pr_fn" in e["locator"] for e in chg["entities"]), chg
+        coupled_paths = {r["path"] for r in imp["results"]}
+        assert "helper.py" in coupled_paths, imp
+        assert imp["analysis"].get("fallback_level") == "file_co_change", imp
+
+        # Bug #10A in context_tool: brand_new_pr_fn (observed at seq > 0) has >= 1 commit & recent event.
+        ctx = context_tool(str(shallow), "brand_new_pr_fn", at="HEAD")
+        assert ctx.get("error") is None, ctx
+        pack = ctx.get("pack") or ctx["results"][0]
+        assert pack["churn"]["total_commits"] >= 1, pack["churn"]
+        assert len(pack["recent_history"]["events"]) >= 1, pack["recent_history"]
+
+
+

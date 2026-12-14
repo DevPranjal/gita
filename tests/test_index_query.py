@@ -1094,6 +1094,31 @@ def test_history_surfaces_unaccepted_candidate_links_on_rename_plus_edit(tmp_pat
     assert old_eid in verbose_out.getvalue()
 
 
+def test_resolve_bare_file_path_finds_synthetic_module_root(tmp_path):
+    """Bare file paths emitted by gita_diff resolve to the file's synthetic <module> root."""
+    fixture = _timeline(tmp_path / "file-module-resolve", (
+        {
+            "src/utils/i18n.js": b"export function t(key) {\n  return key;\n}\n",
+            "top.py": b"def helper():\n    return 1\n",
+        },
+    ))
+    with _open(fixture) as session:
+        nested = session.resolve("src/utils/i18n.js")
+        explicit = session.resolve("src/utils/i18n.js::<module>")
+        assert nested["status"] == "unique"
+        assert nested["results"][0]["eid"] == explicit["results"][0]["eid"]
+
+        top = session.resolve("top.py")
+        top_explicit = session.resolve("top.py::<module>")
+        assert top["status"] == "unique"
+        assert top["results"][0]["eid"] == top_explicit["results"][0]["eid"]
+
+        # Real symbol names still take priority over file_module fallback.
+        sym = session.resolve("top.helper")
+        assert sym["status"] == "unique"
+        assert sym["results"][0]["eid"] == session.resolve("helper")["results"][0]["eid"]
+
+
 def test_history_surfaces_ambiguous_copy_link_and_opens_without_perf_indexes(tmp_path):
     """Copying a retained function surfaces an unaccepted ambiguous predecessor."""
     body = (

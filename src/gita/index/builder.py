@@ -133,6 +133,7 @@ class _Spool:
 		self.limits = limits
 		self.tables: list[str] = []
 		self.cursors: set[sqlite3.Cursor] = set()
+		self._check_ticks = 0
 
 	def create(self, name: str, columns: str) -> None:
 		self.db.execute(f"CREATE TEMP TABLE {name} ({columns})")
@@ -174,7 +175,11 @@ class _Spool:
 					"reason TEXT, evidence TEXT, PRIMARY KEY(source, destination, method)")
 		self.db.execute("CREATE INDEX f2_decisions_destination ON f2_decisions(destination, status)")
 
-	def check(self) -> None:
+	def check(self, *, force: bool = False) -> None:
+		if not force and self.limits.max_storage_bytes >= 64 * 1024 * 1024:
+			self._check_ticks += 1
+			if self._check_ticks & 63:
+				return
 		self.store.check_storage_limit(self.limits.max_storage_bytes)
 
 	def one(self, query: str, parameters: tuple = ()) -> sqlite3.Row | None:
@@ -682,6 +687,7 @@ class _Builder:
 					chunk,
 				)
 		self._hydrated_paths.update(paths)
+		self._count_cache.clear()
 		self.spool.check()
 
 	def _hydrate_languages(self, languages: list[str]) -> None:
@@ -787,7 +793,7 @@ class _Builder:
 		if idx == 0:
 			self.worker = replacement
 
-	def _parse(self, entry: GitTreeEntry) -> tuple[ParseResult | None, str]:
+	def _parse(self, entry: GitTreeEntry, *, load_metadata: bool = True) -> tuple[ParseResult | None, str]:
 		pending = self._pending.pop(entry.path, None)
 		if entry.object_type != "blob" or entry.mode not in (0o100644, 0o100755):
 			if pending is not None:
@@ -803,7 +809,8 @@ class _Builder:
 			self.cached += 1
 			self.store.put_coverage(self.generation, self.sequence, entry.path,
 								"source_availability", "unchecked_cached_source", None)
-			self._metadata(result)
+			if load_metadata:
+				self._metadata(result)
 			self.spool.check()
 			return result, result.status.value
 		info = pending[0] if pending is not None else self.repository.object_info(entry.oid)
@@ -826,7 +833,24 @@ class _Builder:
 								 None if spec is None else spec.name, ParseStatus.OVERSIZED,
 								 info.size, (), ("source exceeds max_blob_bytes",))
 			self.store.put_parse(result, ())
-			self._metadata(result)
+			if load_metadata:
+				self._metadata(result)
+		elif evidence._spec_for_path(entry.path) is None:
+			if pending is not None:
+				pending[2].cancel()
+				self._free_workers.append(pending[3])
+			reason = (
+				"excluded by code-first policy (lockfile or generated artifact)"
+				if evidence._is_excluded_path(entry.path)
+				else "no registered byte adapter for extension"
+			)
+			result = ParseResult(self.context.parse_fingerprint, entry.oid, entry.path,
+								 None, ParseStatus.UNSUPPORTED_LANGUAGE,
+								 info.size, (), (reason,))
+			self.parsed += 1
+			self.store.put_parse(result, ())
+			if load_metadata:
+				self._metadata(result)
 		else:
 			source = pending[1] if pending is not None else self.repository.read_object(entry.oid)
 			if source is None:
@@ -859,7 +883,8 @@ class _Builder:
 					or result.blob != entry.oid or result.path != entry.path or result.byte_length != info.size):
 				raise BuildError("parse_mismatch", "Worker returned a different source or parse interpretation")
 			self.store.put_parse(result, bundle.versions)
-			self._metadata(result, bundle.versions)
+			if load_metadata:
+				self._metadata(result, bundle.versions)
 			del bundle, source
 		if result.byte_length != info.size:
 			raise BuildError("parse_mismatch", "Cached parse byte count disagrees with the committed object")
@@ -869,6 +894,8 @@ class _Builder:
 	def _queue_prefetch(self, entry: GitTreeEntry) -> None:
 		if (self._max_workers <= 1
 				or entry.object_type != "blob" or entry.mode not in (0o100644, 0o100755)):
+			return
+		if evidence._spec_for_path(entry.path) is None:
 			return
 		if not self._free_workers and len(self.workers) >= self._max_workers:
 			return
@@ -905,12 +932,13 @@ class _Builder:
 			yield from page
 			return
 		queued: deque[GitTreeEntry] = deque()
+		max_buffer = self._max_workers * 16
 		try:
 			for entry in page:
+				while len(self._pending) >= self._max_workers or len(queued) >= max_buffer:
+					yield queued.popleft()
 				self._queue_prefetch(entry)
 				queued.append(entry)
-				if len(queued) >= self._max_workers:
-					yield queued.popleft()
 			yield from queued
 		finally:
 			self._drain_pending()
@@ -920,13 +948,14 @@ class _Builder:
 			yield from page
 			return
 		queued: deque[GitTreeChange] = deque()
+		max_buffer = self._max_workers * 16
 		try:
 			for change in page:
+				while len(self._pending) >= self._max_workers or len(queued) >= max_buffer:
+					yield queued.popleft()
 				if change.after is not None:
 					self._queue_prefetch(change.after)
 				queued.append(change)
-				if len(queued) >= self._max_workers:
-					yield queued.popleft()
 			yield from queued
 		finally:
 			self._drain_pending()
@@ -1169,9 +1198,18 @@ class _Builder:
 	def _copy_guard(self, before: sqlite3.Row, after: sqlite3.Row) -> bool:
 		if before["synthetic_root"]:
 			return False
+		if self._frontier_lazy:
+			langs = [lang for lang in (before["language"], after["language"])
+					 if lang is not None and lang not in self._hydrated_languages]
+			if langs:
+				self._hydrate_languages(langs)
 		parts = ("subtree",) if before["container"] else ("own", "body")
 		count_field = "subtree_count" if before["container"] else "body_count"
 		for part in parts:
+			# Stable, preexisting duplicates do not demonstrate a new copy or swap.
+			if (before[part + "_payload"] == after[part + "_payload"]
+					and self._count("before", before, part) > 1):
+				continue
 			if (before[count_field] or 0) >= matching.MIN_BODY_TOKENS and self.spool.one(
 				f"SELECT 1 FROM f2_after WHERE language = ? AND kind = ? AND {part}_digest = ? "
 				f"AND {part}_payload = ? AND locator != ? AND synthetic_root = ? AND container = ? LIMIT 1",
@@ -1182,6 +1220,9 @@ class _Builder:
 		parts = ("subtree",) if after["container"] else ("own", "body")
 		count_field = "subtree_count" if after["container"] else "body_count"
 		for part in parts:
+			if (before[part + "_payload"] == after[part + "_payload"]
+					and self._count("before", before, part) > 1):
+				continue
 			if (after[count_field] or 0) >= matching.MIN_BODY_TOKENS and self.spool.one(
 				f"SELECT 1 FROM f2_before other WHERE language = ? AND kind = ? AND {part}_digest = ? "
 				f"AND {part}_payload = ? AND locator != ? AND synthetic_root = ? AND container = ? AND EXISTS "
@@ -1197,6 +1238,8 @@ class _Builder:
 		part = "subtree" if after["container"] else "own"
 		if after[part + "_payload"] is None or self._gap(after["language"]):
 			return False
+		if self._frontier_lazy and after["language"] not in self._hydrated_languages:
+			self._hydrate_languages([after["language"]])
 		if any(self._count(side, after, part) != 1 for side in ("before", "after")):
 			return False
 		with closing(self._equivalents("before", after, part)) as sources:
@@ -1212,38 +1255,58 @@ class _Builder:
 		return True
 
 	def _structural(self) -> None:
-		for depth in self.spool.rows("SELECT DISTINCT depth FROM f2_after WHERE changed = 1 ORDER BY depth"):
-			for target in self.spool.rows(
-				"SELECT defkey FROM f2_after WHERE depth = ? AND changed = 1 AND eid IS NULL ORDER BY defkey",
-				(depth[0],),
+		before_groups: dict[tuple[bytes, str, str, str, str | None], list[str]] = {}
+		for b_defkey, b_path, b_name, b_kind, b_lang, b_peid in self.db.execute(
+			"SELECT child.defkey, child.path, child.name, child.kind, child.language, parent.eid "
+			"FROM f2_before child LEFT JOIN f2_before parent ON parent.defkey = child.parent_id "
+			"WHERE child.changed = 1 AND child.language IS NOT NULL",
+		):
+			before_groups.setdefault((b_path, b_name, b_kind, b_lang, b_peid), []).append(b_defkey)
+		marked_before_ambiguous: set[tuple[bytes, str, str, str, str | None]] = set()
+		for depth in self.spool.rows(
+			"SELECT DISTINCT depth FROM f2_after INDEXED BY f2_after_changed WHERE changed = 1 ORDER BY depth",
+		):
+			after_counts: dict[tuple[bytes, str, str, str, str | None], int] = {}
+			for a_path, a_name, a_kind, a_lang, a_peid in self.db.execute(
+				"SELECT child.path, child.name, child.kind, child.language, parent.eid "
+				"FROM f2_after child INDEXED BY f2_after_changed "
+				"LEFT JOIN f2_after parent ON parent.defkey = child.parent_id "
+				"WHERE child.changed = 1 AND child.language IS NOT NULL",
 			):
-				after = self._entity("after", target[0])
-				parent_eid = None if after["parent_id"] is None else self.spool.scalar(
-					"SELECT eid FROM f2_after WHERE defkey = ?", (after["parent_id"],),
-				)
+				akey = (a_path, a_name, a_kind, a_lang, a_peid)
+				after_counts[akey] = after_counts.get(akey, 0) + 1
+			targets = self.db.execute(
+				"SELECT child.*, parent.eid AS _resolved_parent_eid "
+				"FROM f2_after child LEFT JOIN f2_after parent ON parent.defkey = child.parent_id "
+				"WHERE child.depth = ? AND child.changed = 1 AND child.eid IS NULL "
+				"ORDER BY child.defkey",
+				(depth[0],),
+			).fetchall()
+			for after in targets:
+				parent_eid = None if after["parent_id"] is None else after["_resolved_parent_eid"]
 				if not after["synthetic_root"] and parent_eid is None:
 					continue
-				parameters = (after["path"], after["name"], after["kind"], after["language"], parent_eid)
-				group = ("child.path = ? AND child.name = ? AND child.kind = ? AND child.language = ? "
-						 "AND parent.eid IS ?")
-				counts = [self.spool.scalar(
-					f"SELECT count(*) FROM f2_{side} child LEFT JOIN f2_{side} parent ON parent.defkey = child.parent_id "
-					f"WHERE {group}", parameters,
-				) for side in ("before", "after")]
-				if counts != [1, 1]:
-					if (counts[0] and parent_eid is not None
-							and self._exact_sibling(after, parent_eid, (counts[0], counts[1]))):
-						continue
-					if counts[0]:
-						self._uncertain("after", after["defkey"], "ambiguous")
-						self.db.execute("UPDATE f2_before SET uncertain = 'ambiguous' WHERE defkey IN ("
-										"SELECT child.defkey FROM f2_before child LEFT JOIN f2_before parent "
-										f"ON parent.defkey = child.parent_id WHERE {group})", parameters)
+				lang = after["language"]
+				if lang is None:
 					continue
-				source = self.spool.scalar(
-					"SELECT child.defkey FROM f2_before child LEFT JOIN f2_before parent "
-					f"ON parent.defkey = child.parent_id WHERE {group}", parameters,
-				)
+				key = (after["path"], after["name"], after["kind"], lang, parent_eid)
+				before_keys = before_groups.get(key)
+				before_count = len(before_keys) if before_keys else 0
+				after_count = after_counts.get(key, 0)
+				if before_count != 1 or after_count != 1:
+					if (before_count and parent_eid is not None
+							and self._exact_sibling(after, parent_eid, (before_count, after_count))):
+						continue
+					if before_count:
+						self._uncertain("after", after["defkey"], "ambiguous")
+						if key not in marked_before_ambiguous:
+							marked_before_ambiguous.add(key)
+							self.db.executemany(
+								"UPDATE f2_before SET uncertain = 'ambiguous' WHERE defkey = ?",
+								[(dk,) for dk in before_keys],
+							)
+					continue
+				source = before_keys[0]
 				before = self._entity("before", source)
 				if before["matched"] is not None:
 					continue
@@ -1326,8 +1389,9 @@ class _Builder:
 		self._accept_graph()
 
 	def _limit(self) -> None:
-		self.limited = True
-		self.store.put_coverage(self.generation, self.sequence, None, "matching", "candidate_limit", None)
+		if not self.limited:
+			self.limited = True
+			self.store.put_coverage(self.generation, self.sequence, None, "matching", "candidate_limit", None)
 
 	def _room(self, destination: str) -> bool:
 		retained = self.spool.scalar("SELECT count(*) FROM f2_decisions WHERE destination = ? AND status != 'accepted'",
@@ -1364,6 +1428,7 @@ class _Builder:
 		before: sqlite3.Row,
 		after: sqlite3.Row,
 		new_shingles_cache: list[frozenset[bytes] | None] | None = None,
+		ambiguous_before: set[str] | None = None,
 	) -> bool:
 		if before["kind"] != after["kind"]:
 			if (before["path"], before["name"], before["parent_locator"]) == (
@@ -1389,7 +1454,11 @@ class _Builder:
 					break
 		if method is not None:
 			status, reason = "rejected", "locator_occupied"
-			if max(old_count, new_count) > 1 or before["matched"] is not None or before["uncertain"] == "ambiguous":
+			is_before_ambiguous = (
+				before["uncertain"] == "ambiguous"
+				or (ambiguous_before is not None and before["defkey"] in ambiguous_before)
+			)
+			if max(old_count, new_count) > 1 or before["matched"] is not None or is_before_ambiguous:
 				status, reason = "ambiguous", "duplicate_or_retained_source"
 			elif self._gap(after["language"]):
 				reason = "incomplete_population"
@@ -1453,7 +1522,7 @@ class _Builder:
 				own_payload = row["own_payload"]
 				if own_payload is None:
 					self._shingle_cache[version_id] = None
-					if len(self._shingle_cache) > 4096:
+					if len(self._shingle_cache) > 65536:
 						self._shingle_cache.popitem(last=False)
 					return None
 		if own_payload is None:
@@ -1469,7 +1538,7 @@ class _Builder:
 			except ValueError as error:
 				raise BuildError("corrupt", f"Candidate representation is corrupt: {error}") from error
 		self._shingle_cache[version_id] = value
-		if len(self._shingle_cache) > 4096:
+		if len(self._shingle_cache) > 65536:
 			self._shingle_cache.popitem(last=False)
 		return value
 
@@ -1478,7 +1547,10 @@ class _Builder:
 		max_candidates = self.limits.max_candidates
 		targets = self.db.execute("SELECT * FROM f2_after WHERE eid IS NULL ORDER BY locator, defkey").fetchall()
 		same_kind_cache: dict[tuple[str, str, int], list[sqlite3.Row]] = {}
+		ambiguous_before: set[str] = set()
 		for after in targets:
+			if self.considered >= max_pairs and self.limited:
+				break
 			after_key = after["defkey"]
 			existing_sources: set[str] = set()
 			retained = 0
@@ -1516,10 +1588,11 @@ class _Builder:
 					self._limit()
 					break
 				self.considered += 1
-				if self._suggest(before, after, new_shingles_cache):
+				if self._suggest(before, after, new_shingles_cache, ambiguous_before):
 					existing_sources.add(src_key)
 					retained += 1
-					same_kind_cache.pop(group_key, None)
+					if self.spool.scalar("SELECT uncertain FROM f2_before WHERE defkey = ?", (src_key,)) == "ambiguous":
+						ambiguous_before.add(src_key)
 		self.db.execute(
 			"UPDATE f2_decisions AS decision SET status = 'ambiguous', reason = 'competing_candidates' "
 			"WHERE status = 'candidate' AND ((SELECT count(DISTINCT destination) FROM f2_decisions other "
@@ -1756,7 +1829,11 @@ class _Builder:
 
 	def _seeds(self) -> None:
 		unmatched = list(self.spool.rows("SELECT * FROM f2_after WHERE eid IS NULL ORDER BY depth, defkey"))
+		if not unmatched:
+			return
 		side_origins = self._resolve_side_parents(unmatched)
+		batch_items: list[tuple[EntityOccurrence, LineageSeed]] = []
+		row_meta: list[tuple[str, str]] = []
 		for row in unmatched:
 			side_origin = side_origins.get(row["defkey"])
 			if side_origin is not None:
@@ -1775,12 +1852,20 @@ class _Builder:
 					canonical_encode("seed-evidence", (reason, int(self.limited), int(self._gap(row["language"])),
 														row["uncertain"])), digest_size=32,
 				).digest()
-			occurrence = self._occurrence(row, self.commit)
+			occurrence = EntityOccurrence(
+				self.commit, row["path"], GitOid(row["blob_format"], row["blob_digest"]),
+				row["object_type"], row["mode"], row["defkey"],
+			)
 			occ_id = occurrence.id
 			self._seed_occurrences[row["defkey"]] = occ_id
 			seed = LineageSeed(self.context.id, self.commit, occ_id, reason, digest)
-			seed_id = self.store.put_lineage(seed)
-			self.db.execute("UPDATE f2_after SET eid = ?, seed_reason = ? WHERE defkey = ?", (seed_id, reason, row["defkey"]))
+			batch_items.append((occurrence, seed))
+			row_meta.append((row["defkey"], reason))
+		seed_ids = self.store.put_seeds_batch(self.generation, self.commit, batch_items)
+		self.db.executemany(
+			"UPDATE f2_after SET eid = ?, seed_reason = ? WHERE defkey = ?",
+			[(sid, reason, defkey) for sid, (defkey, reason) in zip(seed_ids, row_meta)],
+		)
 
 	def _states(self) -> None:
 		for state in self.spool.rows(
@@ -1872,24 +1957,43 @@ class _Builder:
 				self._event(before["eid"], source.id, destination.id, flags, link.id)
 
 	def _births_and_departures(self) -> None:
+		births: list[ChangeEvent] = []
 		for row in self.spool.rows("SELECT * FROM f2_after WHERE seed_reason IS NOT NULL ORDER BY defkey"):
 			occ_id = self._seed_occurrences.get(row["defkey"])
 			if occ_id is None:
 				occ_id = self._occurrence(row, self.commit).id
-			self._event(row["eid"], None, occ_id, ("added" if row["eid"].startswith("eid1_") else "observed",))
-		for row in self.spool.rows("SELECT * FROM f2_before WHERE matched IS NULL ORDER BY defkey"):
+			flags = ("added" if row["eid"].startswith("eid1_") else "observed",)
+			births.append(ChangeEvent(self.context.id, row["eid"], self.parent, self.commit, None, occ_id, flags, None))
+		departures: list[tuple[str, EntityOccurrence, str, str, ChangeEvent]] = []
+		unmatched_before = list(self.spool.rows("SELECT * FROM f2_before WHERE matched IS NULL ORDER BY defkey"))
+		if unmatched_before:
 			if self.parent is None:
 				raise BuildError("invalid_record", "Departure requires a first-parent edge")
-			if self.spool.one("SELECT 1 FROM f2_after WHERE eid = ?", (row["eid"],)) is not None:
-				raise BuildError("invalid_record", "An unmatched source still occupies the destination population")
+			dep_eids = list({row["eid"] for row in unmatched_before})
+			for start in range(0, len(dep_eids), 500):
+				chunk = dep_eids[start:start + 500]
+				ph = ",".join("?" * len(chunk))
+				if self.db.execute(f"SELECT 1 FROM f2_after WHERE eid IN ({ph}) LIMIT 1", chunk).fetchone() is not None:
+					raise BuildError("invalid_record", "An unmatched source still occupies the destination population")
+		for row in unmatched_before:
 			unknown = (self.limited or row["uncertain"] is not None or self._gap(row["language"])
 					   or len(self.parents) > 1)
 			status = "unknown" if unknown else "removed"
 			reason = "identity_unresolved_or_coverage_gap" if unknown else "complete_structural_removal"
-			occurrence = self._occurrence(row, self.parent)
+			occurrence = EntityOccurrence(
+				self.parent, row["path"], GitOid(row["blob_format"], row["blob_digest"]),
+				row["object_type"], row["mode"], row["defkey"],
+			)
 			occ_id = occurrence.id
-			self.store.put_departure(self.generation, self.sequence, row["eid"], occ_id, status, reason)
-			self._event(row["eid"], occ_id, None, ("lineage_gap" if unknown else "removed",))
+			evt = ChangeEvent(
+				self.context.id, row["eid"], self.parent, self.commit, occ_id, None,
+				("lineage_gap" if unknown else "removed",), None,
+			)
+			departures.append((row["eid"], occurrence, status, reason, evt))
+		if births or departures:
+			self.store.put_births_and_departures_batch(
+				self.generation, self.sequence, self.parent, self.commit, births, departures,
+			)
 
 	def _sync_frontier(self) -> None:
 		"""Carry commit k's after-state into commit k+1's before-state in O(|changed|)."""
@@ -1934,6 +2038,72 @@ class _Builder:
 		finally:
 			self._prefetched_changes.clear()
 
+	def _advance_anchor(self) -> None:
+		"""Fast path for seq=0: batch anchor writes and leave entity frontier lazy."""
+		entries: list[tuple[bytes, GitOid, str, int, str | None, str, str, str | None]] = []
+		gap_languages: set[str] = set()
+		excluded = set(model.EXCLUDED_EXTRACTION)
+		with closing(self.repository.iter_tree(self.commit, page_size=self.limits.page_size)) as pages:
+			for page in pages:
+				for entry in self._prefetch(page):
+					result, reason = self._parse(entry, load_metadata=False)
+					status = "present" if result is not None and result.complete else "unknown"
+					parse_id = None if result is None else result.id
+					language = None if result is None else result.language
+					if status == "unknown" and reason not in excluded:
+						spec = evidence._spec_for_path(entry.path)
+						if spec is not None:
+							gap_languages.add(spec.name)
+					entries.append((entry.path, entry.oid, entry.object_type, entry.mode,
+									parse_id, status, reason, language))
+					del result
+				self.spool.check()
+
+		seed_specs: dict[str, tuple[str, bytes | None]] = {}
+
+		def _seed_spec(language: str) -> tuple[str, bytes | None]:
+			spec = seed_specs.get(language)
+			if spec is not None:
+				return spec
+			has_gap = language in gap_languages
+			if self.context.boundary != "root":
+				s_reason = self.context.boundary
+			else:
+				s_reason = "parse_gap" if has_gap else "root"
+			s_digest = None if s_reason == "root" else blake2b(
+				canonical_encode("seed-evidence", (s_reason, 0, int(has_gap), None)),
+				digest_size=32,
+			).digest()
+			spec = (s_reason, s_digest)
+			seed_specs[language] = spec
+			return spec
+
+		batch_files: list[tuple[
+			bytes, str, GitOid | None, str | None, int | None,
+			str | None, str, int | None, tuple[str, bytes | None] | None,
+		]] = []
+		for path, oid, object_type, mode, parse_id, status, reason, language in entries:
+			spec = _seed_spec(language) if status == "present" and language is not None else None
+			batch_files.append((
+				path, status, oid, object_type, mode, parse_id,
+				reason, 0 if status != "unknown" else None, spec,
+			))
+
+		file_states = self.store.put_anchor_batch(self.generation, batch_files)
+		file_rows = [
+			(path, *oid.fields(), object_type, mode, parse_id,
+			 file_states[path][0], file_states[path][1], status, reason, 0)
+			for path, oid, object_type, mode, parse_id, status, reason, _lang in entries
+		]
+		if file_rows:
+			self.db.executemany(
+				"INSERT INTO f2_files_after VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", file_rows,
+			)
+			self.db.execute("INSERT INTO f2_files_before SELECT * FROM f2_files_after")
+		self._synced = True
+		self._frontier_lazy = True
+		self.spool.check()
+
 	def advance(self, sequence: int, commit: GitOid) -> None:
 		self.sequence, self.commit = sequence, commit
 		self.parents = self.store._parents(commit)
@@ -1946,6 +2116,9 @@ class _Builder:
 		self.db.execute("DELETE FROM f2_graph")
 		self.db.execute("DELETE FROM f2_decisions")
 		self.store.add_member(self.generation, sequence, commit)
+		if sequence == 0 and not self._synced:
+			self._advance_anchor()
+			return
 		self._inventory()
 		if sequence:
 			self._structural()

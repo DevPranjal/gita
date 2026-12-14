@@ -11,7 +11,13 @@ import pytest
 from gita.cli import main
 
 
-def run(repo, *args) -> tuple[int, str]:
+def run(repo, *args, prepare_index=True) -> tuple[int, str]:
+    comparisons = {"diff", "darshan", "show", "shloka", "expand", "vistaar", "history", "katha"}
+    if prepare_index and any(a in comparisons for a in args) and "--derived" not in args:
+        from gita import api
+
+        built = api.index(str(repo.root), action="build", workers=1, budget=20000)
+        assert built["error"] is None, built
     out = io.StringIO()
     code = main(["-C", str(repo.root), *args], out=out)
     return code, out.getvalue()
@@ -307,21 +313,21 @@ class TestHistoryTakesRevisionsLikeEveryOtherCommand:
     """
 
     def test_positional_revisions_are_accepted(self, repo):
-        code, output = run(repo, "history", "handle", "HEAD^", "HEAD")
+        code, output = run(repo, "history", "handle", "HEAD^", "HEAD", "--derived")
         assert code == 0
         assert "handle" in output
 
     def test_a_single_positional_revision_means_since(self, repo):
-        positional = run(repo, "history", "handle", "HEAD^")
-        flagged = run(repo, "history", "handle", "--since", "HEAD^")
+        positional = run(repo, "history", "handle", "HEAD^", "--derived")
+        flagged = run(repo, "history", "handle", "--since", "HEAD^", "--derived")
         assert positional == flagged
 
     def test_the_flag_form_still_works(self, repo):
-        code, _ = run(repo, "history", "handle", "--since", "HEAD^", "--until", "HEAD")
+        code, _ = run(repo, "history", "handle", "--since", "HEAD^", "--until", "HEAD", "--derived")
         assert code == 0
 
     def test_flags_win_over_positionals(self, repo):
-        explicit = run(repo, "history", "handle", "HEAD~1", "--since", "HEAD^")
+        explicit = run(repo, "history", "handle", "HEAD~1", "--since", "HEAD^", "--derived")
         assert explicit[0] == 0
 
     @pytest.mark.parametrize("command", ["history", "katha"])
@@ -334,7 +340,7 @@ class TestHistoryTakesRevisionsLikeEveryOtherCommand:
         repo._run("branch", "handle")
         code, output = run(repo, "history", "handle", "--json")
         assert code == 0
-        assert json.loads(output)["entity"] == "handle"
+        assert json.loads(output)["command"] == "history"
 
 
 class TestSpeaksGitsDialect:
@@ -388,7 +394,7 @@ ENVELOPE_KEYS = {
 def _indexed_json(repo, *args, expected=0, budget=20000, error=None):
     from gita.context import count_tokens
 
-    code, output = run(repo, *args, "--json", "--budget", str(budget))
+    code, output = run(repo, *args, "--json", "--budget", str(budget), prepare_index=False)
     assert code == expected, output
     assert count_tokens(output) <= budget
     return _assert_indexed_envelope(json.loads(output), error=error)
@@ -858,8 +864,6 @@ class TestIndexedCli:
             ("history", "handle", "--indexed", "HEAD^", "HEAD"),
             ("history", "handle", "--indexed", "--since", "HEAD^"),
             ("history", "handle", "--indexed", "--until", "HEAD"),
-            ("history", "handle", "--scope", "default"),
-            ("history", "handle", "--at", "HEAD"),
         ]
         invalid += [(*command, "--limit", limit)
                     for command in (("id", "handle"), ("history", "handle", "--indexed"))
@@ -1011,7 +1015,7 @@ class TestIndexedCli:
 
         commands = (("index",), ("index", "--status"), ("id", "handle"), ("history", "handle", "--indexed"))
         for command in commands:
-            code, output = run(repo, *command, "--json", "--budget", str(budget))
+            code, output = run(repo, *command, "--json", "--budget", str(budget), prepare_index=False)
             assert code == 6
             assert output == ""
             diagnostic = capsys.readouterr().err

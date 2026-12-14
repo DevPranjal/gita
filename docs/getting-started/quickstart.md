@@ -1,12 +1,13 @@
 # Quickstart
 
-This walkthrough takes about five minutes on any Git repository that contains Python, TypeScript, JavaScript, C#, Go, Rust, or C++ code.
+This walkthrough takes about five minutes on any Git repository that contains Python, TypeScript, JavaScript, C#, Go, Rust, C++, C, Java, or PHP code.
 
 ## Step 1: Read your working tree as entities
 
-Run `gita diff` with no arguments inside a repository that has uncommitted edits:
+Build the entity index, then run `gita diff` inside a repository that has uncommitted edits:
 
 ```bash
+gita index
 gita diff
 ```
 
@@ -46,11 +47,11 @@ To see only edits that alter a public signature (parameters, return types, or vi
 gita diff main...HEAD --interface-only
 ```
 
-## Step 2: Build the local entity index
+## Step 2: Keep the local entity index current
 
-Structural diffs work immediately without setup, because they parse only the two revisions that you compare. History, co-change, impact, hotspots, and context packs need the local entity index.
+Diffs, drill-downs, history, co-change, impact, hotspots, and context packs all use the same local entity index. No query silently falls back to heuristic entity matching.
 
-Build it once from the repository root:
+Incrementally update it after new commits from the repository root:
 
 ```bash
 gita index

@@ -36,12 +36,10 @@ indexed compare:
 
 * requires ``gita index`` to have been run for the scope,
 * covers only commits on that generation's first-parent membership, and
-* cannot see uncommitted or staged work at all.
+* overlays dirty and untracked files on the committed baseline read-only.
 
-That last point is why this is an opt-in path rather than a replacement. A bare
-``gita diff`` means "what have I not committed yet", which the indexed engine is
-designed not to answer. Silently degrading that to a committed-range answer
-would be worse than not offering it.
+This is the default comparison engine. Missing scope evidence is an error, not
+permission to substitute a heuristic derived comparison.
 """
 
 from __future__ import annotations
@@ -51,6 +49,7 @@ from typing import Any
 
 from ..diff.changes import ChangeKind, ChangeSet, EntityChange
 from ..entities.model import Entity, EntityKind
+from ..vcs.git import GitOid
 from .query import QueryError, open_index
 
 #: One page of events per round trip. The query layer caps limits at 1000; this
@@ -192,6 +191,47 @@ def _change(session, event: dict) -> EntityChange | None:
     )
 
 
+def _unparsed_file_entity(
+    repository,
+    path: str,
+    blob_info: dict[str, Any] | None,
+    *,
+    skip_binary: bool = False,
+) -> Entity | None:
+    if blob_info is None:
+        return None
+    hex_oid = blob_info["hex"]
+    oid = GitOid(blob_info["object_format"], bytes.fromhex(hex_oid))
+    obj = repository.read_object(oid)
+    if skip_binary and (obj is None or obj.object_type != "blob" or b"\x00" in obj.data[:8000]):
+        return None
+    line_count = 1
+    if obj is not None and obj.object_type == "blob" and b"\x00" not in obj.data[:8000]:
+        line_count = max(1, len(obj.data.decode("utf-8", "replace").replace("\r\n", "\n").splitlines()))
+    return Entity(
+        id=path,
+        kind=EntityKind.MODULE,
+        name="<file>",
+        path=path,
+        start_line=1,
+        end_line=line_count,
+        raw_hash=hex_oid,
+        content_hash=hex_oid,
+        signature_hash="",
+        synthetic=True,
+    )
+
+
+def _unparsed_status(item: dict[str, Any]) -> str:
+    head_status = item.get("head_status")
+    if head_status not in (None, "present"):
+        return str(head_status)
+    base_status = item.get("base_status")
+    if base_status not in (None, "present"):
+        return str(base_status)
+    return "parse_error"
+
+
 def compare(repository, base: str, head: str | None, *, scope: str = "default",
             generation: str | None = None, page: int = PAGE
             ) -> tuple[ChangeSet, dict[str, Any]]:
@@ -201,7 +241,10 @@ def compare(repository, base: str, head: str | None, *, scope: str = "default",
     top of the committed ``base`` generation (read-only; never modifies SQLite).
     When ``head`` is a committed revision, compares active entity bindings at
     ``base`` and ``head`` joined by persistent EID: multi-commit edits collapse
-    into one net change, and reverted or transient entities vanish. Use
+    into one net change, and reverted or transient entities vanish. When ``head``
+    is in the published generation and ``base`` is a strict off-first-parent
+    ancestor of ``head`` (such as a merge-updated branch base), runs a read-only
+    committed overlay against ``head``'s indexed generation. Use
     ``history base head --indexed`` when you want chronological intermediate
     transitions.
 
@@ -227,17 +270,114 @@ def compare(repository, base: str, head: str | None, *, scope: str = "default",
     paths: set[str] = set()
     undecodable = 0
     coverage: dict[str, Any] = {}
+    unparsed_changes: list[dict[str, Any]] = []
+    excluded_changes: list[dict[str, Any]] = []
 
     with open_index(repository, scope, generation) as session:
-        result = session.endpoint_diff(base, head)
-        coverage = result.get("coverage") or {}
-        for transition in result["changes"]:
-            change = _change(session, transition)
-            if change is None:
-                undecodable += 1
+        try:
+            result = session.endpoint_diff(base, head)
+        except QueryError as exc:
+            if exc.code != "outside_scope":
+                raise
+            try:
+                head_oid, head_seq = session._at(head)
+            except QueryError:
+                raise exc from None
+            try:
+                base_oid = repository.resolve(base)
+            except Exception:
+                raise exc from None
+            if not repository.is_ancestor(base_oid, head_oid):
+                raise exc from None
+            from .overlay import _compare_committed_overlay_in_session
+
+            changeset, coverage, _, unparsed_changes, excluded_changes = _compare_committed_overlay_in_session(
+                repository, session, base_oid, head_oid, head_seq,
+            )
+            paths = {c.entity.path for c in changeset.changes}
+            undecodable = changeset.files_skipped
+        else:
+            coverage = {**(result.get("coverage") or {}), "comparison_mode": "endpoint_diff"}
+            unparsed_changes = list(result.get("unparsed_changes") or ())
+            excluded_changes = list(result.get("excluded_changes") or ())
+            for transition in result["changes"]:
+                change = _change(session, transition)
+                if change is None:
+                    undecodable += 1
+                    continue
+                changeset.add(change)
+                paths.add(change.entity.path)
+
+    if unparsed_changes:
+        unparsed_summary: list[dict[str, str]] = []
+        for item in unparsed_changes:
+            path = item["path"]
+            prev_entity = _unparsed_file_entity(repository, path, item.get("base_blob"))
+            curr_entity = _unparsed_file_entity(repository, path, item.get("head_blob"))
+            if prev_entity is None and curr_entity is None:
                 continue
-            changeset.add(change)
-            paths.add(change.entity.path)
+            if prev_entity is None:
+                kind = ChangeKind.ADDED
+            elif curr_entity is None:
+                kind = ChangeKind.REMOVED
+            else:
+                kind = ChangeKind.BODY_CHANGED
+            changeset.add(EntityChange(
+                kind=kind,
+                current=curr_entity,
+                previous=prev_entity,
+                body_changed=(kind == ChangeKind.BODY_CHANGED),
+                similarity=None,
+            ))
+            changeset.parse_errors += 1
+            paths.add(path)
+            unparsed_summary.append({"path": path, "status": _unparsed_status(item)})
+        if unparsed_summary:
+            coverage = {**coverage, "unparsed_changed_files": unparsed_summary}
+
+    if excluded_changes:
+        for item in excluded_changes:
+            path = item["path"]
+            prev_entity = _unparsed_file_entity(
+                repository, path, item.get("base_blob"), skip_binary=True,
+            )
+            curr_entity = _unparsed_file_entity(
+                repository, path, item.get("head_blob"), skip_binary=True,
+            )
+            if prev_entity is None and curr_entity is None:
+                continue
+            if prev_entity is None:
+                kind = ChangeKind.ADDED
+            elif curr_entity is None:
+                kind = ChangeKind.REMOVED
+            else:
+                kind = ChangeKind.BODY_CHANGED
+            changeset.add(EntityChange(
+                kind=kind,
+                current=curr_entity,
+                previous=prev_entity,
+                body_changed=(kind == ChangeKind.BODY_CHANGED),
+                similarity=None,
+            ))
+            paths.add(path)
+
+    # Equal source at the same locator is not a code edit. Cancel only its
+    # multiplicity in this source view; never join the unproven EIDs.
+    departures: dict[tuple[str, EntityKind, str], list[EntityChange]] = {}
+    for change in changeset.by_kind(ChangeKind.REMOVED):
+        entity = change.entity
+        if entity.raw_hash:
+            departures.setdefault((entity.id, entity.kind, entity.raw_hash), []).append(change)
+    identity_only = 0
+    for change in changeset.by_kind(ChangeKind.ADDED):
+        entity = change.entity
+        candidates = departures.get((entity.id, entity.kind, entity.raw_hash), [])
+        if candidates:
+            previous = candidates.pop()
+            previous.kind = change.kind = ChangeKind.UNCHANGED
+            identity_only += 2
+    if identity_only:
+        coverage = {**coverage, "identity_only_transitions": identity_only}
 
     changeset.files_changed = len(paths)
     # Not "skipped because uninteresting": these are entities whose raw path is
@@ -260,6 +400,16 @@ def coverage_warning(coverage: dict[str, Any]) -> str:
     if not coverage:
         return ""
     gaps = coverage.get("gaps") or 0
+    unparsed = coverage.get("unparsed_changed_files") or []
+    if unparsed:
+        listed = ", ".join(f"{item['path']} ({item['status']})" for item in unparsed[:5])
+        more = f" (+{len(unparsed) - 5} more)" if len(unparsed) > 5 else ""
+        gap_count = max(gaps, len(unparsed))
+        return (
+            f"[index coverage {coverage.get('status', 'partial')}, {gap_count} gaps: "
+            f"{len(unparsed)} changed file(s) shown as file-level diffs without AST entities: "
+            f"{listed}{more}]"
+        )
     if not gaps:
         return ""
     return (f"[index coverage {coverage.get('status', 'unknown')}, {gaps} gaps: "
