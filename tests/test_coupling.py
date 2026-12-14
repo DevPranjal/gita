@@ -425,6 +425,15 @@ class TestImpactAnalysis:
         assert dot3["status"] == "ok"
         assert [item["locator"] for item in dot3["results"]] == locators
 
+        # Verify changed_history surfaces pre-PR commits for changed entities and excludes c6 itself
+        history_entries = res.get("changed_history") or []
+        assert history_entries
+        billing_hist = [h for h in history_entries if h["locator"] == "src/billing.py::calc_tax"]
+        assert len(billing_hist) == 1
+        assert billing_hist[0]["prior_commits"] >= 1
+        returned_shas = [c["sha"] for c in billing_hist[0]["commits"]]
+        assert c6[:8] not in returned_shas
+
     def test_anonymous_react_callback_churn_does_not_bloat_commits_or_pollute_results(self, tmp_path):
         repo = tmp_path / "tsx_enterprise"
         repo.mkdir()
@@ -549,3 +558,25 @@ class TestCLIAndMCP:
         imp = mcp_tools.impact_tool(str(repo), max_commit_entities=10)
         assert imp["status"] == "ok"
         assert imp["results"][0]["locator"] == "web/client.ts::renderTax"
+
+    def test_impact_relax_if_empty_surfaces_single_co_change_when_strict_is_empty(self, coupled_repo):
+        repo, _ = coupled_repo
+        # TaxService::ComputeTax only co-changed once with calc_tax & renderTax (c2).
+        # Modifying ComputeTax alone has 0 results at min_co_changes=2, so relax_if_empty=True
+        # should fall back to 1 co-change and annotate analysis["relaxed_min_co_changes"].
+        (repo / "service/TaxService.cs").write_text(
+            "public class TaxService {\n"
+            "  public double ComputeTax(double amount) { return amount * 0.25; }\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        strict = api.impact(str(repo), max_commit_entities=10, min_co_changes=2, relax_if_empty=False)
+        assert strict["status"] == "ok"
+        assert strict["results"] == []
+
+        relaxed = api.impact(str(repo), max_commit_entities=10, min_co_changes=2, relax_if_empty=True)
+        assert relaxed["status"] == "ok"
+        assert relaxed["analysis"].get("relaxed_min_co_changes") is True
+        locs = {r["locator"] for r in relaxed["results"]}
+        assert "src/billing.py::calc_tax" in locs
+

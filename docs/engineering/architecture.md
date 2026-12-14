@@ -1,6 +1,6 @@
 # Architecture
 
-`gita` is organized into two independent engines that share the same tree-sitter extraction rules and feed four user-facing surfaces (CLI, MCP server, Python SDK, and local web explorer).
+`gita` uses the committed entity index by default across the CLI, MCP server, Python SDK, and local web explorer. The old derived engine shares extraction rules but is retained only for explicit diagnostics and low-level buffer operations.
 
 ```mermaid
 flowchart TB
@@ -32,7 +32,7 @@ flowchart TB
         Store --> Query
     end
 
-    SDK --> Stateless
+    SDK -. explicit diagnostics .-> Stateless
     SDK --> Indexed
 
     Ent[Entity extractor and language specs<br/>gita.entities]
@@ -44,15 +44,15 @@ flowchart TB
     Indexed --> Git
 ```
 
-## Why there are two engines
+## Indexed queries and explicit legacy diagnostics
 
-A stateless structural diff needs only the files that changed between two commits (or between `HEAD` and the working tree). On a typical commit touching five files, parsing those ten blobs takes tens of milliseconds with zero setup. Requiring users to build an index before running `gita diff` would add friction for no benefit.
+A derived structural diff re-parses two endpoints and guesses entity correspondence on each call. Normal queries instead use the index's strict, persistent identity decisions, including diff, show, expand, and history. The CLI's `--derived` and SDK's explicit `indexed=False` are diagnostic compatibility paths, not automatic fallbacks.
 
 Conversely, answering questions across hundreds of commits (entity lineage across renames, co-change probabilities, missed-edit impact, churn oscillations, and pre-edit context packs) requires reading repository history once and storing normalized results. Re-parsing 500 commits on every query would take minutes instead of milliseconds.
 
 The two engines meet in three places:
 
-- `gita diff --indexed` compares two endpoints using persistent indexed identities instead of on-the-fly AST similarity.
+- `gita diff`, `gita show`, and `gita expand` compare two endpoints using persistent identities instead of on-the-fly AST similarity; the hunk renderer preserves those pairings.
 - `gita.index.overlay` parses dirty and untracked working-tree files on demand and projects them onto the published index baseline without writing to SQLite.
 - Both engines share the language specifications and exclusion rules in `src/gita/entities/languages.py`.
 

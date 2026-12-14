@@ -31,7 +31,9 @@ KIND_WEIGHT: dict[ChangeKind, int] = {
 }
 
 #: Test churn is real but rarely what an agent needs first.
-TEST_WEIGHT = 0.5
+#: Set below BODY_CHANGED / ADDED (30 / 60 = 0.5) so an added test callback
+#: never ties or evicts a production body_changed edit under budget pressure.
+TEST_WEIGHT = 0.25
 
 _TEST_PATH = re.compile(
     r"(^|/)(tests?|spec|__tests__|testdata)(/|$)|(^|/)(test_[^/]+|[^/]+[._](test|spec))\.[^/]+$",

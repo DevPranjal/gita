@@ -2705,6 +2705,84 @@ class TestGenerationStore:
                 store.publish_generation(invalid)
         assert store.published_generation("resurrection") is None
 
+    @pytest.mark.parametrize("fault", ("commit", "mode", "boundary", "interpretation"))
+    def test_seed_batch_preserves_scalar_validation_and_rolls_back(self, graph, fault):
+        store = graph["store"]
+        occurrence = graph["occurrences"][0][1]
+        seed = graph["seeds"][1]
+        with store.transaction():
+            generation = self._stage(graph)
+            if fault == "commit":
+                occurrence = replace(occurrence, commit=graph["commits"][1])
+                seed = replace(seed, occurrence_id=occurrence.id)
+            elif fault == "mode":
+                occurrence = replace(occurrence, mode=0o120000)
+                seed = replace(seed, occurrence_id=occurrence.id)
+            elif fault == "boundary":
+                seed = replace(seed, reason="bounded", evidence_digest=EVIDENCE_DIGEST)
+            else:
+                context = replace(graph["context"], parse_fingerprint=b"x" * 32)
+                store.put_interpretation("parse", context.parse_fingerprint, (("version", 2),))
+                store.put_context(context)
+                generation = store.begin_generation("other-parse", context, graph["commits"][0])
+                seed = replace(seed, context_id=context.id)
+            before = tuple(store.connection.execute(
+                f"SELECT count(*) FROM {table}",
+            ).fetchone()[0] for table in ("occurrence", "lineage"))
+            with pytest.raises(IndexContractError):
+                store.put_seeds_batch(generation, seed.commit, [(occurrence, seed)])
+            assert tuple(store.connection.execute(
+                f"SELECT count(*) FROM {table}",
+            ).fetchone()[0] for table in ("occurrence", "lineage")) == before
+
+    @pytest.mark.parametrize("fault", (None, "parent", "lineage", "event_source", "birth_binding"))
+    def test_birth_departure_batch_validates_bound_endpoints_atomically(self, graph, fault):
+        store = graph["store"]
+        with store.transaction():
+            generation = store.begin_generation("batch-departure", graph["context"], graph["commits"][1])
+            for sequence, commit in enumerate(graph["commits"]):
+                store.add_member(generation, sequence, commit)
+            result = graph["bundles"][0].result
+            store.put_file_state(
+                generation, graph["path"], 0, 1, "present", result.blob,
+                "blob", 0o100644, result.id, graph["bindings"][0],
+            )
+            seed, occurrence = graph["seeds"][1], graph["occurrences"][0][1]
+            event = ChangeEvent(
+                graph["context"].id, seed.id, *graph["commits"], occurrence.id, None, ("removed",), None,
+            )
+            if fault == "parent":
+                occurrence = graph["occurrences"][1][1]
+                event = replace(event, source=occurrence.id)
+            elif fault == "lineage":
+                occurrence = graph["occurrences"][0][0]
+                event = replace(event, source=occurrence.id)
+            elif fault == "event_source":
+                event = replace(event, source=graph["occurrences"][0][0].id)
+            births = []
+            if fault == "birth_binding":
+                births = [replace(graph["births"][1], parent=graph["commits"][0], commit=graph["commits"][1])]
+            items = [(seed.id, occurrence, "removed", "tree_deleted", event)]
+            if fault is None:
+                store.put_births_and_departures_batch(
+                    generation, 1, *graph["commits"], births, items,
+                )
+                assert store.connection.execute(
+                    "SELECT occurrence_id FROM departure WHERE generation_id = ?", (generation,),
+                ).fetchone()[0] == occurrence.id
+                assert store.connection.execute(
+                    "SELECT event_id FROM generation_event WHERE generation_id = ?", (generation,),
+                ).fetchone()[0] == event.id
+            else:
+                with pytest.raises(IndexContractError):
+                    store.put_births_and_departures_batch(
+                        generation, 1, *graph["commits"], births, items,
+                    )
+                for table in ("departure", "generation_event"):
+                    assert store.connection.execute(
+                        f"SELECT count(*) FROM {table} WHERE generation_id = ?", (generation,),
+                    ).fetchone()[0] == 0
+
     def test_coverage_preserves_known_zero_unknown_counts_and_member_path_selectors(self, graph):
         store = graph["store"]
         with store.transaction():
@@ -3200,6 +3278,69 @@ class TestGenerationStore:
                 pass
         assert caught.value.code in ("schema_mismatch", "corrupt")
         assert blake2b(path.read_bytes()).digest() == damaged_digest
+
+    def test_publication_departure_checks_do_not_rescan_unrelated_files_per_lineage(self, graph):
+        from gita.index.evidence import parse_evidence
+
+        store = graph["store"]
+        bundle = parse_evidence(
+            b"".join(f"def helper_{n}():\n    return {n}\n".encode() for n in range(256)),
+            graph["path"],
+        )
+        occurrences = tuple(EntityOccurrence(
+            graph["commits"][0], graph["path"], bundle.result.blob,
+            "blob", 0o100644, definition.id,
+        ) for definition in bundle.result.definitions)
+        seeds = tuple(LineageSeed(
+            graph["context"].id, occurrence.commit, occurrence.id, "root",
+        ) for occurrence in occurrences)
+        births = tuple(ChangeEvent(
+            graph["context"].id, seed.id, None, graph["commits"][0],
+            None, occurrence.id, ("added",), None,
+        ) for seed, occurrence in zip(seeds, occurrences, strict=True))
+        with store.transaction():
+            store.put_parse(bundle.result, bundle.versions)
+            for occurrence, seed in zip(occurrences, seeds, strict=True):
+                store.put_occurrence(occurrence)
+                store.put_lineage(seed)
+            binding = store.put_binding_set(bundle.result.id, tuple(
+                (occurrence.definition_id, seed.id)
+                for occurrence, seed in zip(occurrences, seeds, strict=True)
+            ))
+            for birth in births:
+                store.put_event(birth)
+        populated = {
+            **graph, "bundles": (bundle,), "occurrences": (occurrences,),
+            "seeds": seeds, "births": births, "bindings": (binding,),
+        }
+        costs = []
+        for unrelated in (0, 1000):
+            with store.transaction():
+                generation = self._depart(populated, scope=f"departure-cost-{unrelated}")
+                for ordinal in range(unrelated):
+                    path = f"unrelated/{ordinal}.py".encode()
+                    state = store.put_file_state(
+                        generation, path, 0, None, "removed", None, None, None, None, None,
+                    )
+                    store.set_frontier(generation, path, state)
+                    store.put_coverage(generation, 0, path, "extraction", "tree_deleted", 0)
+                steps = 0
+
+                def count_steps():
+                    nonlocal steps
+                    steps += 1000
+                    return 0
+
+                store.connection.set_progress_handler(count_steps, 1000)
+                try:
+                    store.publish_generation(generation)
+                finally:
+                    store.connection.set_progress_handler(None, 0)
+            assert store.published_generation(f"departure-cost-{unrelated}") == generation
+            costs.append(steps)
+        baseline, larger = costs
+        assert baseline > 0
+        assert larger <= baseline + 1_000_000, (baseline, larger)
 
     def test_fresh_parse_insert_vm_cost_does_not_scale_with_published_generations(self, graph):
         from gita.index.evidence import parse_evidence

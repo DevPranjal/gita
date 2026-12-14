@@ -57,6 +57,27 @@ A repository with 300 files can have 5,000 live entities in its tip snapshot, ev
 
 On a 441-commit repository with 311 files, lazy hydration reduced incremental single-commit updates from several seconds to 0.23 seconds.
 
+Fresh anchors also use a file-level frontier. The store batches their occurrences,
+seeds, bindings, and observation events without hydrating matching representations.
+Before a copy guard or exact-match pass reads a language's population, the builder
+hydrates that language's unchanged files and invalidates cached population counts.
+Structural grouping scans the changed-file index rather than the full frontier.
+
+Subsequent seed, birth, and departure batches retain the scalar writers' commit,
+parse-interpretation, boundary, and active-binding checks. Endpoint validation uses
+bounded SQL batches, and failed batches roll back their inserts. Departure checks
+start from the lineage binding index so unrelated file states do not dominate the
+query. Publication's terminal-departure check uses the same binding-first order,
+avoiding a scan of unrelated file intervals for each departed lineage. Reaching
+the candidate-pair limit records coverage once and ends candidate enumeration.
+
+The AACR evaluation runner supports `--prepare-only` to test repository
+preparation without model calls. `--index-timeout-sec` sets its cold-index
+deadline (900 seconds by default); each preparation records the deadline, index
+time, and any failure in `preparations.jsonl`. A preparation failure stops the
+runner with a nonzero exit code. Cold-index time is separate from review latency
+and must be included when reporting first-use or end-to-end costs.
+
 ## The strict matching cascade
 
 For every commit step after the anchor, `_Step` compares entities in `f2_before` (the parent commit) against `f2_after` (the current commit) inside a temporary SQLite spool database. Matching runs in ordered passes from strongest evidence to weakest, and every accepted match must satisfy a 1-to-1 bijection check (`_accept_graph()`):

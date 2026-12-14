@@ -51,10 +51,12 @@ def _arguments(argv):
 
 def intent(argv) -> str | None:
     command = None
-    indexed = False
+    indexed = True
     for flag, unused_value in _arguments(argv):
         if command is None and not flag.startswith("-"):
             command = "history" if flag == "katha" else flag
+        elif flag == "--derived":
+            indexed = False
         elif flag in _INDEXED_FLAGS:
             indexed = True
     if command in ("index", "id", "entity", "related", "impact", "hotspots", "context") or command == "history" and indexed:
@@ -64,7 +66,7 @@ def intent(argv) -> str | None:
 
 def _envelope(command):
     return {
-        "schema_version": 1, "command": command, "status": "unknown",
+        "schema_version": 1, "command": command, "status": "unknown", "engine": "indexed",
         "scope": None, "generation": None,
         "revision": {"requested": None, "resolved": None, "pinned": None},
         "boundary": None, "policy": None,

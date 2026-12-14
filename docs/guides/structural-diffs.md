@@ -1,6 +1,6 @@
 # Structural diffs
 
-`gita diff` compares two revisions (or your working tree against `HEAD`) at the level of named code entities instead of raw text lines. It requires no index build and reads only the files that changed between the two revisions.
+`gita diff` compares two revisions (or your working tree against `HEAD`) using persistent indexed entity identities instead of raw text lines. Run `gita index` first. Missing or out-of-scope evidence is reported explicitly, without falling back to heuristic identity matching.
 
 ## Choosing revisions
 
@@ -73,15 +73,26 @@ gita show calculate_total main...HEAD
 gita show src/billing/totals.py::OrderService::calculate_total main...HEAD
 ```
 
-## Comparing with persistent identities (`--indexed`)
+## Persistent identities are the default
 
-By default, `gita diff` matches renamed or moved functions between two revisions using on-the-fly AST similarity. If you have built a local entity index with `gita index`, you can pass `--indexed` to compare the two endpoints using the index's persistent entity identifiers instead:
+`gita diff`, `gita show`, `gita expand`, and `gita history` use the published entity index by default. `--indexed` remains a compatibility alias:
 
 ```bash
-gita diff main HEAD --indexed
+gita index
+gita diff main HEAD
 ```
 
-When `head` is omitted (`gita diff --indexed`), `gita` reads the committed baseline from the index and overlays your dirty and untracked working-tree files in memory without mutating the database. Any parse gaps or excluded files in the index are reported explicitly in the coverage footer.
+When `head` is omitted (`gita diff`), `gita` reads the committed baseline from the index and overlays dirty and untracked working-tree files in memory without mutating the database. Parse gaps remain explicit in coverage metadata and warnings.
+
+When `head` is indexed and `base` is an off-first-parent Git ancestor of `head` (such as a pull request branch that merged `main` after branching), `gita` runs a read-only ancestry-scoped committed overlay (`coverage.comparison_mode = "committed_overlay"`) against `head`'s indexed entity identities without mutating the database, and `gita impact` bounds co-change history at the indexed fork point. Unrelated non-ancestor revisions outside the indexed scope still refuse with `outside_scope`.
+
+When a changed file has a parse failure (`parse_error`), `gita` keeps the index record truthful (no invented entity IDs and no bogus child entity churn from partial trees) and emits an honest file-level diff for that file, recording its path in `coverage.unparsed_changed_files` and surfacing an explicit coverage warning. Unchanged files with parse gaps and deliberate language/artifact exclusions do not block unrelated comparisons. AACR preparation performs this same indexed comparison check before any model starts. Reported diff tokens include the coverage warning.
+
+Preexisting shared bodies do not by themselves imply a copy or swap when an unchanged declaration remains at its established locator. New distinctive copy/swap evidence still prevents an unjustified identity join. This matching-rule correction requires rebuilding older generations.
+
+For the source diff, byte-identical declarations at the same locator and of the same kind cancel by multiplicity even when their EIDs cannot be joined. These remain separate identities in indexed state and history; the diff reports their count as `coverage.identity_only_transitions`, rather than calling unchanged source a code addition/removal. Unchanged overloads therefore do not obstruct drilldown into the changed overload. Multiple changed overloads remain ambiguous.
+
+The legacy `--derived` mode is available only as an explicit diagnostic comparison. It does not measure indexed behavior and is not used by the MCP server or AACR benchmark.
 
 ## Machine-readable output
 

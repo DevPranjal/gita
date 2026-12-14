@@ -145,7 +145,7 @@ def classify_transition(
 
 
 MATCH_POLICY_VERSION = "strict-v1"
-MATCH_RULES_VERSION = 1
+MATCH_RULES_VERSION = 2
 MIN_BODY_TOKENS = 3
 SHINGLE_WIDTH = 3
 SIMILARITY_THRESHOLD = (3, 5)
@@ -156,7 +156,8 @@ def match_manifest(max_candidates: int, max_pairs: int) -> tuple:
 	return tuple(sorted({
 		"candidate_limits": (max_candidates, max_pairs),
 		"containers": "exact-complete-subtree; own-only-refused; role-by-children",
-		"copy_guard": "full-population-distinctive-leaf-own-or-body/container-subtree-outside-locator",
+		"copy_guard": "full-population-distinctive-leaf-own-or-body/container-subtree-outside-locator;"
+					  "stable-preexisting-duplicates-are-not-copy-evidence",
 		"event_flags": tuple(sorted(_EVENT_FLAGS)),
 		"kind_guard": "same-language-kind-synthetic-root-and-container-role",
 		"kind_vocabulary": tuple(sorted({"module"} | {

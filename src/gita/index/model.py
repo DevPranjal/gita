@@ -627,7 +627,7 @@ def compress_payload(payload: bytes) -> bytes:
     """Compress canonical payload bytes using a disjoint GZ1 envelope when smaller."""
     if len(payload) < 64:
         return payload
-    compressed = _COMPRESSED_MAGIC + zlib.compress(payload, level=6)
+    compressed = _COMPRESSED_MAGIC + zlib.compress(payload, level=1)
     return compressed if len(compressed) < len(payload) else payload
 
 

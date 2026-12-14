@@ -1,6 +1,7 @@
 # Direct versions used for this preview; install with pip -c constraints.txt.
 tree-sitter==0.26.0
 tree-sitter-language-pack==1.14.3
+tree-sitter-c-sharp==0.24.0
 tiktoken==0.13.0
 pytest==9.1.1
 mcp==2.0.0

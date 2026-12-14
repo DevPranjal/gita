@@ -8,6 +8,7 @@ matches changes strictly without ever writing to ``index.sqlite``.
 
 from __future__ import annotations
 
+from collections import defaultdict
 from dataclasses import dataclass
 from hashlib import blake2b
 import os
@@ -24,6 +25,11 @@ from .query import IndexSession, QueryError, open_index
 
 _BINARY_SNIFF = 8000
 _COSMETIC_ONLY = frozenset({"cosmetic", "mode_changed"})
+_REGULAR_FILE_MODES = frozenset({0o100644, 0o100755})
+
+
+def _oid_json(oid: GitOid) -> dict[str, str]:
+    return {"object_format": oid.object_format, "hex": oid.digest.hex()}
 
 
 @dataclass(slots=True)
@@ -227,6 +233,18 @@ def _match_overlay(
 
     # Tier 1: structural locator (top-down by depth so parent_eid is established first).
     for depth in sorted({n.depth for n in after_nodes}):
+        before_by_key: dict[tuple[bytes, str, str, str, str | None], list[_OverlayNode]] = defaultdict(list)
+        for b in before_nodes:
+            before_by_key[(
+                b.path, b.definition.names[-1], b.definition.kind, b.version.language,
+                parent_eid(b, before_by_def),
+            )].append(b)
+        after_by_key: dict[tuple[bytes, str, str, str, str | None], list[_OverlayNode]] = defaultdict(list)
+        for a in after_nodes:
+            after_by_key[(
+                a.path, a.definition.names[-1], a.definition.kind, a.version.language,
+                parent_eid(a, after_by_def),
+            )].append(a)
         proposed: list[tuple[_OverlayNode, _OverlayNode]] = []
         for after in sorted((n for n in after_nodes if n.depth == depth and n.eid is None),
                             key=lambda n: (n.path, n.definition.span.start_byte, n.definition.id)):
@@ -234,16 +252,8 @@ def _match_overlay(
             if not after.definition.synthetic_root and p_eid is None:
                 continue
             key = (after.path, after.definition.names[-1], after.definition.kind, after.version.language, p_eid)
-            b_group = [
-                b for b in before_nodes
-                if (b.path, b.definition.names[-1], b.definition.kind, b.version.language,
-                    parent_eid(b, before_by_def)) == key
-            ]
-            a_group = [
-                a for a in after_nodes
-                if (a.path, a.definition.names[-1], a.definition.kind, a.version.language,
-                    parent_eid(a, after_by_def)) == key
-            ]
+            b_group = before_by_key.get(key, ())
+            a_group = after_by_key.get(key, ())
             if len(b_group) == 1 and len(a_group) == 1:
                 before = b_group[0]
                 if not before.matched:
@@ -268,14 +278,16 @@ def _match_overlay(
 
     # Tier 2: exact relocations (modules by blob, containers by subtree, leaves by own then body).
     after_paths = {n.path for n in after_nodes}
+    after_roots_by_blob: dict[tuple[str, GitOid, int], list[_OverlayNode]] = defaultdict(list)
+    for a in after_nodes:
+        if a.eid is None and a.definition.synthetic_root:
+            after_roots_by_blob[(a.version.language, a.blob, a.mode)].append(a)
     for before in before_nodes:
         if before.matched or not before.definition.synthetic_root or before.path in after_paths:
             continue
         candidates = [
-            a for a in after_nodes
-            if a.eid is None and a.definition.synthetic_root
-            and a.version.language == before.version.language
-            and a.blob == before.blob and a.mode == before.mode
+            a for a in after_roots_by_blob.get((before.version.language, before.blob, before.mode), ())
+            if a.eid is None
         ]
         if len(candidates) == 1:
             after = candidates[0]
@@ -291,27 +303,28 @@ def _match_overlay(
 
     after_locators = {_loc(a, after_by_def) for a in after_nodes}
     for part, container_flag in (("subtree", True), ("own", False), ("body", False)):
+        before_by_tok: dict[tuple[str, str, tuple[str, ...]], list[_OverlayNode]] = defaultdict(list)
+        for b in before_nodes:
+            if not b.definition.synthetic_root and b.container == container_flag:
+                b_tokens = getattr(b.version, part)
+                if b_tokens is not None:
+                    before_by_tok[(b.version.language, b.definition.kind, b_tokens)].append(b)
+        after_by_tok: dict[tuple[str, str, tuple[str, ...]], list[_OverlayNode]] = defaultdict(list)
+        for a in after_nodes:
+            if not a.definition.synthetic_root and a.container == container_flag:
+                a_tokens = getattr(a.version, part)
+                if a_tokens is not None:
+                    after_by_tok[(a.version.language, a.definition.kind, a_tokens)].append(a)
         relocations: list[tuple[_OverlayNode, _OverlayNode]] = []
-        for after in [n for n in after_nodes if n.eid is None and not n.definition.synthetic_root
-                      and n.container == container_flag]:
+        for after in (n for n in after_nodes if n.eid is None and not n.definition.synthetic_root
+                      and n.container == container_flag):
             tokens = getattr(after.version, part)
             count_tokens_len = len((after.version.subtree if container_flag else after.version.body) or ())
             if tokens is None or count_tokens_len < matching.MIN_BODY_TOKENS:
                 continue
-            b_matches = [
-                b for b in before_nodes
-                if not b.definition.synthetic_root and b.container == container_flag
-                and b.version.language == after.version.language
-                and b.definition.kind == after.definition.kind
-                and getattr(b.version, part) == tokens
-            ]
-            a_matches = [
-                a for a in after_nodes
-                if not a.definition.synthetic_root and a.container == container_flag
-                and a.version.language == after.version.language
-                and a.definition.kind == after.definition.kind
-                and getattr(a.version, part) == tokens
-            ]
+            tok_key = (after.version.language, after.definition.kind, tokens)
+            b_matches = before_by_tok.get(tok_key, ())
+            a_matches = after_by_tok.get(tok_key, ())
             if len(b_matches) != 1 or len(a_matches) != 1:
                 continue
             before = b_matches[0]
@@ -330,6 +343,20 @@ def _match_overlay(
     # Re-run Tier 1 for children whose parent just moved/renamed in Tier 2.
     if pairs:
         for depth in sorted({n.depth for n in after_nodes if n.eid is None}):
+            before_by_child_key: dict[tuple[str, str, str, str | None], list[_OverlayNode]] = defaultdict(list)
+            for b in before_nodes:
+                if not b.matched:
+                    before_by_child_key[(
+                        b.definition.names[-1], b.definition.kind, b.version.language,
+                        parent_eid(b, before_by_def),
+                    )].append(b)
+            after_by_child_key: dict[tuple[str, str, str, str | None], list[_OverlayNode]] = defaultdict(list)
+            for a in after_nodes:
+                if a.eid is None:
+                    after_by_child_key[(
+                        a.definition.names[-1], a.definition.kind, a.version.language,
+                        parent_eid(a, after_by_def),
+                    )].append(a)
             for after in [n for n in after_nodes if n.depth == depth and n.eid is None]:
                 p_eid = parent_eid(after, after_by_def)
                 if p_eid is None:
@@ -338,16 +365,8 @@ def _match_overlay(
                 if b_parent is None:
                     continue
                 key = (after.definition.names[-1], after.definition.kind, after.version.language, p_eid)
-                b_group = [
-                    b for b in before_nodes
-                    if not b.matched and (b.definition.names[-1], b.definition.kind,
-                                          b.version.language, parent_eid(b, before_by_def)) == key
-                ]
-                a_group = [
-                    a for a in after_nodes
-                    if a.eid is None and (a.definition.names[-1], a.definition.kind,
-                                          a.version.language, parent_eid(a, after_by_def)) == key
-                ]
+                b_group = [b for b in before_by_child_key.get(key, ()) if not b.matched]
+                a_group = [a for a in after_by_child_key.get(key, ()) if a.eid is None]
                 if len(b_group) == 1 and len(a_group) == 1:
                     before = b_group[0]
                     before.matched = True
@@ -700,6 +719,270 @@ def worktree_entity_delta(
         "before_source": before_text,
         "after_source": after_text,
     }
+
+
+def _compare_committed_overlay_in_session(
+    committed: CommittedRepo,
+    session: IndexSession,
+    base_oid: GitOid,
+    head_oid: GitOid,
+    head_seq: int,
+) -> tuple[ChangeSet, dict[str, Any], list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+    """Compare an off-first-parent ancestor ``base_oid`` against indexed ``head_oid``.
+
+    Reads ``head_oid`` entity bindings and persistent EIDs directly from SQLite at
+    ``head_seq`` (zero parsing of ``head`` or unchanged files), parses only the
+    changed blobs at ``base_oid`` in memory under the generation's exact parse
+    policy, and never mutates ``index.sqlite``.
+    """
+    changeset = ChangeSet()
+    entries: list[dict[str, Any]] = []
+    unparsed_changes: list[dict[str, Any]] = []
+    excluded_changes: list[dict[str, Any]] = []
+    coverage = {
+        **session._coverage(head_seq),
+        "comparison_mode": "committed_overlay",
+        "indexed_endpoint": "head",
+        "generation": session.generation,
+        "head_sequence": head_seq,
+    }
+    if base_oid == head_oid:
+        return changeset, coverage, entries, unparsed_changes, excluded_changes
+
+    parse_limits = _parse_limits(session)
+    file_changes: dict[bytes, Any] = {}
+    for page in committed.changes(base_oid, head_oid):
+        for change in page:
+            file_changes[change.path] = change
+
+    if not file_changes:
+        return changeset, coverage, entries, unparsed_changes, excluded_changes
+
+    dirty_paths: set[bytes] = set()
+    clean_head_paths: set[bytes] = set()
+    overlay_base_nodes: list[_OverlayNode] = []
+    base_by_def: dict[str, _OverlayNode] = {}
+    touched_paths: set[str] = set()
+    undecodable = 0
+
+    for path_bytes in sorted(file_changes):
+        change = file_changes[path_bytes]
+        try:
+            path_str = path_bytes.decode("utf-8", errors="strict")
+        except UnicodeDecodeError:
+            undecodable += 1
+            continue
+
+        dirty_paths.add(path_bytes)
+        head_state = session._one(
+            "SELECT * FROM effective_file_state WHERE generation_id = ? AND path = ? "
+            "AND from_seq <= ? AND (to_seq IS NULL OR to_seq > ?)",
+            (session.generation, path_bytes, head_seq, head_seq),
+        )
+        head_status: str | None = None
+        head_unparsed = False
+        after_entry = change.after
+        before_entry = change.before
+        if after_entry is not None:
+            if after_entry.object_type != "blob" or after_entry.mode not in _REGULAR_FILE_MODES:
+                head_status = "non_source_object"
+            elif head_state is None:
+                head_unparsed = True
+                head_status = "missing_state"
+            elif head_state["status"] != "unknown":
+                head_status = str(head_state["status"])
+            else:
+                parsed = session._one("SELECT status FROM parse_result WHERE id = ?", (head_state["parse_id"],))
+                head_status = str(parsed["status"]) if parsed is not None else "unknown"
+                if head_status not in model.EXCLUDED_EXTRACTION:
+                    head_unparsed = True
+
+        base_status: str | None = None
+        base_unparsed = False
+        parsed_base_nodes: list[_OverlayNode] = []
+        if before_entry is not None:
+            if before_entry.object_type != "blob" or before_entry.mode not in _REGULAR_FILE_MODES:
+                base_status = "non_source_object"
+            else:
+                obj = committed.read_object(before_entry.oid)
+                if obj is None or obj.object_type != "blob":
+                    base_unparsed = True
+                    base_status = "missing_object"
+                else:
+                    bundle = evidence._parse_evidence(
+                        obj.data, path_bytes, committed.object_format, parse_limits,
+                        session.context.parse_fingerprint,
+                    )
+                    if bundle.result.complete:
+                        base_status = "present"
+                        versions = {v.id: v for v in bundle.versions}
+                        parent_ids = {
+                            d.parent_id for d in bundle.result.definitions if d.parent_id is not None
+                        }
+                        for definition in bundle.result.definitions:
+                            parsed_base_nodes.append(_OverlayNode(
+                                path=path_bytes,
+                                path_str=path_str,
+                                definition=definition,
+                                version=versions[definition.version_id],
+                                blob=before_entry.oid,
+                                mode=before_entry.mode,
+                                depth=len(definition.discriminator),
+                                container=definition.id in parent_ids,
+                                parent_def_id=definition.parent_id,
+                            ))
+                    else:
+                        base_status = bundle.result.status.value
+                        if base_status not in model.EXCLUDED_EXTRACTION:
+                            base_unparsed = True
+
+        if base_unparsed or head_unparsed:
+            change_type = "added" if before_entry is None else ("removed" if after_entry is None else "modified")
+            unparsed_changes.append({
+                "path": path_str,
+                "change_type": change_type,
+                "base_status": base_status,
+                "head_status": head_status,
+                "base_blob": None if before_entry is None else _oid_json(before_entry.oid),
+                "head_blob": None if after_entry is None else _oid_json(after_entry.oid),
+            })
+            continue
+        if (
+            "unsupported_language" in (base_status, head_status)
+            and "non_source_object" not in (base_status, head_status)
+        ):
+            change_type = "added" if before_entry is None else ("removed" if after_entry is None else "modified")
+            excluded_changes.append({
+                "path": path_str,
+                "change_type": change_type,
+                "base_status": base_status,
+                "head_status": head_status,
+                "base_blob": None if before_entry is None else _oid_json(before_entry.oid),
+                "head_blob": None if after_entry is None else _oid_json(after_entry.oid),
+            })
+            continue
+
+        if head_status == "present":
+            clean_head_paths.add(path_bytes)
+        for node in parsed_base_nodes:
+            overlay_base_nodes.append(node)
+            base_by_def[node.definition.id] = node
+
+    head_by_path, head_by_def = _load_base_nodes(session, head_seq, clean_head_paths)
+    indexed_head_nodes = [node for nodes in head_by_path.values() for node in nodes]
+
+    # Match using indexed head nodes as the EID-bearing anchor side and base
+    # overlay nodes as the counterpart, then classify chronologically base -> head.
+    matched_pairs = _match_overlay(
+        session, head_seq, dirty_paths, indexed_head_nodes, overlay_base_nodes,
+        head_by_def, base_by_def,
+    )
+
+    def _parent_eid(node: _OverlayNode, lookup: dict[str, _OverlayNode], *, ephemeral: bool = False) -> str | None:
+        if node.parent_def_id is None:
+            return None
+        parent = lookup.get(node.parent_def_id)
+        if parent is None:
+            return None
+        if parent.eid is not None:
+            return parent.eid
+        if ephemeral:
+            return "oeid1_" + blake2b(parent.path + b"\0" + parent.definition.id.encode("ascii"), digest_size=32).hexdigest()
+        return None
+
+    emitted: list[tuple[tuple[str, int, str], EntityChange, dict[str, Any]]] = []
+    for head_node, base_node in matched_pairs:
+        b_occ = EntityOccurrence(base_oid, base_node.path, base_node.blob, "blob", base_node.mode, base_node.definition.id)
+        h_occ = EntityOccurrence(head_oid, head_node.path, head_node.blob, "blob", head_node.mode, head_node.definition.id)
+        flags = matching.classify_transition(
+            b_occ, h_occ, base_node.definition, head_node.definition, base_node.version, head_node.version,
+            source_parent_identity=_parent_eid(base_node, base_by_def, ephemeral=True),
+            destination_parent_identity=_parent_eid(head_node, head_by_def),
+        )
+        if not flags:
+            continue
+        material = bool(set(flags) & model._MATERIAL_FLAGS)
+        kind = _classify(flags, material)
+        current_ent = _to_entity(head_node)
+        change = EntityChange(
+            kind=kind,
+            current=current_ent,
+            previous=_to_entity(base_node),
+            signature_changed="signature_changed" in flags,
+            body_changed=bool(set(flags) & {"body_changed", "own_content_changed"}),
+            similarity=None,
+        )
+        entry = {
+            "eid": head_node.eid,
+            "locator": current_ent.id,
+            "path": head_node.path_str,
+            "names": list(head_node.definition.names),
+            "kind": head_node.definition.kind,
+            "language": head_node.version.language,
+            "synthetic_root": bool(head_node.definition.synthetic_root),
+            "change_kind": kind.value,
+            "material": material,
+        }
+        emitted.append(((head_node.path_str, head_node.definition.span.start_byte, change.id), change, entry))
+        touched_paths.add(head_node.path_str)
+
+    for head_node in indexed_head_nodes:
+        if not head_node.matched:
+            current_ent = _to_entity(head_node)
+            change = EntityChange(kind=ChangeKind.ADDED, current=current_ent, previous=None, similarity=None)
+            entry = {
+                "eid": head_node.eid,
+                "locator": current_ent.id,
+                "path": head_node.path_str,
+                "names": list(head_node.definition.names),
+                "kind": head_node.definition.kind,
+                "language": head_node.version.language,
+                "synthetic_root": bool(head_node.definition.synthetic_root),
+                "change_kind": ChangeKind.ADDED.value,
+                "material": True,
+            }
+            emitted.append(((head_node.path_str, head_node.definition.span.start_byte, change.id), change, entry))
+            touched_paths.add(head_node.path_str)
+
+    for base_node in overlay_base_nodes:
+        if not base_node.matched:
+            prev_ent = _to_entity(base_node)
+            change = EntityChange(kind=ChangeKind.REMOVED, current=None, previous=prev_ent, similarity=None)
+            entry = {
+                "eid": None,
+                "locator": prev_ent.id,
+                "path": base_node.path_str,
+                "names": list(base_node.definition.names),
+                "kind": base_node.definition.kind,
+                "language": base_node.version.language,
+                "synthetic_root": bool(base_node.definition.synthetic_root),
+                "change_kind": ChangeKind.REMOVED.value,
+                "material": True,
+            }
+            emitted.append(((base_node.path_str, base_node.definition.span.start_byte, change.id), change, entry))
+            touched_paths.add(base_node.path_str)
+
+    emitted.sort(key=lambda item: item[0])
+    for _, change, entry in emitted:
+        changeset.add(change)
+        entries.append(entry)
+    changeset.files_changed = len(touched_paths)
+    changeset.files_skipped = undecodable
+    return changeset, coverage, entries, unparsed_changes, excluded_changes
+
+
+def committed_overlay_changed_entities(
+    committed: CommittedRepo,
+    session: IndexSession,
+    base_oid: GitOid,
+    head_oid: GitOid,
+    head_seq: int,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Return non-synthetic changed entities (with persistent EIDs) for an off-spine ancestor diff."""
+    _, coverage, entries, _, _ = _compare_committed_overlay_in_session(
+        committed, session, base_oid, head_oid, head_seq,
+    )
+    return [e for e in entries if e["material"] and not e["synthetic_root"]], coverage
 
 
 def compare_worktree(

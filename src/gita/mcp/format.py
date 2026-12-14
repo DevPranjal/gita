@@ -133,18 +133,29 @@ def format_candidates(res: dict[str, Any]) -> str:
     status = res.get("status", "not_found")
     results = res.get("results") or []
     if status == "not_found" or not results:
+        diag = res.get("file_diagnostic")
+        if isinstance(diag, dict) and diag.get("path"):
+            reason = diag.get("status") or "unparsed"
+            return (
+                f"not_found: {diag['path']} is unparsed in index ({reason}); "
+                "inspect this file directly instead of retrying index lookups"
+            )
         return "not_found: no matching indexed entity"
 
     page = res.get("page") or {}
     total = page.get("total") or len(results)
-    lines = [f"ambiguous ({total} matches, showing {len(results)}): pass a path::name locator"]
-    for item in results:
+    locs = [_locator_from_item(item) for item in results]
+    dup_locs = {loc for loc in locs if locs.count(loc) > 1}
+    hint = "pass a path::name locator or eid prefix" if dup_locs else "pass a path::name locator"
+    lines = [f"ambiguous ({total} matches, showing {len(results)}): {hint}"]
+    for item, loc in zip(results, locs):
         occ = item.get("occurrence") or item.get("last_known_occurrence") or item
-        loc = _locator_from_item(item)
         kind = item.get("kind") or occ.get("kind") or ""
         span = _span_str(occ.get("span") or item.get("span"))
         lifecycle = item.get("lifecycle") or item.get("state") or ""
-        meta = ", ".join(p for p in (kind, span) if p)
+        eid = item.get("eid") or ""
+        eid_part = f"eid={eid[:18]}" if (eid and loc in dup_locs) else ""
+        meta = ", ".join(p for p in (kind, span, eid_part) if p)
         tag = f" [{lifecycle}]" if lifecycle and lifecycle != "present" else ""
         lines.append(f"  {loc}" + (f" ({meta})" if meta else "") + tag)
     return "\n".join(lines)
@@ -203,10 +214,10 @@ def _compact_inline_patch(patch: str, max_lines: int = 12) -> list[str]:
 
 def format_context(res: dict[str, Any]) -> str:
     """Format context_tool output into a tight, line-numbered pre-edit briefing."""
-    if res.get("error"):
-        return format_error(res)
     if res.get("status") in ("ambiguous", "not_found"):
         return format_candidates(res)
+    if res.get("error"):
+        return format_error(res)
     results = res.get("results") or []
     if not results:
         return "not_found: no matching indexed entity"
@@ -228,7 +239,7 @@ def format_context(res: dict[str, Any]) -> str:
     total_commits = churn.get("total_commits") or 0
     pct = churn.get("hotspot_percentile") or 0.0
     risk_parts = [f"risk={risk_level}", f"commits={total_commits}"]
-    if total_commits > 0:
+    if total_commits > 0 and churn.get("total_touched_entities"):
         risk_parts.append(f"p{pct:.0f}")
     if churn.get("commits_30d"):
         risk_parts.append(f"30d={churn['commits_30d']}")
@@ -267,6 +278,8 @@ def format_context(res: dict[str, Any]) -> str:
             subj = ev.get("subject") or ""
             header = " ".join(p for p in (sha, date, f"[{ck}]" if ck else "", subj) if p)
             lines.append(header)
+            if ev.get("affected_entities"):
+                lines.append("  entities: " + ", ".join(ev["affected_entities"][:3]))
             if ev.get("candidates"):
                 for cand in ev["candidates"][:2]:
                     sim = cand.get("similarity")
@@ -303,21 +316,58 @@ def format_impact(res: dict[str, Any]) -> str:
     if res.get("error"):
         return format_error(res)
 
-    changed = res.get("changed_entities") or []
+    raw_changed = res.get("changed_entities")
+    if isinstance(raw_changed, dict):
+        changed_list = raw_changed.get("entities") or []
+        changed_total = int(raw_changed.get("total", len(changed_list)))
+    elif isinstance(raw_changed, list):
+        changed_list = raw_changed
+        changed_total = len(changed_list)
+    else:
+        changed_list = []
+        changed_total = 0
+
+    changed_history = res.get("changed_history") or []
+
+    def _append_changed_history(target_lines: list[str]) -> None:
+        if not changed_history:
+            return
+        target_lines.append("--- prior history of changed entities (pre-PR) ---")
+        for h in changed_history:
+            loc = h.get("locator") or ""
+            n_prior = int(h.get("prior_commits") or 0)
+            n_fixes = int(h.get("recent_fixes") or 0)
+            fix_tag = f", {n_fixes} fix" if n_fixes else ""
+            commits = h.get("commits") or []
+            c_summary = "; ".join(
+                f"{c.get('sha', '')} {c.get('subject', '')}".strip()
+                for c in commits
+            )
+            target_lines.append(f"  {loc} ({n_prior} prior{fix_tag}): {c_summary}")
+
     items = res.get("results") or []
     if not items:
-        lines = [f"impact: {len(changed)} changed entities -> 0 unmodified coupled targets"]
-        if changed:
-            names = [c.get("locator") or _locator_from_item(c) for c in changed[:8]]
-            more = f" (+{len(changed) - 8} more)" if len(changed) > 8 else ""
+        lines = [f"impact: {changed_total} changed entities -> 0 unmodified coupled targets"]
+        if changed_list:
+            names = [c.get("locator") or _locator_from_item(c) for c in changed_list[:8]]
+            extra = max(0, changed_total - len(names))
+            more = f" (+{extra} more)" if extra > 0 else ""
             lines.append("changed: " + ", ".join(names) + more)
+        _append_changed_history(lines)
         return "\n".join(lines)
 
     tests = [x for x in items if x.get("category") == "test"]
     non_tests = [x for x in items if x.get("category") != "test"]
+    analysis = res.get("analysis") or {}
+    notes: list[str] = []
+    if analysis.get("relaxed_min_co_changes"):
+        notes.append("relaxed min_co_changes=1")
+    if analysis.get("fallback_level") == "file_co_change":
+        notes.append("file-level co-change")
+    note_suffix = f" ({', '.join(notes)})" if notes else ""
     lines = [
-        f"impact: {len(changed)} changed entities -> {len(items)} unmodified coupled targets "
-        f"({len(non_tests)} code, {len(tests)} tests)"
+        f"impact: {changed_total} changed entities -> {len(items)} unmodified coupled targets "
+        f"({len(non_tests)} code, {len(tests)} tests){note_suffix}"
     ]
 
     def _emit_group(title: str, group: list[dict[str, Any]], start_idx: int) -> int:
@@ -348,15 +398,16 @@ def format_impact(res: dict[str, Any]) -> str:
     omitted = (res.get("omitted") or {}).get("count") or 0
     if omitted > 0:
         lines.append(f"... ({omitted} more coupled targets omitted)")
+    _append_changed_history(lines)
     return "\n".join(lines)
 
 
 def format_related(res: dict[str, Any]) -> str:
     """Format related_tool output into a compact co-change list."""
-    if res.get("error"):
-        return format_error(res)
     if res.get("status") in ("ambiguous", "not_found"):
         return format_candidates(res)
+    if res.get("error"):
+        return format_error(res)
 
     target = res.get("target") or {}
     target_loc = target.get("locator") or _locator_from_item(target)
@@ -388,11 +439,14 @@ def format_related(res: dict[str, Any]) -> str:
 
 
 def format_entity(res: dict[str, Any], *, path: str | None = None) -> str:
-    """Format entity_tool output (single entity lookup OR file outline)."""
-    if res.get("error"):
-        return format_error(res)
+    """Format entity_tool output (single entity lookup, batch lookup, OR file outline)."""
+    if res.get("command") == "entity_batch":
+        items = res.get("items") or []
+        return "\n\n".join(format_entity(sub, path=None) for sub in items)
     if res.get("status") in ("ambiguous", "not_found"):
         return format_candidates(res)
+    if res.get("error"):
+        return format_error(res)
 
     results = res.get("results") or []
     page = res.get("page") or {}
@@ -401,6 +455,11 @@ def format_entity(res: dict[str, Any], *, path: str | None = None) -> str:
     if path is not None or res.get("command") == "entities":
         file_label = path or (results[0].get("path") if results else "")
         total = page.get("total", len(results))
+        if not results and res.get("status") == "unknown":
+            return (
+                f"file: {file_label} (unparsed in index: parse_error/unsupported; "
+                "inspect this file directly instead of retrying index lookups)"
+            )
         lines = [f"file: {file_label} ({total} entities, showing {len(results)})"]
         if not results:
             lines.append("  (no indexed entities)")
@@ -434,6 +493,11 @@ def format_entity(res: dict[str, Any], *, path: str | None = None) -> str:
     source = item.get("source")
     if isinstance(source, dict) and isinstance(source.get("content"), str):
         lines.append(number_source(source["content"], start_line=start_line))
+        if source.get("truncated"):
+            shown_l = source.get("shown_lines")
+            total_l = source.get("total_lines")
+            if shown_l is not None and total_l is not None:
+                lines.append(f"... (truncated: showing {shown_l}/{total_l} lines)")
     elif isinstance(item.get("content"), str):
         lines.append(number_source(item["content"], start_line=start_line))
     return "\n".join(lines)

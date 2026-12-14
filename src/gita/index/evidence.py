@@ -14,9 +14,9 @@ from importlib.metadata import distribution
 
 from tree_sitter import Node
 import tree_sitter_language_pack as language_pack
-from tree_sitter_language_pack import get_parser
 
 from gita.entities import extractor, languages
+from gita.entities.extractor import get_parser
 from gita.entities.languages import LanguageSpec
 
 from . import model
@@ -28,11 +28,12 @@ from .model import (
 
 ADAPTER_VERSION = 1
 PARSE_CONTRACT_VERSION = 1
-EXTRACTOR_RULES_VERSION = 2
+EXTRACTOR_RULES_VERSION = 3
 _STRING_NODES = frozenset({
-    "string", "string_literal", "raw_string_literal", "char_literal",
+    "string", "string_literal", "raw_string_literal", "char_literal", "character_literal",
     "interpreted_string_literal", "raw_string", "template_string",
     "verbatim_string_literal", "interpolated_string_expression",
+    "encapsed_string", "heredoc", "nowdoc",
 })
 _INTERPOLATION_NODES = frozenset({"interpolation", "template_substitution"})
 
@@ -70,7 +71,7 @@ def _parser_versions() -> tuple[tuple[str, str], ...]:
     try:
         return tuple(
             (package_name, distribution(package_name).version)
-            for package_name in ("tree-sitter", "tree-sitter-language-pack")
+            for package_name in ("tree-sitter", "tree-sitter-language-pack", "tree-sitter-c-sharp")
         )
     except Exception as error:
         raise IndexContractError("parser_unavailable", "parser policy metadata unavailable") from error
@@ -429,7 +430,7 @@ def _parse_evidence(source: bytes, path: bytes, object_format: str,
         return unknown(ParseStatus.UNSUPPORTED_ENCODING, "source contains NUL")
     try:
         downloaded = getattr(language_pack, "downloaded_languages", None)
-        if downloaded is not None and spec.name not in downloaded():
+        if spec.name != "csharp" and downloaded is not None and spec.name not in downloaded():
             raise IndexContractError("parser_unavailable", "grammar is not installed locally")
         tree = get_parser(spec.name).parse(source)
     except IndexContractError:

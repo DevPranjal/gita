@@ -211,3 +211,43 @@ def test_parse_error_on_either_side_disables_hunk_suppression(monkeypatch):
 ])
 def test_uncertain_or_comment_related_blank_lines_are_not_layout_trivia(path, source):
     assert not extract(source, path).layout_lines
+
+
+def test_added_callable_keeps_nested_helpers_in_one_contiguous_hunk():
+    old = b"describe('suite', () => {\n  it('existing', () => {\n    expect(1).toBe(1);\n  });\n});\n"
+    new = (
+        b"describe('suite', () => {\n"
+        b"  it('existing', () => {\n"
+        b"    expect(1).toBe(1);\n"
+        b"  });\n"
+        b"  it('nested case', async () => {\n"
+        b"    function helperA() {\n"
+        b"      return 1;\n"
+        b"    }\n"
+        b"    const helperB = () => helperA() + 1;\n"
+        b"    expect(helperB()).toBe(2);\n"
+        b"  });\n"
+        b"});\n"
+    )
+    changes = [c for c in diff_trees(extract(old, "suite-test.js"), extract(new, "suite-test.js")) if not c.is_noise]
+    source = Source({("old", "suite-test.js"): old, ("new", "suite-test.js"): new})
+    plan = display_change_diffs(source, "old", "new", changes)
+    added_keys = [k for k, v in plan.patches.items() if "nested case" in k and v]
+    assert len(added_keys) == 1
+    patch = plan.patches[added_keys[0]]
+    assert patch.count("@@") == 2
+    assert "+    function helperA() {" in patch
+    assert "+    const helperB = () => helperA() + 1;" in patch
+
+
+def test_production_body_change_outranks_added_test():
+    from gita.context.rank import score_change
+
+    prod_old = b"export function compute(x) {\n  return x + 1;\n}\n"
+    prod_new = b"export function compute(x) {\n  return x + 2;\n}\n"
+    test_old = b"describe('t', () => {});\n"
+    test_new = b"describe('t', () => {\n  it('new case', () => { return 1; });\n});\n"
+    prod_changes = [c for c in diff_trees(extract(prod_old, "src/compute.js"), extract(prod_new, "src/compute.js")) if not c.is_noise]
+    test_changes = [c for c in diff_trees(extract(test_old, "src/__tests__/compute-test.js"), extract(test_new, "src/__tests__/compute-test.js")) if not c.is_noise]
+    assert max(score_change(c) for c in prod_changes) > max(score_change(c) for c in test_changes)
+

@@ -5,15 +5,19 @@ from __future__ import annotations
 import hashlib
 import os
 import re
+import struct
 import subprocess
 import sys
+import zlib
+from collections import OrderedDict
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
 from tempfile import TemporaryFile
-from threading import Event, Timer
+from threading import Condition, Event, RLock, Thread
+import time
 from typing import BinaryIO
 
 from ..entities.languages import is_supported
@@ -421,6 +425,273 @@ class GitTreeChange:
     after: GitTreeEntry | None
 
 
+_COMMITTED_META_LOCK = RLock()
+_COMMITTED_META_CACHE: OrderedDict[Path, tuple[str, Path]] = OrderedDict()
+_COMMITTED_META_MAX = 64
+_GIT_OVERRIDE_ENV_KEYS = (
+    "GIT_DIR",
+    "GIT_COMMON_DIR",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+)
+
+_PACK_TYPES: dict[int, str] = {1: "commit", 2: "tree", 3: "blob", 4: "tag"}
+_HEX40_RE = re.compile(r"^[0-9a-fA-F]{40}$")
+_SAFE_REF_RE = re.compile(r"^refs/[A-Za-z0-9._/@+-]+$")
+
+
+def _decompress_pack_stream(stream: BinaryIO, expected_size: int, max_bytes: int) -> bytes | None:
+    if expected_size < 0 or expected_size > max_bytes:
+        return None
+    dobj = zlib.decompressobj()
+    out = bytearray()
+    while not dobj.eof:
+        chunk = stream.read(16384)
+        if not chunk:
+            return None
+        piece = dobj.decompress(chunk, max_bytes - len(out) + 1)
+        out.extend(piece)
+        if len(out) > max_bytes:
+            return None
+    if len(out) != expected_size:
+        return None
+    return bytes(out)
+
+
+def _apply_git_delta(base: bytes, delta: bytes, max_bytes: int) -> bytes | None:
+    n = len(delta)
+    pos = 0
+
+    def _varint() -> int | None:
+        nonlocal pos
+        val = 0
+        shift = 0
+        while pos < n:
+            b = delta[pos]
+            pos += 1
+            val |= (b & 0x7F) << shift
+            if not (b & 0x80):
+                return val
+            shift += 7
+            if shift > 63:
+                return None
+        return None
+
+    src_size = _varint()
+    dst_size = _varint()
+    if src_size != len(base) or dst_size is None or dst_size > max_bytes:
+        return None
+
+    out = bytearray()
+    while pos < n:
+        cmd = delta[pos]
+        pos += 1
+        if cmd & 0x80:
+            cp_off = 0
+            cp_size = 0
+            if cmd & 0x01:
+                if pos >= n: return None
+                cp_off |= delta[pos]; pos += 1
+            if cmd & 0x02:
+                if pos >= n: return None
+                cp_off |= delta[pos] << 8; pos += 1
+            if cmd & 0x04:
+                if pos >= n: return None
+                cp_off |= delta[pos] << 16; pos += 1
+            if cmd & 0x08:
+                if pos >= n: return None
+                cp_off |= delta[pos] << 24; pos += 1
+            if cmd & 0x10:
+                if pos >= n: return None
+                cp_size |= delta[pos]; pos += 1
+            if cmd & 0x20:
+                if pos >= n: return None
+                cp_size |= delta[pos] << 8; pos += 1
+            if cmd & 0x40:
+                if pos >= n: return None
+                cp_size |= delta[pos] << 16; pos += 1
+            if cp_size == 0:
+                cp_size = 0x10000
+            if cp_off + cp_size > src_size:
+                return None
+            out.extend(base[cp_off:cp_off + cp_size])
+        elif cmd:
+            if pos + cmd > n:
+                return None
+            out.extend(delta[pos:pos + cmd])
+            pos += cmd
+        else:
+            return None
+        if len(out) > dst_size:
+            return None
+    if len(out) != dst_size:
+        return None
+    return bytes(out)
+
+
+def _find_in_pack_idx_v2(idx_path: Path, digest: bytes) -> int | None:
+    """Locate ``digest`` in a Git pack ``.idx`` v2 file with ~3 tiny seeks."""
+    try:
+        with idx_path.open("rb") as f:
+            header = f.read(8 + 256 * 4)
+            if len(header) != 1032 or header[:8] != b"\xfftOc\x00\x00\x00\x02":
+                return None
+            b0 = digest[0]
+            lo = struct.unpack_from(">I", header, 8 + (b0 - 1) * 4)[0] if b0 > 0 else 0
+            hi = struct.unpack_from(">I", header, 8 + b0 * 4)[0]
+            if lo >= hi:
+                return None
+            total = struct.unpack_from(">I", header, 8 + 255 * 4)[0]
+            count = hi - lo
+            f.seek(1032 + lo * 20)
+            bucket = f.read(count * 20)
+            if len(bucket) != count * 20:
+                return None
+            left, right = 0, count - 1
+            found = -1
+            while left <= right:
+                mid = (left + right) // 2
+                cur = bucket[mid * 20:(mid + 1) * 20]
+                if cur == digest:
+                    found = lo + mid
+                    break
+                if cur < digest:
+                    left = mid + 1
+                else:
+                    right = mid - 1
+            if found < 0:
+                return None
+            off_table = 1032 + total * 24
+            f.seek(off_table + found * 4)
+            raw_off = f.read(4)
+            if len(raw_off) != 4:
+                return None
+            off = struct.unpack(">I", raw_off)[0]
+            if off & 0x80000000:
+                idx64 = off & 0x7FFFFFFF
+                f.seek(1032 + total * 28 + idx64 * 8)
+                raw64 = f.read(8)
+                if len(raw64) != 8:
+                    return None
+                off = struct.unpack(">Q", raw64)[0]
+            return off
+    except OSError:
+        return None
+
+
+def _read_pack_entry(
+    pack_file: BinaryIO,
+    offset: int,
+    max_bytes: int,
+    resolve_ref,
+    *,
+    depth: int = 0,
+) -> tuple[str, bytes] | None:
+    if depth > 64 or offset < 12:
+        return None
+    pack_file.seek(offset)
+    b = pack_file.read(1)
+    if not b:
+        return None
+    c = b[0]
+    obj_type = (c >> 4) & 7
+    size = c & 0x0F
+    shift = 4
+    while c & 0x80:
+        b = pack_file.read(1)
+        if not b:
+            return None
+        c = b[0]
+        size |= (c & 0x7F) << shift
+        shift += 7
+        if shift > 63:
+            return None
+
+    if obj_type in _PACK_TYPES:
+        data = _decompress_pack_stream(pack_file, size, max_bytes)
+        if data is None:
+            return None
+        return _PACK_TYPES[obj_type], data
+
+    if obj_type == 6:  # OBJ_OFS_DELTA
+        b = pack_file.read(1)
+        if not b:
+            return None
+        c = b[0]
+        neg = c & 0x7F
+        while c & 0x80:
+            b = pack_file.read(1)
+            if not b:
+                return None
+            c = b[0]
+            neg = ((neg + 1) << 7) | (c & 0x7F)
+        delta = _decompress_pack_stream(pack_file, size, max_bytes)
+        if delta is None:
+            return None
+        base_res = _read_pack_entry(pack_file, offset - neg, max_bytes, resolve_ref, depth=depth + 1)
+        if base_res is None:
+            return None
+        base_type, base_data = base_res
+        rebuilt = _apply_git_delta(base_data, delta, max_bytes)
+        if rebuilt is None:
+            return None
+        return base_type, rebuilt
+
+    if obj_type == 7:  # OBJ_REF_DELTA
+        base_sha = pack_file.read(20)
+        if len(base_sha) != 20:
+            return None
+        delta = _decompress_pack_stream(pack_file, size, max_bytes)
+        if delta is None:
+            return None
+        base_res = resolve_ref(base_sha, depth + 1)
+        if base_res is None:
+            return None
+        base_type, base_data = base_res
+        rebuilt = _apply_git_delta(base_data, delta, max_bytes)
+        if rebuilt is None:
+            return None
+        return base_type, rebuilt
+
+    return None
+
+
+def _read_pack_info(
+    pack_file: BinaryIO,
+    offset: int,
+    max_bytes: int,
+    resolve_ref,
+    *,
+    depth: int = 0,
+) -> tuple[str, int] | None:
+    """Fast object_info from pack without decompressing non-delta payloads."""
+    if depth > 64 or offset < 12:
+        return None
+    pack_file.seek(offset)
+    b = pack_file.read(1)
+    if not b:
+        return None
+    c = b[0]
+    obj_type = (c >> 4) & 7
+    size = c & 0x0F
+    shift = 4
+    while c & 0x80:
+        b = pack_file.read(1)
+        if not b:
+            return None
+        c = b[0]
+        size |= (c & 0x7F) << shift
+        shift += 7
+        if shift > 63:
+            return None
+    if obj_type in _PACK_TYPES:
+        return _PACK_TYPES[obj_type], size
+    res = _read_pack_entry(pack_file, offset, max_bytes, resolve_ref, depth=depth)
+    if res is None:
+        return None
+    return res[0], len(res[1])
+
+
 class CommittedRepo:
     """Pinned objects only; no worktree fallback, replacement, or lazy fetch.
 
@@ -439,13 +710,20 @@ class CommittedRepo:
     }
 
     def __init__(self, root: str | Path, *, max_object_bytes: int = 5 * 1024 * 1024,
-                 max_streams: int = 2):
+                 max_streams: int = 2, fast_objects: bool = False):
         self._closed = False
+        self._fast_objects = bool(fast_objects)
         self._batch: subprocess.Popen[bytes] | None = None
         self._batch_discarded = False
         self._info_batch: subprocess.Popen[bytes] | None = None
         self._info_batch_discarded = False
         self._streams: dict[subprocess.Popen[bytes], BinaryIO] = {}
+        self._watchdog_cond = Condition()
+        self._watchdog_thread: Thread | None = None
+        self._watchdog_stop = False
+        self._watchdog_next_wakeup: float | None = None
+        self._watchdog_seq = 0
+        self._deadlines: dict[int, tuple[float, subprocess.Popen[bytes], Event]] = {}
         for name, value in (("max_object_bytes", max_object_bytes), ("max_streams", max_streams)):
             if type(value) is not int or value <= 0:
                 raise GitObjectError("invalid_limit", f"{name} must be a positive integer")
@@ -460,30 +738,46 @@ class CommittedRepo:
         })
         try:
             self.root = Path(root).resolve()
-            batched = self._run(
-                "rev-parse", "--show-object-format", "--path-format=absolute", "--git-common-dir",
-                check=False,
-            )
-            lines = batched.stdout.splitlines() if batched.returncode == 0 else []
-            if (len(lines) == 2 and lines[0] in (b"sha1", b"sha256")
-                    and lines[1] and not lines[1].startswith(b"--path-format=")):
-                self.object_format = lines[0].decode("ascii")
-                raw_path = lines[1]
+            can_cache_meta = not any(self._env.get(k) for k in _GIT_OVERRIDE_ENV_KEYS)
+            cached_meta: tuple[str, Path] | None = None
+            if can_cache_meta:
+                with _COMMITTED_META_LOCK:
+                    cached_meta = _COMMITTED_META_CACHE.get(self.root)
+                    if cached_meta is not None:
+                        _COMMITTED_META_CACHE.move_to_end(self.root)
+            if cached_meta is not None and cached_meta[1].is_dir():
+                self.object_format, self.common_dir = cached_meta
             else:
-                output = self._run("rev-parse", "--show-object-format").stdout.strip()
-                if output not in (b"sha1", b"sha256"):
-                    raise GitObjectError("unsupported_object_format", "Expected SHA-1 or SHA-256 storage")
-                self.object_format = output.decode("ascii")
-                common = self._run("rev-parse", "--path-format=absolute", "--git-common-dir", check=False)
-                if common.returncode or common.stdout.startswith(b"--path-format="):
-                    common = self._run("rev-parse", "--git-common-dir")
-                raw_path = common.stdout.removesuffix(b"\n")
-            if not raw_path or b"\0" in raw_path:
-                raise GitObjectError("invalid_repository", "Missing Git common directory")
-            common_path = Path(os.fsdecode(raw_path))
-            self.common_dir = (self.root / common_path).resolve()
-            if not self.common_dir.is_dir():
-                raise GitObjectError("invalid_repository", "Git common directory is not a directory")
+                batched = self._run(
+                    "rev-parse", "--show-object-format", "--path-format=absolute", "--git-common-dir",
+                    check=False,
+                )
+                lines = batched.stdout.splitlines() if batched.returncode == 0 else []
+                if (len(lines) == 2 and lines[0] in (b"sha1", b"sha256")
+                        and lines[1] and not lines[1].startswith(b"--path-format=")):
+                    self.object_format = lines[0].decode("ascii")
+                    raw_path = lines[1]
+                else:
+                    output = self._run("rev-parse", "--show-object-format").stdout.strip()
+                    if output not in (b"sha1", b"sha256"):
+                        raise GitObjectError("unsupported_object_format", "Expected SHA-1 or SHA-256 storage")
+                    self.object_format = output.decode("ascii")
+                    common = self._run("rev-parse", "--path-format=absolute", "--git-common-dir", check=False)
+                    if common.returncode or common.stdout.startswith(b"--path-format="):
+                        common = self._run("rev-parse", "--git-common-dir")
+                    raw_path = common.stdout.removesuffix(b"\n")
+                if not raw_path or b"\0" in raw_path:
+                    raise GitObjectError("invalid_repository", "Missing Git common directory")
+                common_path = Path(os.fsdecode(raw_path))
+                self.common_dir = (self.root / common_path).resolve()
+                if not self.common_dir.is_dir():
+                    raise GitObjectError("invalid_repository", "Git common directory is not a directory")
+                if can_cache_meta:
+                    with _COMMITTED_META_LOCK:
+                        _COMMITTED_META_CACHE[self.root] = (self.object_format, self.common_dir)
+                        _COMMITTED_META_CACHE.move_to_end(self.root)
+                        while len(_COMMITTED_META_CACHE) > _COMMITTED_META_MAX:
+                            _COMMITTED_META_CACHE.popitem(last=False)
             self._check_grafts()
         except (OSError, ValueError, TypeError) as error:
             failure = GitObjectError("invalid_repository", str(error))
@@ -603,6 +897,15 @@ class CommittedRepo:
 
     def close(self) -> None:
         self._closed = True
+        watchdog: Thread | None = None
+        with self._watchdog_cond:
+            self._watchdog_stop = True
+            self._deadlines.clear()
+            watchdog = self._watchdog_thread
+            self._watchdog_thread = None
+            self._watchdog_cond.notify_all()
+        if watchdog is not None and watchdog.is_alive():
+            watchdog.join(timeout=2.0)
         failures: list[GitObjectError] = []
         for info in (False, True):
             try:
@@ -626,25 +929,59 @@ class CommittedRepo:
         except Exception:
             pass
 
+    def _watchdog_loop(self) -> None:
+        with self._watchdog_cond:
+            while not self._watchdog_stop:
+                if not self._deadlines:
+                    self._watchdog_next_wakeup = None
+                    self._watchdog_cond.wait()
+                    continue
+                now = time.monotonic()
+                earliest: float | None = None
+                to_kill: list[tuple[subprocess.Popen[bytes], Event]] = []
+                for token in tuple(self._deadlines):
+                    deadline, process, expired = self._deadlines[token]
+                    if deadline <= now:
+                        del self._deadlines[token]
+                        to_kill.append((process, expired))
+                    elif earliest is None or deadline < earliest:
+                        earliest = deadline
+                if to_kill:
+                    self._watchdog_cond.release()
+                    try:
+                        for process, expired in to_kill:
+                            expired.set()
+                            try:
+                                process.kill()
+                            except OSError:
+                                pass
+                    finally:
+                        self._watchdog_cond.acquire()
+                    continue
+                assert earliest is not None
+                self._watchdog_next_wakeup = earliest
+                self._watchdog_cond.wait(timeout=max(0.0, earliest - now))
+
     @contextmanager
     def _deadline(self, process: subprocess.Popen[bytes]) -> Iterator[None]:
         expired = Event()
-
-        def terminate() -> None:
-            expired.set()
-            try:
-                process.kill()
-            except OSError:
-                pass
-
-        timer = Timer(self._TIMEOUT, terminate)
-        timer.daemon = True
-        timer.start()
+        deadline = time.monotonic() + self._TIMEOUT
+        with self._watchdog_cond:
+            if self._watchdog_thread is None and not self._watchdog_stop:
+                thread = Thread(target=self._watchdog_loop, name="gita-git-watchdog", daemon=True)
+                self._watchdog_thread = thread
+                thread.start()
+            self._watchdog_seq += 1
+            token = self._watchdog_seq
+            self._deadlines[token] = (deadline, process, expired)
+            if self._watchdog_next_wakeup is None or deadline < self._watchdog_next_wakeup:
+                self._watchdog_next_wakeup = deadline
+                self._watchdog_cond.notify()
         try:
             yield
         finally:
-            timer.cancel()
-            timer.join()
+            with self._watchdog_cond:
+                self._deadlines.pop(token, None)
             if expired.is_set():
                 raise GitObjectError("git_timeout", "Git object operation timed out")
 
@@ -659,16 +996,259 @@ class CommittedRepo:
             raise GitObjectError(code, "Expected a complete repository-format object ID")
         return GitOid(self.object_format, bytes.fromhex(raw.decode("ascii")))
 
+    def _fast_objects_allowed(self) -> bool:
+        if not self._fast_objects or self.object_format != "sha1":
+            return False
+        if any(self._env.get(k) for k in _GIT_OVERRIDE_ENV_KEYS):
+            return False
+        if (self.common_dir / "objects" / "info" / "alternates").is_file():
+            return False
+        return True
+
+    def _fast_git_dir(self) -> Path | None:
+        dotgit = self.root / ".git"
+        if dotgit.is_dir():
+            return dotgit
+        if dotgit.is_file():
+            try:
+                first = dotgit.read_text(encoding="utf-8", errors="strict").splitlines()[0].strip()
+            except (OSError, UnicodeDecodeError, IndexError):
+                return None
+            if first.startswith("gitdir:"):
+                raw = first[7:].strip()
+                if raw:
+                    cand = Path(raw)
+                    return cand if cand.is_absolute() else (self.root / cand).resolve()
+        if (self.common_dir / "HEAD").is_file() and self.common_dir == self.root:
+            return self.common_dir
+        return None
+
+    def _fast_read_raw(self, digest: bytes, *, depth: int = 0) -> tuple[str, bytes] | None:
+        if depth > 64:
+            return None
+        hex_oid = digest.hex()
+        loose = self.common_dir / "objects" / hex_oid[:2] / hex_oid[2:]
+        try:
+            if loose.is_file():
+                with loose.open("rb") as f:
+                    dobj = zlib.decompressobj()
+                    out = bytearray()
+                    limit = self._max_object_bytes + 64
+                    while not dobj.eof:
+                        chunk = f.read(16384)
+                        if not chunk:
+                            return None
+                        out.extend(dobj.decompress(chunk, limit - len(out) + 1))
+                        if len(out) > limit:
+                            return None
+                nul = out.find(b"\x00")
+                if nul <= 0:
+                    return None
+                header = bytes(out[:nul])
+                parts = header.split(b" ")
+                if len(parts) != 2 or parts[0] not in (b"blob", b"tree", b"commit", b"tag"):
+                    return None
+                size = int(parts[1])
+                payload = bytes(out[nul + 1:])
+                if len(payload) != size or size > self._max_object_bytes:
+                    return None
+                return parts[0].decode("ascii"), payload
+        except (OSError, ValueError, zlib.error):
+            return None
+
+        pack_dir = self.common_dir / "objects" / "pack"
+        try:
+            entries = [p for p in pack_dir.iterdir() if p.suffix == ".idx"] if pack_dir.is_dir() else []
+        except OSError:
+            return None
+        for idx_path in entries:
+            off = _find_in_pack_idx_v2(idx_path, digest)
+            if off is None:
+                continue
+            pack_path = idx_path.with_suffix(".pack")
+            try:
+                with pack_path.open("rb") as pf:
+                    res = _read_pack_entry(
+                        pf, off, self._max_object_bytes,
+                        lambda ref_sha, d: self._fast_read_raw(ref_sha, depth=d),
+                        depth=depth,
+                    )
+            except (OSError, ValueError, zlib.error):
+                return None
+            return res
+        return None
+
+    def _fast_read_object(self, oid: GitOid) -> GitObject | None:
+        if not self._fast_objects_allowed():
+            return None
+        res = self._fast_read_raw(oid.digest)
+        if res is None:
+            return None
+        obj_type, data = res
+        header = f"{obj_type} {len(data)}\0".encode("ascii")
+        if hashlib.sha1(header + data).digest() != oid.digest:
+            return None
+        return GitObject(oid, obj_type, data)
+
+    def _fast_object_info(self, oid: GitOid) -> GitObjectInfo | None:
+        if not self._fast_objects_allowed():
+            return None
+        hex_oid = oid.digest.hex()
+        loose = self.common_dir / "objects" / hex_oid[:2] / hex_oid[2:]
+        try:
+            if loose.is_file():
+                with loose.open("rb") as f:
+                    dobj = zlib.decompressobj()
+                    head = bytearray()
+                    while b"\x00" not in head and len(head) < 64:
+                        chunk = f.read(512)
+                        if not chunk:
+                            break
+                        head.extend(dobj.decompress(chunk, 64))
+                nul = head.find(b"\x00")
+                if nul > 0:
+                    parts = bytes(head[:nul]).split(b" ")
+                    if len(parts) == 2 and parts[0] in (b"blob", b"tree", b"commit", b"tag"):
+                        return GitObjectInfo(oid, parts[0].decode("ascii"), int(parts[1]))
+                return None
+        except (OSError, ValueError, zlib.error):
+            return None
+
+        pack_dir = self.common_dir / "objects" / "pack"
+        try:
+            entries = [p for p in pack_dir.iterdir() if p.suffix == ".idx"] if pack_dir.is_dir() else []
+        except OSError:
+            return None
+        for idx_path in entries:
+            off = _find_in_pack_idx_v2(idx_path, oid.digest)
+            if off is None:
+                continue
+            pack_path = idx_path.with_suffix(".pack")
+            try:
+                with pack_path.open("rb") as pf:
+                    res = _read_pack_info(
+                        pf, off, self._max_object_bytes,
+                        lambda ref_sha, d: self._fast_read_raw(ref_sha, depth=d),
+                    )
+            except (OSError, ValueError, zlib.error):
+                return None
+            if res is not None:
+                return GitObjectInfo(oid, res[0], res[1])
+            return None
+        return None
+
+    def _fast_read_ref_hex(self, ref_name: str, git_dir: Path) -> str | None:
+        current = ref_name
+        for _ in range(8):
+            if current == "HEAD":
+                ref_path = git_dir / "HEAD"
+            elif _SAFE_REF_RE.fullmatch(current) and ".." not in current:
+                ref_path = self.common_dir / current
+            else:
+                return None
+            raw_text: str | None = None
+            try:
+                if ref_path.is_file():
+                    raw_text = ref_path.read_text(encoding="ascii", errors="strict").strip()
+            except (OSError, UnicodeDecodeError):
+                return None
+            if raw_text is None:
+                if current == "HEAD":
+                    return None
+                packed = self.common_dir / "packed-refs"
+                try:
+                    if packed.is_file():
+                        for line in packed.read_text(encoding="utf-8", errors="replace").splitlines():
+                            if not line or line[0] in ("#", "^"):
+                                continue
+                            parts = line.split(" ", 1)
+                            if len(parts) == 2 and parts[1].strip() == current:
+                                raw_text = parts[0].strip()
+                                break
+                except OSError:
+                    return None
+            if not raw_text:
+                return None
+            if raw_text.startswith("ref:"):
+                target = raw_text[4:].strip()
+                if not target or target == "refs/heads/.invalid":
+                    return None
+                current = target
+                continue
+            if _HEX40_RE.fullmatch(raw_text):
+                return raw_text.lower()
+            return None
+        return None
+
+    def _fast_resolve(self, revision: str) -> GitOid | None:
+        if not self._fast_objects_allowed():
+            return None
+        hex_sha: str | None = None
+        if _HEX40_RE.fullmatch(revision):
+            hex_sha = revision.lower()
+        elif revision == "HEAD" or _SAFE_REF_RE.fullmatch(revision):
+            git_dir = self._fast_git_dir()
+            if git_dir is None:
+                return None
+            hex_sha = self._fast_read_ref_hex(revision, git_dir)
+        if hex_sha is None:
+            return None
+        oid = GitOid("sha1", bytes.fromhex(hex_sha))
+        info = self._fast_object_info(oid)
+        if info is not None and info.object_type == "commit":
+            return oid
+        return None
+
     def resolve(self, revision: str) -> GitOid:
         self._ensure_open()
         if (type(revision) is not str or not revision
                 or revision in (STAGED, "WORKTREE") or revision.startswith("-")
                 or any(character in revision for character in "\0\r\n")):
             raise GitObjectError("invalid_revision", "Expected a committed revision")
+        self._check_grafts()
+        fast = self._fast_resolve(revision)
+        if fast is not None:
+            return fast
         output = self._run(
             "rev-parse", "--verify", "--end-of-options", revision + "^{commit}",
         ).stdout
         return self._oid(output.removesuffix(b"\n"), code="invalid_revision")
+
+    def is_ancestor(self, ancestor: GitOid, descendant: GitOid) -> bool:
+        self._ensure_open()
+        self._validate_oid(ancestor)
+        self._validate_oid(descendant)
+        if ancestor == descendant:
+            return True
+        result = self._run(
+            "merge-base", "--is-ancestor",
+            ancestor.digest.hex(), descendant.digest.hex(),
+            check=False,
+        )
+        if result.returncode == 0:
+            return True
+        if result.returncode == 1:
+            return False
+        raise GitObjectError("invalid_revision", f"Ancestry check failed with status {result.returncode}")
+
+    def merge_base(self, left: GitOid, right: GitOid) -> GitOid | None:
+        self._ensure_open()
+        self._validate_oid(left)
+        self._validate_oid(right)
+        if left == right:
+            return left
+        result = self._run(
+            "merge-base", left.digest.hex(), right.digest.hex(),
+            check=False,
+        )
+        if result.returncode == 0:
+            raw = result.stdout.strip().splitlines()
+            if raw:
+                return self._oid(raw[0], code="invalid_revision")
+            return None
+        if result.returncode == 1:
+            return None
+        raise GitObjectError("invalid_revision", f"Merge-base lookup failed with status {result.returncode}")
 
     def _batch_process(self, *, info: bool = False) -> subprocess.Popen[bytes]:
         attribute = "_info_batch" if info else "_batch"
@@ -695,6 +1275,9 @@ class CommittedRepo:
     def object_info(self, oid: GitOid) -> GitObjectInfo | None:
         self._validate_oid(oid)
         self._check_grafts()
+        fast = self._fast_object_info(oid)
+        if fast is not None:
+            return fast
         process = self._batch_process(info=True)
         try:
             if process.stdin is None or process.stdout is None:
@@ -723,6 +1306,9 @@ class CommittedRepo:
     def read_object(self, oid: GitOid) -> GitObject | None:
         self._validate_oid(oid)
         self._check_grafts()
+        fast = self._fast_read_object(oid)
+        if fast is not None:
+            return fast
         process = self._batch_process()
         try:
             if process.stdin is None or process.stdout is None:
@@ -1015,6 +1601,50 @@ class CommittedRepo:
             with self._cleanup_guard(sys.exc_info()[1]):
                 records.close()
 
+    def _lookup_tree_entry(self, tree_oid: GitOid, path: bytes) -> tuple[int, GitOid] | None:
+        """Walk binary Git tree objects for ``path`` over the open batch reader."""
+        if not path or b"\0" in path:
+            return None
+        parts = path.split(b"/")
+        if any(part in (b"", b".", b"..") for part in parts):
+            return None
+        oid_len = 20 if self.object_format == "sha1" else 32
+        current = tree_oid
+        for idx, segment in enumerate(parts):
+            tree_obj = self.read_object(current)
+            if tree_obj is None or tree_obj.object_type != "tree":
+                return None
+            data = tree_obj.data
+            pos = 0
+            limit = len(data)
+            matched: tuple[int, bytes] | None = None
+            while pos < limit:
+                space = data.find(b" ", pos)
+                if space == -1:
+                    raise GitObjectError("invalid_output", "Malformed tree entry mode")
+                nul = data.find(b"\0", space + 1)
+                if nul == -1 or nul + 1 + oid_len > limit:
+                    raise GitObjectError("invalid_output", "Malformed tree entry payload")
+                name = data[space + 1:nul]
+                if name == segment:
+                    raw_mode = data[pos:space]
+                    if re.fullmatch(rb"[0-7]{5,6}", raw_mode) is None:
+                        raise GitObjectError("invalid_output", "Invalid Git tree entry mode")
+                    matched = (int(raw_mode, 8), data[nul + 1:nul + 1 + oid_len])
+                    break
+                pos = nul + 1 + oid_len
+            if matched is None:
+                return None
+            entry_mode, raw_digest = matched
+            entry_oid = GitOid(self.object_format, raw_digest)
+            if idx < len(parts) - 1:
+                if entry_mode != 0o040000:
+                    return None
+                current = entry_oid
+            else:
+                return entry_mode, entry_oid
+        return None
+
     def source(self, oid: GitOid, path: bytes, blob: GitOid, mode: int,
                start: int, end: int) -> bytes:
         self._validate_oid(oid)
@@ -1022,23 +1652,13 @@ class CommittedRepo:
         if (type(path) is not bytes or type(mode) is not int or mode not in (0o100644, 0o100755)
                 or type(start) is not int or type(end) is not int or not 0 <= start <= end):
             raise GitObjectError("source_unavailable", "Invalid committed source request")
-        pages = self.iter_tree(oid)
-        found = False
-        try:
-            for page in pages:
-                for entry in page:
-                    if entry.path == path:
-                        if entry.oid != blob or entry.mode != mode or entry.object_type != "blob":
-                            raise GitObjectError("source_unavailable", "Committed source identity does not match")
-                        found = True
-                        break
-                if found:
-                    break
-        finally:
-            with self._cleanup_guard(sys.exc_info()[1]):
-                pages.close()
-        if not found:
+        committed = self.commit(oid)
+        entry = self._lookup_tree_entry(committed.tree, path)
+        if entry is None:
             raise GitObjectError("source_unavailable", "Committed source path is absent")
+        entry_mode, entry_oid = entry
+        if entry_oid != blob or entry_mode != mode:
+            raise GitObjectError("source_unavailable", "Committed source identity does not match")
         result = self.read_object(blob)
         if result is None or result.object_type != "blob" or end > len(result.data):
             raise GitObjectError("source_unavailable", "Committed source bytes or bounds are unavailable")

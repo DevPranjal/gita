@@ -52,12 +52,14 @@ def build_server(repo_path: str | None = None):
     def gita_diff(base: str = tools.DEFAULT_BASE, head: str | None = tools.DEFAULT_HEAD,
                   budget: int = tools.DEFAULT_BUDGET, filter: str = "",
                   interface_only: bool = False, brief: bool = False,
-                  intent: str = "", patch: bool = False, indexed: bool = False,
+                  intent: str = "", patch: bool = False, indexed: bool = True,
                   scope: str | None = None, repo: str = "") -> str:
         """Entity-level diff with noise filtered, interface changes flagged, and 1-based head line numbers.
 
         Pass base="HEAD", head=null for uncommitted work, or filter/intent to narrow large diffs.
         """
+        if not indexed:
+            raise ValueError("MCP queries require the indexed engine; run gita index first")
         res = tools.diff_tool(
             repo or root, base=base, head=head, budget=budget, filter=filter,
             interface_only=interface_only, brief=brief, intent=intent,
@@ -67,9 +69,10 @@ def build_server(repo_path: str | None = None):
 
     @server.tool()
     def gita_show(entity: str, base: str = tools.DEFAULT_BASE,
-                  head: str | None = tools.DEFAULT_HEAD, repo: str = "") -> str:
+                  head: str | None = tools.DEFAULT_HEAD, scope: str | None = None,
+                  repo: str = "") -> str:
         """Exact line-numbered diff hunks for one entity, container, or file path."""
-        res = tools.show_tool(repo or root, entity, base=base, head=head)
+        res = tools.show_tool(repo or root, entity, base=base, head=head, scope=scope, indexed=True)
         return fmt.format_show(res)
 
     @server.tool()

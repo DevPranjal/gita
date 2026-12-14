@@ -1027,3 +1027,32 @@ class TestCommittedRepoLimits:
                 process.wait.assert_called()
             finally:
                 pages.close()
+
+
+def test_fast_objects_reads_loose_packed_and_refs_without_git_subprocess(committed_objects, committed_api, monkeypatch):
+    objects = committed_objects
+    b1 = objects.blob(b"alpha " * 200)
+    b2 = objects.blob(b"alpha " * 199 + b"beta!")
+    t1 = objects.tree(((b"a.txt", b1, "blob", 0o100644), (b"b.txt", b2, "blob", 0o100644)))
+    c1 = objects.commit(t1, (objects.initial,), b"pack me\n")
+    objects.git("update-ref", "refs/heads/main", objects.hex(c1))
+
+    # Loose objects + symbolic HEAD resolution
+    with committed_api.CommittedRepo(objects.root, fast_objects=True) as fast_repo:
+        calls = _watch_committed_git(monkeypatch)
+        assert fast_repo.resolve("HEAD") == c1
+        assert fast_repo.resolve(objects.hex(c1)) == c1
+        assert fast_repo.read_object(b1).data == b"alpha " * 200
+        assert fast_repo.object_info(b2).size == len(b"alpha " * 199 + b"beta!")
+        assert calls == []
+
+    # Repack into .idx v2 + .pack (generating OFS_DELTA between b1 and b2) and re-verify
+    objects.git("repack", "-ad", "-q")
+    with committed_api.CommittedRepo(objects.root, fast_objects=True) as fast_repo:
+        calls = _watch_committed_git(monkeypatch)
+        assert fast_repo.resolve("HEAD") == c1
+        assert fast_repo.read_object(b1).data == b"alpha " * 200
+        assert fast_repo.read_object(b2).data == b"alpha " * 199 + b"beta!"
+        assert fast_repo.object_info(b2).object_type == "blob"
+        assert calls == []
+

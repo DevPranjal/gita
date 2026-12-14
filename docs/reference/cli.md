@@ -4,7 +4,7 @@ Every `gita` command accepts the global flags `-C`/`--repo PATH`, `--json`, `--n
 
 ## Structural diff commands
 
-These commands require no index build and read only the changed files between two revisions (or between `HEAD` and your working tree).
+These commands use the committed entity index by default. Run `gita index` first. Working-tree changes are overlaid read-only on the indexed baseline; missing or out-of-scope evidence is an explicit error.
 
 ### `gita diff [base] [head]`
 
@@ -19,22 +19,23 @@ Compares two revisions as named entities. With no arguments, compares `HEAD` aga
 | `--interface-only` | `false` | Keep only changes that alter a public signature. |
 | `--brief`, `--stat`, `--oneline` | `false` | Show summary and entity list without code hunks. |
 | `--patch` | `false` | Emit a standard unified diff with cosmetic noise removed. |
-| `--indexed` | `false` | Compare endpoints using persistent identities from the local index (overlays working tree read-only when `head` is omitted). |
-| `--scope NAME` | `default` | Named index scope when `--indexed` is set. |
-| `--generation ID` | latest | Pin `--indexed` to one published generation. |
+| `--indexed` | `true` | Compatibility alias for the default indexed engine. |
+| `--derived` | `false` | Explicit legacy diagnostic comparison, not indexed behavior. |
+| `--scope NAME` | `default` | Named index scope. |
+| `--generation ID` | latest | Pin one published generation. |
 | `--budget N` | `2000` | Maximum output size in tokens. |
 
 ### `gita show <entity> [base] [head]`
 
 Alias: `gita shloka`
 
-Prints the exact diff hunks for one entity. Accepts a bare name (`rollup_lines`), a qualified locator (`src/gita/context/rollup.py::rollup_lines`), or a file path. Defaults to `HEAD^` and `HEAD`.
+Prints the exact diff hunks for one entity using indexed endpoint pairings. Accepts a bare name (`rollup_lines`), a qualified locator (`src/gita/context/rollup.py::rollup_lines`), or a file path. Defaults to `HEAD^` and `HEAD`. Accepts `--scope` and `--generation`; `--derived` explicitly selects the legacy diagnostic path.
 
 ### `gita expand <entity> [base] [head]`
 
 Alias: `gita vistaar`
 
-Lists all changed children of a rolled-up container (for example `OrderService (+6 nested)`) or all changed entities inside a file path. Accepts `--budget N` and `--intent TEXT`.
+Lists indexed changed children of a rolled-up container (for example `OrderService (+6 nested)`) or changed entities inside a file path. Accepts `--budget N`, `--intent TEXT`, `--scope`, and `--generation`; `--derived` explicitly selects the legacy diagnostic path.
 
 ## Index management
 
@@ -76,14 +77,15 @@ Returns persistent identity, lifecycle state (`present`, `removed`, `absent`, `u
 
 Alias: `gita katha`
 
-Traces one entity across commits, or lists all entity events across a commit range (`base..head`). Pass `--indexed` to query the committed entity index instead of walking Git on demand.
+Traces one entity across commits, or lists all entity events across a commit range (`base..head`), using the committed entity index. For one entity use `--at` to choose its revision; for repository-wide events supply two commits.
 
 | Flag | Default | Description |
 | --- | --- | --- |
-| `--indexed` | `false` | Query persistent lineage and recorded events from the index. |
+| `--indexed` | `true` | Compatibility alias for persistent indexed lineage. |
+| `--derived` | `false` | Explicit legacy Git-walking diagnostic mode. |
 | `--brief`, `--stat`, `--oneline` | `false` | Omit unified code patches from events. |
 | `--order {newest,oldest}` | newest (entity) / oldest (range) | Event ordering. |
-| `--since`, `--until` | none | Bounds for non-indexed Git history mode. |
+| `--since`, `--until` | none | Repository range bounds; entity bounds require explicit legacy diagnostic mode. |
 | `--limit N` | `20` | Maximum events per page. |
 
 ### `gita related <entity>`

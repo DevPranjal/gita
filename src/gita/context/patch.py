@@ -43,9 +43,8 @@ def _load(repo: Repo, rev: str | None, path: str,
     blob = repo.blob(rev, path)
     if blob is not None and b"\x00" not in blob[:8000]:
         tree = TREES.get(blob, path, _parse)
-        if tree is not None:
-            result = (tree, blob.decode("utf8", "replace").replace("\r\n", "\n")
-                      .splitlines(keepends=True))
+        lines = blob.decode("utf8", "replace").replace("\r\n", "\n").splitlines(keepends=True)
+        result = (tree, lines)
 
     if cache is not None:
         cache[key] = result
@@ -141,7 +140,7 @@ def entity_diff(repo: Repo, base: str, head: str | None, entity_id: str,
     )
 
 
-def change_diff(repo: Repo, base: str, head: str, change: EntityChange,
+def change_diff(repo: Repo, base: str, head: str | None, change: EntityChange,
                 context_lines: int = 3, cache: dict | None = None) -> str:
     """Unified diff between Tree-sitter entities matched by a change."""
     _, old_source = _load(repo, base, change.previous.path, cache) \
@@ -156,8 +155,12 @@ def change_diff(repo: Repo, base: str, head: str, change: EntityChange,
         tofile=f"b/{change.current.id}" if change.current else "/dev/null",
         n=context_lines,
     )
+    text = "".join(patch)
+    if not text and change.previous is not None and change.current is not None \
+            and change.previous.id != change.current.id:
+        text = f"rename from {change.previous.id}\nrename to {change.current.id}\n"
     return _absolute(
-        "".join(patch),
+        text,
         change.previous.start_line - 1 if change.previous is not None else 0,
         change.current.start_line - 1 if change.current is not None else 0,
     )
@@ -296,6 +299,7 @@ def _comment_slot(region: SyntaxRegion, lines: list[tuple[int, str]], tree: Enti
 def _comment_patches(snapshots, identities, allowed, whole_files, claimed, parts, paired):
     groups: dict[str, list[list[list[tuple[int, str]]]]] = {}
     slots: dict[tuple[int, str, int], tuple | None] = {}
+    paired_owners = set(paired.values())
     pair_counts = Counter((side, identity) for (side, _), identity in paired.items())
     paired = {key: identity for key, identity in paired.items()
               if pair_counts[0, identity] == pair_counts[1, identity] == 1}
@@ -307,7 +311,10 @@ def _comment_patches(snapshots, identities, allowed, whole_files, claimed, parts
             continue
         for region in tree.regions:
             owner = identities[side, region.parent_id]
-            if region.kind != "comment" or owner not in allowed:
+            if region.kind != "comment" or owner not in allowed or owner not in paired_owners:
+                continue
+            parent_entity = tree.entities.get(region.parent_id)
+            if parent_entity is None or not parent_entity.children:
                 continue
             lines = _region_lines(region, source)
             if not lines or any(number in claimed[side, path] for number, _ in lines):
@@ -323,7 +330,7 @@ def _comment_patches(snapshots, identities, allowed, whole_files, claimed, parts
             continue
         counts = [Counter(side) for side in keys]
         anchors = [
-            [(key, None if counts[0][key] == counts[1][key] == 1 else (side, index))
+            [(key, None if counts[0][key] == counts[1][key] else (side, index))
              for index, key in enumerate(values)]
             for side, values in enumerate(keys)
         ]
@@ -488,7 +495,8 @@ def _statement_patches(snapshots, identities, owners, material, matches,
     return promoted
 def display_change_diffs(repo: Repo, base: str, head: str | None,
                          changes: list[EntityChange], context_lines: int = 1,
-                         cache: dict | None = None) -> DisplayDiffs:
+                         cache: dict | None = None,
+                         matches: list[EntityChange] | None = None) -> DisplayDiffs:
     """Disjoint, entity-owned hunks with Tree-sitter boundaries as anchors.
 
     Match all entities before filtering: an unselected child must not leak into
@@ -502,11 +510,16 @@ def display_change_diffs(repo: Repo, base: str, head: str | None,
         (side, path): _load(repo, rev, path, cache)
         for path in sorted(paths) for side, rev in enumerate((base, head))
     }
-    matches = [
-        c for path in sorted(paths)
-        for c in diff_trees(snapshots[0, path][0], snapshots[1, path][0])
-    ]
-    identities: dict[tuple[int, str], str] = {}
+    if matches is None:
+        matches = [
+            c for path in sorted(paths)
+            for c in diff_trees(snapshots[0, path][0], snapshots[1, path][0])
+        ]
+    identities: dict[tuple[int, str], str] = {
+        (side, entity.id): entity.id
+        for (side, _), (tree, _) in snapshots.items() if tree
+        for entity in tree.walk()
+    }
     paired: dict[tuple[int, str], str] = {}
     # Selected matches include cross-file moves reconciled above diff_trees.
     for change in [*matches, *material]:
@@ -521,20 +534,68 @@ def display_change_diffs(repo: Repo, base: str, head: str | None,
         for (side, _), (tree, _) in snapshots.items() if tree
         for entity in tree.walk()
     }
+    non_synthetic_paths = {c.entity.path for c in material if not c.entity.synthetic}
     whole_files = {
-        c.id for c in material if c.entity.synthetic
+        c.id for c in material if c.entity.synthetic and (
+            c.previous is None
+            or c.current is None
+            or (
+                c.entity.path not in non_synthetic_paths
+                and any(
+                    snapshots[side, e.path][0] is None
+                    or snapshots[side, e.path][0].parse_error
+                    for side, e in ((0, c.previous), (1, c.current))
+                    if e is not None
+                )
+            )
+        )
+    }
+    by_change_id: dict[str, list[EntityChange]] = {}
+    for c in material:
+        by_change_id.setdefault(c.id, []).append(c)
+    unproven_pairs: dict[str, tuple[EntityChange, EntityChange]] = {}
+    for cid, group in by_change_id.items():
+        if len(group) == 2:
+            rems = [c for c in group if c.previous is not None and c.current is None]
+            adds = [c for c in group if c.previous is None and c.current is not None]
+            if len(rems) == 1 and len(adds) == 1:
+                unproven_pairs[cid] = (rems[0], adds[0])
+
+    whole_callables = {
+        c.id for c in material
+        if not c.entity.synthetic
+        and c.id not in unproven_pairs
+        and c.entity.kind.value in (
+            "function", "method", "class", "struct", "interface", "enum", "trait", "impl", "namespace"
+        )
         and (c.previous is None or c.current is None)
     }
     selected = {c.id for c in material}
     owners_by_source: dict[tuple[int, str], list[str]] = {}
     for (side, path), (tree, source) in snapshots.items():
         if tree is None:
+            if path in selected and source:
+                owners_by_source[side, path] = [path] * len(source)
             continue
         owners = [tree.root_id] * len(source)
         if tree.root_id not in whole_files:
             for entity in sorted(tree.walk(), key=lambda e: (e.depth, -e.line_count, e.id)):
                 key = identities[side, entity.id]
                 peer = peers.get((1 - side, key))
+                # Keep newly added/removed callables contiguous instead of shattering
+                # their nested callbacks and local helpers into fragmented hunks.
+                if peer is None and whole_callables:
+                    parent = entity.parent_id
+                    if parent is not None:
+                        anc = tree.get(parent)
+                        covered = False
+                        while anc is not None:
+                            if identities.get((side, anc.id)) in whole_callables:
+                                covered = True
+                                break
+                            anc = tree.get(anc.parent_id) if anc.parent_id is not None else None
+                        if covered:
+                            continue
                 stop = min(entity.end_line - (entity.end_column == 0), len(source))
                 for line in range(entity.start_line - 1, stop):
                     # A callback may share its boundary line with changed call
@@ -573,7 +634,39 @@ def display_change_diffs(repo: Repo, base: str, head: str | None,
             if owner in selected:
                 owned.setdefault((side, owner), []).append((line, text))
 
+    seen_owners: set[str] = set()
     for change in material:
+        if change.id in seen_owners:
+            continue
+        seen_owners.add(change.id)
+        if change.id in unproven_pairs:
+            rem_c, add_c = unproven_pairs[change.id]
+            prev_e = rem_c.previous
+            curr_e = add_c.current
+            assert prev_e is not None and curr_e is not None
+            old_tree, old_lines = snapshots[0, prev_e.path]
+            new_tree, new_lines = snapshots[1, curr_e.path]
+            safe = not any(tree is not None and tree.parse_error for tree in (old_tree, new_tree))
+            old_stop = min(prev_e.end_line - (prev_e.end_column == 0), len(old_lines))
+            new_stop = min(curr_e.end_line - (curr_e.end_column == 0), len(new_lines))
+            old_owners = owners_by_source.get((0, prev_e.path))
+            new_owners = owners_by_source.get((1, curr_e.path))
+            old_claimed = claimed[0, prev_e.path]
+            new_claimed = claimed[1, curr_e.path]
+            old_slice = [
+                (i, old_lines[i]) for i in range(prev_e.start_line - 1, old_stop)
+                if i not in old_claimed and (old_owners is None or old_owners[i] == change.id)
+            ]
+            new_slice = [
+                (i, new_lines[i]) for i in range(curr_e.start_line - 1, new_stop)
+                if i not in new_claimed and (new_owners is None or new_owners[i] == change.id)
+            ]
+            parts.setdefault(change.id, []).append(_owned_patch(
+                old_slice, new_slice, context_lines,
+                old_trivia=old_tree.layout_lines if safe and old_tree is not None else frozenset(),
+                new_trivia=new_tree.layout_lines if safe and new_tree is not None else frozenset(),
+            ))
+            continue
         old_tree = snapshots[0, (change.previous or change.entity).path][0]
         new_tree = snapshots[1, (change.current or change.entity).path][0]
         safe = not any(tree is not None and tree.parse_error for tree in (old_tree, new_tree))
