@@ -472,6 +472,12 @@ def index(
                     except GitObjectError as error:
                         raise QueryError("boundary_unavailable", "Cannot resolve the explicit committed boundary") from error
                 path = IndexStore.locate(repo)
+                try:
+                    from .index import evidence as _evidence
+
+                    _evidence.ensure_grammars()
+                except Exception:
+                    pass
                 store = IndexStore.open_for_build(path, rebuild=rebuild)
                 with store:
                     result = builder.build(repository, store, scope=selected_scope, ref=pinned.digest.hex(),
@@ -1203,3 +1209,36 @@ def diff(
             for c in selected.material()
         ],
     }
+
+
+def setup(
+    repo_path: str = ".",
+    *,
+    clients: list[str] | tuple[str, ...] | str | None = None,
+    scope: Literal["project", "global"] = "project",
+    install_hooks: bool | None = None,
+    index_scope: str = "default",
+    build_index: bool = False,
+    command: str | None = None,
+    uvx: bool = False,
+    dry_run: bool = False,
+    uninstall: bool = False,
+    status_only: bool = False,
+) -> dict[str, Any]:
+    """Configure, inspect, or remove gita MCP server entries and auto-index Git hooks."""
+    from .setup import run_setup
+
+    return run_setup(
+        repo_path,
+        clients=clients,
+        scope=scope,
+        install_hooks=install_hooks,
+        index_scope=index_scope,
+        build_index=build_index,
+        command=command,
+        uvx=uvx,
+        dry_run=dry_run,
+        uninstall=uninstall,
+        status_only=status_only,
+    ).to_dict()
+

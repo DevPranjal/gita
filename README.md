@@ -14,20 +14,23 @@
 Requires Python 3.11+ and `git` on `PATH`. No LLM, cloud service, or API key is required.
 
 ```bash
-pip install -e ".[mcp]"
+# Install from PyPI (distribution name: gita-engine; installs the `gita` CLI and MCP server)
+pip install gita-engine
+
+# Or run directly without installing via uvx
+uvx gita-engine diff
 ```
 
-Run inside any Git repository:
+Configure your coding agent and automatic Git hooks in one command inside any repository:
 
 ```bash
-# 1. Inspect uncommitted work or a PR branch as named entities
+# 1. Register MCP server (VS Code / Claude Code / Codex) + install post-commit/merge/checkout hooks
+gita setup --index
+
+# 2. Inspect uncommitted work or a PR branch as named entities
 gita diff
 gita diff main...HEAD --interface-only
 gita show MyFunction
-
-# 2. Build the local entity index (optional Git hooks keep it updated automatically)
-gita index
-gita index --install-hook
 
 # 3. Orientation, risk, and co-change queries
 gita hotspots --limit 10
@@ -54,7 +57,9 @@ gita history MyFunction --indexed
 
 ## MCP server for coding agents
 
-Start the `stdio` MCP server with `gita serve` (or point VS Code `.vscode/mcp.json`, Claude Code `.mcp.json`, or Codex to `gita serve`). All 6 MCP tools are strictly read-only, format output as compact plain text with 1-based head line numbers, reuse an in-memory cache for immutable commit-to-commit diff ranges, and refuse to guess on ambiguous names. Note that MCP `gita_diff` defaults to `HEAD^..HEAD`; pass `base="HEAD", head=null` to inspect uncommitted working-tree changes.
+Run `gita setup` inside your repository to register `gita` automatically in VS Code (`.vscode/mcp.json`), Claude Code (`.mcp.json`), and Codex (`.codex/config.toml`), and install lightweight `post-commit` / `post-merge` / `post-checkout` hooks so the index stays fresh in the background without ever running `gita index` manually. Pass `--global` for user-level agent configs, `--uvx` to launch via `uvx gita-engine serve`, `--dry-run` to preview, or `--uninstall` to revert cleanly.
+
+You can also start the `stdio` MCP server directly with `gita serve`. All 6 MCP tools are strictly read-only, format output as compact plain text with 1-based head line numbers, reuse an in-memory cache for immutable commit-to-commit diff ranges, and refuse to guess on ambiguous names. Note that MCP `gita_diff` defaults to `HEAD^..HEAD`; pass `base="HEAD", head=null` to inspect uncommitted working-tree changes.
 
 ## Local web explorer
 

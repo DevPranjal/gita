@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- Packaged for PyPI as `gita-engine` (`pip install gita-engine` / `uvx gita-engine`),
+  with `mcp` included in core dependencies, both `gita` and `gita-engine` console
+  scripts, `-V`/`--version`, and a PyPI Trusted Publishing GitHub Actions release
+  workflow (`.github/workflows/publish.yml`).
+- Added `gita setup` (and `gita.api.setup`) to register the `gita` MCP server in
+  VS Code, Claude Code, and Codex (project or `--global` scope, JSONC/TOML-safe,
+  `--uvx`, `--dry-run`, `--status`, `--uninstall`) and install non-destructive
+  `post-commit` / `post-merge` / `post-checkout` auto-index Git hooks in one command.
 - Normal and brief output count omitted entities using summary membership and
   existing hunk coverage, not formatted row counts. Collapsed summaries no longer
   trigger false warnings or evict already displayed code.

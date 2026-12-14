@@ -60,6 +60,7 @@ All public functions in `gita.api`:
 | `api.catalog(repo_path, ...)` | Fast SQL snapshot of live files and entity counts at a generation tip. |
 | `api.file_entities(repo_path, path, ...)` | Direct indexed entity listing for UI file views. |
 | `api.search_entities(repo_path, query_text, ...)` | Fast prefix/substring search over live indexed entities. |
+| `api.setup(repo_path, clients=None, scope="project", ...)` | Register, inspect, or remove MCP client configs and auto-index Git hooks. |
 
 All indexed query functions accept `compact: bool = False` (or `provenance: bool = False` via `gita.mcp.tools`) to control whether verbose cryptographic fields are included.
 

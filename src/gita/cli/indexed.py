@@ -1038,6 +1038,12 @@ def _index(out, repository, repo, args, payload):
                 if not committed.parents:
                     raise query.QueryError("boundary_unavailable", "Requested boundary is not reachable on the first-parent chain")
                 current = committed.parents[0]
+        try:
+            from ..index import evidence as _evidence
+
+            _evidence.ensure_grammars()
+        except Exception:
+            pass
         store = IndexStore.open_for_build(path, rebuild=args.rebuild)
         with store:
             result = builder.build(repository, store, scope=scope, ref=pinned.digest.hex(),
