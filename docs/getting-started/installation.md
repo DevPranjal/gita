@@ -76,7 +76,7 @@ gita --help
 The base package installs four runtime dependencies:
 
 - `tree-sitter` (>= 0.25) parses source files into concrete syntax trees in native code.
-- `tree-sitter-language-pack` (>= 0.9) ships prebuilt grammars for the supported languages, so `gita` does not download grammars at runtime.
+- `tree-sitter-language-pack` (>= 0.9) provides prebuilt grammars for all supported languages (automatically cached locally on first `gita setup` or `gita index`).
 - `tiktoken` (>= 0.7) counts exact tokens so `--budget` enforces a hard token cap instead of a rough character estimate.
 - `mcp` (>= 1.2) powers the `gita serve` `stdio` MCP server out of the box.
 

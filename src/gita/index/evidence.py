@@ -7,7 +7,7 @@ for indentation). SQL has no byte adapter here; no grammar downloads are allowed
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from hashlib import blake2b, new as new_hash
 from importlib.metadata import distribution
@@ -74,6 +74,36 @@ def _parser_versions() -> tuple[tuple[str, str], ...]:
         )
     except Exception as error:
         raise IndexContractError("parser_unavailable", "parser policy metadata unavailable") from error
+
+
+def supported_grammars() -> tuple[str, ...]:
+    """Ordered language grammar names required by the registered byte adapters."""
+    return tuple(spec.name for spec in languages.SPECS)
+
+
+def ensure_grammars(names: Sequence[str] | None = None) -> tuple[str, ...]:
+    """Ensure required tree-sitter grammars are cached locally before spawning workers.
+
+    No-op when every requested grammar is already present locally. Uses
+    ``prefetch()`` (with ``get_parser()`` fallback) so ``downloaded_languages()``
+    reflects the cached shared libraries on tree-sitter-language-pack 1.14+.
+    """
+    requested = tuple(dict.fromkeys(names if names is not None else supported_grammars()))
+    downloaded = getattr(language_pack, "downloaded_languages", None)
+    if downloaded is None:
+        return ()
+    present = set(downloaded())
+    missing = [name for name in requested if name not in present]
+    if not missing:
+        return ()
+    prefetch = getattr(language_pack, "prefetch", None)
+    if prefetch is not None:
+        prefetch(missing)
+    else:
+        for name in missing:
+            get_parser(name)
+    after = set(downloaded())
+    return tuple(name for name in missing if name in after)
 
 
 def parse_fingerprint(limits: EvidenceLimits = EvidenceLimits()) -> bytes:

@@ -1020,6 +1020,14 @@ def run_setup(
         except HookError as error:
             hooks_info = {"status": "error", "code": error.code, "error": str(error)}
 
+    if not dry_run:
+        try:
+            from .index import evidence as _evidence
+
+            _evidence.ensure_grammars()
+        except Exception:
+            pass
+
     if build_index:
         if not is_git_repo:
             index_info = {"status": "skipped", "reason": "not a git repository"}

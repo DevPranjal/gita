@@ -54,6 +54,16 @@ jobs:
           /tmp/gita-smoke/bin/gita-engine --help > /dev/null
           /tmp/gita-smoke/bin/gita setup --help > /dev/null
           /tmp/gita-smoke/bin/python -c "import gita; from gita.mcp.server import build_server; print('OK:', gita.__version__)"
+          mkdir -p /tmp/gita-smoke-repo
+          git -C /tmp/gita-smoke-repo init -b main
+          git -C /tmp/gita-smoke-repo config user.name Smoke
+          git -C /tmp/gita-smoke-repo config user.email smoke@example.com
+          printf 'def hi():\n    return 1\n' > /tmp/gita-smoke-repo/app.py
+          printf 'fn hi() -> i32 { 1 }\n' > /tmp/gita-smoke-repo/lib.rs
+          git -C /tmp/gita-smoke-repo add app.py lib.rs
+          git -C /tmp/gita-smoke-repo commit -m "init"
+          /tmp/gita-smoke/bin/gita -C /tmp/gita-smoke-repo setup --client all --index --json > /dev/null
+          /tmp/gita-smoke/bin/gita -C /tmp/gita-smoke-repo index --status > /dev/null
       - uses: actions/upload-artifact@v4
         with:
           name: release-dists

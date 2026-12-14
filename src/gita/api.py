@@ -472,6 +472,12 @@ def index(
                     except GitObjectError as error:
                         raise QueryError("boundary_unavailable", "Cannot resolve the explicit committed boundary") from error
                 path = IndexStore.locate(repo)
+                try:
+                    from .index import evidence as _evidence
+
+                    _evidence.ensure_grammars()
+                except Exception:
+                    pass
                 store = IndexStore.open_for_build(path, rebuild=rebuild)
                 with store:
                     result = builder.build(repository, store, scope=selected_scope, ref=pinned.digest.hex(),

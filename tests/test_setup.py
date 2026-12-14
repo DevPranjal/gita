@@ -483,3 +483,28 @@ class TestAutoDetectDryRunAndWorkflow:
         assert __version__ in capsys.readouterr().out
         assert main(["setup", "--help"]) == 0
         assert "MCP" in capsys.readouterr().out
+
+    def test_ensure_grammars_prefetches_only_missing_languages(self, monkeypatch):
+        from gita.index import evidence
+
+        cached = {"python", "json"}
+        prefetched: list[list[str]] = []
+
+        def fake_downloaded():
+            return sorted(cached)
+
+        def fake_prefetch(langs):
+            prefetched.append(list(langs))
+            cached.update(langs)
+
+        monkeypatch.setattr(evidence.language_pack, "downloaded_languages", fake_downloaded, raising=False)
+        monkeypatch.setattr(evidence.language_pack, "prefetch", fake_prefetch, raising=False)
+
+        added = evidence.ensure_grammars(["python", "rust", "cpp", "json", "rust"])
+        assert prefetched == [["rust", "cpp"]]
+        assert added == ("rust", "cpp")
+
+        # Second call is a zero-work no-op
+        assert evidence.ensure_grammars(["python", "rust", "cpp", "json"]) == ()
+        assert len(prefetched) == 1
+
