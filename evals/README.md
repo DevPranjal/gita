@@ -9,6 +9,10 @@ disables it; any other value is an invalid configuration.
 These harnesses are not indexed-product qualification or proof of default-product
 quality/performance. No live model run is part of the feature-flag validation.
 
+> **New paper benchmark suites:**
+> - **AACR-Bench v2 Paired Review, Causal Ablations & Full 151-PR / 10-Language Indexing:** see [evals/paper_aacr/README.md](paper_aacr/README.md) (primary Claude Opus 5.5 + GPT-6.1-Sol 40-PR study, 20-PR 4-step ablation ladder, and 142/142 live PR Schema v4 indexing across all 10 languages including Java, C, and PHP).
+> - **SWE-bench Verified 50-Task Docker Pass@1 Harness:** see [evals/paper_swebench/README.md](paper_swebench/README.md).
+
 The optional paired harness compares agent code reviews with and without gita.
 It records native usage, isolates evidence tools, grades reference-issue
 agreement blind to the arm, and retains failed attempts rather than treating
