@@ -249,7 +249,38 @@ def _parent_first(result: ParseResult) -> list[tuple[int, str, EntityDefinition]
 class IndexStore:
     """Non-destructive SQLite lifecycle, evidence, and generation operations."""
 
-    def __init__(self, path: Path, connection: sqlite3.Connection, *, read_only: bool) -> None:
+    # Bounded process-local cache of validated read-only DDL fingerprints:
+    # (abs_path, st_ino, st_mtime_ns, st_size, wal_mtime_ns, wal_size, schema_version)
+    # -> has_parse_metadata_index. Every read-only open still checks application_id,
+    # user_version, metadata, and gc_guard directly against SQLite.
+    _VALIDATED_READ_SCHEMAS: dict[tuple[str, int, int, int, int, int, int], bool] = {}
+
+    @classmethod
+    def clear_schema_cache(cls) -> None:
+        """Clear process-local read-only schema validation cache."""
+        cls._VALIDATED_READ_SCHEMAS.clear()
+
+    @staticmethod
+    def _schema_cache_key(path: Path, st: os.stat_result) -> tuple[str, int, int, int, int, int, int]:
+        wal_mtime = 0
+        wal_size = 0
+        try:
+            wal_st = Path(f"{path}-wal").stat()
+            if wal_st.st_size > 0:
+                wal_mtime = wal_st.st_mtime_ns
+                wal_size = wal_st.st_size
+        except OSError:
+            pass
+        return (str(path), st.st_ino, st.st_mtime_ns, st.st_size, wal_mtime, wal_size, SCHEMA_VERSION)
+
+    def __init__(
+        self,
+        path: Path,
+        connection: sqlite3.Connection,
+        *,
+        read_only: bool,
+        has_parse_metadata_index: bool | None = None,
+    ) -> None:
         self.path = path
         self.connection = connection
         self.read_only = read_only
@@ -266,10 +297,12 @@ class IndexStore:
         self._recent_defs: dict[str, tuple[str, bytes, GitOid, bytes]] = {}
         self._recent_occs: dict[str, tuple[GitOid, str]] = {}
         self._verified_bindings: set[tuple[str, str, str]] = set()
-        self._parse_metadata_hint = (
-            " INDEXED BY parse_result_metadata" if self.connection.execute(
+        if has_parse_metadata_index is None:
+            has_parse_metadata_index = self.connection.execute(
                 "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'parse_result_metadata'",
-            ).fetchone() is not None else ""
+            ).fetchone() is not None
+        self._parse_metadata_hint = (
+            " INDEXED BY parse_result_metadata" if has_parse_metadata_index else ""
         )
         self.connection.set_authorizer(self._authorize)
 
@@ -359,7 +392,7 @@ class IndexStore:
         path = Path(path).absolute()
         with _storage_errors(path):
             try:
-                path.stat()
+                file_stat = path.stat()
             except FileNotFoundError as error:
                 raise IndexStoreError("not_built", f"Index has not been built: {path}") from error
             mode = "ro" if read_only else "rw"
@@ -369,13 +402,25 @@ class IndexStore:
             )
             try:
                 connection.row_factory = sqlite3.Row
-                cls._validate_schema(connection)
+                cache_key = cls._schema_cache_key(path, file_stat) if read_only else None
+                cached_has_meta_idx = (
+                    cls._VALIDATED_READ_SCHEMAS.get(cache_key) if cache_key is not None else None
+                )
+                if cached_has_meta_idx is not None:
+                    cls._validate_schema_fast(connection)
+                    has_meta_idx = cached_has_meta_idx
+                else:
+                    has_meta_idx = cls._validate_schema(connection)
+                    if cache_key is not None:
+                        if len(cls._VALIDATED_READ_SCHEMAS) >= 256:
+                            cls._VALIDATED_READ_SCHEMAS.clear()
+                        cls._VALIDATED_READ_SCHEMAS[cache_key] = has_meta_idx
                 if not read_only:
                     journal = connection.execute("PRAGMA journal_mode").fetchone()[0]
                     if journal.lower() != "wal":
                         raise IndexStoreError("schema_mismatch", "Writable indexes require existing WAL mode")
                 cls._configure(connection, busy_timeout_ms)
-                return cls(path, connection, read_only=read_only)
+                return cls(path, connection, read_only=read_only, has_parse_metadata_index=has_meta_idx)
             except BaseException:
                 connection.close()
                 raise
@@ -434,7 +479,20 @@ class IndexStore:
             raise IndexStoreError("io_error", "SQLite foreign-key enforcement is unavailable")
 
     @staticmethod
-    def _validate_schema(connection: sqlite3.Connection) -> None:
+    def _validate_schema_fast(connection: sqlite3.Connection) -> None:
+        """Fast invariant check for previously DDL-validated read-only indexes."""
+        application = connection.execute("PRAGMA application_id").fetchone()[0]
+        version = connection.execute("PRAGMA user_version").fetchone()[0]
+        if application != _APPLICATION_ID or version != SCHEMA_VERSION:
+            raise IndexStoreError("schema_mismatch", "Unrecognized index application or schema version")
+        metadata = dict(connection.execute("SELECT key, value FROM metadata"))
+        if any(metadata.get(key) != value for key, value in _METADATA.items()):
+            raise IndexStoreError("schema_mismatch", "Index cache metadata is incompatible")
+        if connection.execute("SELECT 1 FROM gc_guard LIMIT 1").fetchone() is not None:
+            raise IndexStoreError("corrupt", "Index contains an unfinished collection guard")
+
+    @staticmethod
+    def _validate_schema(connection: sqlite3.Connection) -> bool:
         application = connection.execute("PRAGMA application_id").fetchone()[0]
         version = connection.execute("PRAGMA user_version").fetchone()[0]
         if application != _APPLICATION_ID or version != SCHEMA_VERSION:
@@ -470,6 +528,7 @@ class IndexStore:
         }
         if not foreign_keys.issuperset(required):
             raise IndexStoreError("schema_mismatch", "Index definition foreign keys are missing")
+        return ("index", "parse_result_metadata") in manifest
 
     def __enter__(self) -> IndexStore:
         return self

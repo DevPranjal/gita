@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
+from functools import lru_cache
 from hashlib import blake2b, new as new_hash
 from importlib.metadata import distribution
 
@@ -66,15 +67,26 @@ def _validate_limits(limits: EvidenceLimits) -> None:
         raise IndexContractError("invalid_limits", "expected EvidenceLimits")
 
 
-def _parser_versions() -> tuple[tuple[str, str], ...]:
-    """Return semantic package versions for installed parser bindings."""
+@lru_cache(maxsize=8)
+def _parser_versions_cached(dist_fn: object) -> tuple[tuple[str, str], ...]:
     try:
         return tuple(
-            (package_name, distribution(package_name).version)
+            (package_name, dist_fn(package_name).version)
             for package_name in ("tree-sitter", "tree-sitter-language-pack", "tree-sitter-c-sharp")
         )
     except Exception as error:
         raise IndexContractError("parser_unavailable", "parser policy metadata unavailable") from error
+
+
+def _parser_versions() -> tuple[tuple[str, str], ...]:
+    """Return semantic package versions for installed parser bindings."""
+    return _parser_versions_cached(distribution)
+
+
+def clear_policy_cache() -> None:
+    """Clear in-process parser-version and parse-fingerprint caches."""
+    _parser_versions_cached.cache_clear()
+    _parse_fingerprint_cached.cache_clear()
 
 
 def supported_grammars() -> tuple[str, ...]:
@@ -107,9 +119,22 @@ def ensure_grammars(names: Sequence[str] | None = None) -> tuple[str, ...]:
     return tuple(name for name in missing if name in after)
 
 
-def parse_fingerprint(limits: EvidenceLimits = EvidenceLimits()) -> bytes:
-    """Fingerprint semantic parse versions, extraction rules, parser packages, and limits."""
-    _validate_limits(limits)
+@lru_cache(maxsize=32)
+def _parse_fingerprint_cached(
+    adapter_version: int,
+    parse_contract_version: int,
+    extractor_rules_version: int,
+    limits_tuple: tuple[int, int, int],
+    parser_versions: tuple[tuple[str, str], ...],
+    by_extension_entries: tuple[tuple[str, int], ...],
+    transparent: tuple[str, ...],
+    name_fields: tuple[str, ...],
+    identifier_nodes: tuple[str, ...],
+    excluded_filenames: tuple[str, ...],
+    excluded_suffixes: tuple[str, ...],
+    depth_pair: tuple[int, int],
+) -> bytes:
+    del by_extension_entries
     registry = tuple(
         (extension, spec.name, spec.extensions,
          tuple(sorted((node_type, kind.value) for node_type, kind in spec.kinds.items())),
@@ -118,17 +143,39 @@ def parse_fingerprint(limits: EvidenceLimits = EvidenceLimits()) -> bytes:
         for extension, spec in sorted(languages.BY_EXTENSION.items())
     )
     fields = (
+        adapter_version,
+        parse_contract_version,
+        extractor_rules_version,
+        limits_tuple,
+        registry,
+        transparent,
+        name_fields,
+        identifier_nodes,
+        excluded_filenames,
+        excluded_suffixes,
+        depth_pair,
+        parser_versions,
+    )
+    return blake2b(canonical_encode("parse-policy", fields), digest_size=32).digest()
+
+
+def parse_fingerprint(limits: EvidenceLimits = EvidenceLimits()) -> bytes:
+    """Fingerprint semantic parse versions, extraction rules, parser packages, and limits."""
+    _validate_limits(limits)
+    return _parse_fingerprint_cached(
         ADAPTER_VERSION,
         PARSE_CONTRACT_VERSION,
         EXTRACTOR_RULES_VERSION,
         (limits.max_blob_bytes, limits.max_definitions, limits.max_representation_bytes),
-        registry, tuple(sorted(extractor._TRANSPARENT)), extractor._NAME_FIELDS,
-        tuple(sorted(extractor._IDENTIFIER_NODES)),
-        tuple(sorted(languages.EXCLUDED_FILENAMES)), languages.EXCLUDED_SUFFIXES,
-        (extractor._JSON_MAX_PAIR_DEPTH, extractor._YAML_MAX_PAIR_DEPTH),
         _parser_versions(),
+        tuple((ext, id(spec)) for ext, spec in sorted(languages.BY_EXTENSION.items())),
+        tuple(sorted(extractor._TRANSPARENT)),
+        tuple(extractor._NAME_FIELDS),
+        tuple(sorted(extractor._IDENTIFIER_NODES)),
+        tuple(sorted(languages.EXCLUDED_FILENAMES)),
+        tuple(languages.EXCLUDED_SUFFIXES),
+        (extractor._JSON_MAX_PAIR_DEPTH, extractor._YAML_MAX_PAIR_DEPTH),
     )
-    return blake2b(canonical_encode("parse-policy", fields), digest_size=32).digest()
 
 
 def _is_excluded_path(path: bytes) -> bool:

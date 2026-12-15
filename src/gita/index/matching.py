@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from functools import lru_cache
 from hashlib import blake2b
 
 from ..entities import languages
@@ -151,8 +152,18 @@ SHINGLE_WIDTH = 3
 SIMILARITY_THRESHOLD = (3, 5)
 
 
-def match_manifest(max_candidates: int, max_pairs: int) -> tuple:
-	"""Describe the active matching policy using explicit semantic versions and rules."""
+@lru_cache(maxsize=32)
+def _match_manifest_cached(
+	max_candidates: int,
+	max_pairs: int,
+	policy_version: str,
+	rules_version: int,
+	min_body_tokens: int,
+	shingle_width: int,
+	similarity_threshold: tuple[int, int],
+	by_extension_entries: tuple[tuple[str, int], ...],
+) -> tuple:
+	del by_extension_entries
 	return tuple(sorted({
 		"candidate_limits": (max_candidates, max_pairs),
 		"containers": "exact-complete-subtree; own-only-refused; role-by-children",
@@ -164,22 +175,43 @@ def match_manifest(max_candidates: int, max_pairs: int) -> tuple:
 			kind.value for spec in languages.BY_EXTENSION.values() for kind in spec.kinds.values()
 		})),
 		"merge_side_parents": "direct-side-parent-blob-and-exact-attribution",
-		"min_body_tokens": MIN_BODY_TOKENS,
+		"min_body_tokens": min_body_tokens,
 		"module_guard": "same-path-or-unique-full-blob-delete-add-same-mode-type",
-		"policy": MATCH_POLICY_VERSION,
+		"policy": policy_version,
 		"population": "complete-compatible-language; unsupported-excluded",
-		"rules_version": MATCH_RULES_VERSION,
+		"rules_version": rules_version,
 		"siblings": "same-locator-established-parent; globally-unique-own-or-subtree; copy-swap-guard; no-ordinal",
-		"shingle_width": SHINGLE_WIDTH,
-		"similarity_threshold": SIMILARITY_THRESHOLD,
+		"shingle_width": shingle_width,
+		"similarity_threshold": similarity_threshold,
 		"statuses": ("accepted", "ambiguous", "candidate", "rejected"),
 		"tiers": ("unchanged_file", "structural_locator", "exact_blob",
 			  "exact_subtree", "exact_own", "exact_body", "similarity"),
 	}.items()))
 
 
+def match_manifest(max_candidates: int, max_pairs: int) -> tuple:
+	"""Describe the active matching policy using explicit semantic versions and rules."""
+	return _match_manifest_cached(
+		max_candidates,
+		max_pairs,
+		MATCH_POLICY_VERSION,
+		MATCH_RULES_VERSION,
+		MIN_BODY_TOKENS,
+		SHINGLE_WIDTH,
+		SIMILARITY_THRESHOLD,
+		tuple((ext, id(spec)) for ext, spec in sorted(languages.BY_EXTENSION.items())),
+	)
+
+
+@lru_cache(maxsize=32)
 def match_fingerprint(manifest: tuple) -> bytes:
 	return blake2b(canonical_encode("match-policy", manifest), digest_size=32).digest()
+
+
+def clear_policy_cache() -> None:
+	"""Clear in-process matching policy caches."""
+	_match_manifest_cached.cache_clear()
+	match_fingerprint.cache_clear()
 
 
 def representation_payload(tokens: tuple[str, ...] | None) -> bytes | None:
