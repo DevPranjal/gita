@@ -43,6 +43,13 @@ python -m evals.paper_ir.leakage_audit \
   --bench-dir "$GITA_AACR_BENCH_DIR" \
   --out-dir research/artifacts/sprint1_leakage \
   --prefix table4_leakage_142
+
+# Sprint 1 Step 4 (#23): Systems scaling benchmark + Figure 5
+python -m evals.systems_bench \
+  --bench-dir "$GITA_AACR_BENCH_DIR" \
+  --out-dir research/artifacts/sprint1_scaling \
+  --prefix fig5_systems_scaling \
+  --sample-repos 12
 ```
 
 ## Artifact Format Conventions
