@@ -12,7 +12,7 @@ across 9 programming languages).
 
 | Path | Contents | Linked Issues |
 | --- | --- | --- |
-| `research/artifacts/sprint1_ir/` | Offline Information Retrieval evaluation harness results (`ir_baseline_142_*`), 7-baseline leaderboard (Table 1), Recall-vs-Budget & Evidence Density figures (Fig 1) | `DevPranjal/gita#17`, `DevPranjal/gita#16` |
+| `research/artifacts/sprint1_ir/` | Offline Information Retrieval evaluation harness results (`ir_baseline_142_*`), full 8-arm offline IR leaderboard (`table1_all8_142_*`, Table 1), Recall-vs-Budget & Evidence Density figures (Fig 1) | `DevPranjal/gita#17`, `DevPranjal/gita#16` |
 | `research/artifacts/sprint1_leakage/` | Automated temporal-leakage verification audit + Leaky (`> t`) & Permuted-History negative controls (Table 4) | `DevPranjal/gita#24` |
 | `research/artifacts/sprint1_scaling/` | Cold index build, incremental update, p50/p95/p99 query latency, RAM/SQLite footprint, and query payback amortization (Fig 5) | `DevPranjal/gita#23` |
 | `research/specs/` | Formal definitions of the evolutionary repository graph $G_t$ and budgeted retrieval operator $R(G_t, q, B)$ aligned directly to Schema v4 and `evals/paper_ir/` | `DevPranjal/gita#13`, `DevPranjal/gita#14` |
@@ -29,6 +29,13 @@ python -m evals.paper_ir.runner \
   --retrievers git_raw gita \
   --out-dir research/artifacts/sprint1_ir \
   --prefix ir_baseline_142
+
+# Sprint 1 Step 2 (#16): Full 8-arm offline IR baseline suite (Table 1)
+python -m evals.paper_ir.runner \
+  --bench-dir "$GITA_AACR_BENCH_DIR" \
+  --retrievers git_raw bm25 dense ast_static dep_graph history_file hybrid gita \
+  --out-dir research/artifacts/sprint1_ir \
+  --prefix table1_all8_142
 ```
 
 ## Artifact Format Conventions

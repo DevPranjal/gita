@@ -200,3 +200,163 @@ def test_register_retriever_is_pluggable() -> None:
         assert RETRIEVER_REGISTRY["_dummy_test_retriever"] is _Dummy
     finally:
         RETRIEVER_REGISTRY.pop("_dummy_test_retriever", None)
+
+
+def test_all_eight_offline_ir_arms_are_registered() -> None:
+    import evals.paper_ir.baselines  # noqa: F401
+
+    expected = {"git_raw", "bm25", "dense", "ast_static", "dep_graph", "history_file", "hybrid", "gita"}
+    assert expected.issubset(set(RETRIEVER_REGISTRY.keys()))
+
+
+def test_code_and_path_tokenizers_split_camel_and_snake_case() -> None:
+    from evals.paper_ir.baselines import code_tokenize, path_tokenize
+
+    toks = code_tokenize("AuthTokenVerifier::verify_jwtPayload(user_id)")
+    assert "auth" in toks
+    assert "token" in toks
+    assert "verifier" in toks
+    assert "verify" in toks
+    assert "jwt" in toks
+    assert "payload" in toks
+
+    ptoks = path_tokenize("src/auth/verifyToken.py")
+    assert "auth" in ptoks
+    assert "verify" in ptoks
+    assert "token" in ptoks
+
+
+def test_score_bm25_and_dense_lsa_rank_matching_doc_first() -> None:
+    from evals.paper_ir.baselines import score_bm25, score_dense_lsa
+
+    docs = [
+        ["common", "service", "invoice", "tax", "ledger", "currency", "rounding"],
+        ["common", "service", "oauth", "jwt", "token", "signature", "expiry", "refresh"],
+        ["common", "service", "socket", "tcp", "timeout", "retry", "backoff"],
+        ["common", "service", "jwt", "token", "auth", "middleware"],
+    ]
+    query = ["jwt", "token", "signature", "refresh"]
+
+    bm25_scores = score_bm25(query, docs)
+    assert bm25_scores[1] > bm25_scores[0]
+    assert bm25_scores[1] > bm25_scores[2]
+
+    dense_scores = score_dense_lsa(query, docs, n_components=2)
+    assert dense_scores[1] > dense_scores[0]
+    assert dense_scores[1] > dense_scores[2]
+
+
+def test_rrf_fuse_combines_ranks_deterministically() -> None:
+    from evals.paper_ir.baselines import rrf_fuse
+
+    a = RetrievedItem(file_path="a.py", start_line=1, end_line=10, score=3.0, tokens=50)
+    b = RetrievedItem(file_path="b.py", start_line=1, end_line=10, score=2.0, tokens=50)
+    c = RetrievedItem(file_path="c.py", start_line=1, end_line=10, score=1.0, tokens=50)
+    fused = rrf_fuse([[a, b, c], [b, c, a]], k=60, key_mode="span")
+    # b is rank 2 + rank 1, a is rank 1 + rank 3 -> b wins
+    assert fused[0].file_path == "b.py"
+    assert fused[0].score > fused[1].score
+
+
+def test_file_history_retriever_strictly_enforces_base_sha_cutoff(tmp_path: Path) -> None:
+    import subprocess
+
+    from evals.paper_ir.baselines import FileHistoryRetriever
+
+    def _git(*args: str) -> str:
+        res = subprocess.run(
+            ["git", *args],
+            cwd=tmp_path,
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        return res.stdout.strip()
+
+    _git("init")
+    _git("config", "user.email", "test@example.com")
+    _git("config", "user.name", "Test")
+
+    # Commit 1 & 2 (before cutoff): seed.py co-changes with historical_partner.py
+    (tmp_path / "seed.py").write_text("def seed():\n    return 1\n", encoding="utf-8")
+    (tmp_path / "historical_partner.py").write_text("def partner():\n    return 1\n", encoding="utf-8")
+    (tmp_path / "future_only.py").write_text("def future():\n    return 0\n", encoding="utf-8")
+    _git("add", ".")
+    _git("commit", "-m", "initial commit")
+
+    (tmp_path / "seed.py").write_text("def seed():\n    return 2\n", encoding="utf-8")
+    (tmp_path / "historical_partner.py").write_text("def partner():\n    return 2\n", encoding="utf-8")
+    _git("add", "seed.py", "historical_partner.py")
+    _git("commit", "-m", "co-change seed and partner before cutoff")
+    base_sha = _git("rev-parse", "HEAD")
+
+    # Commit 3 (STRICTLY AFTER cutoff): seed.py co-changes with future_only.py
+    (tmp_path / "seed.py").write_text("def seed():\n    return 3\n", encoding="utf-8")
+    (tmp_path / "future_only.py").write_text("def future():\n    return 99\n", encoding="utf-8")
+    _git("add", "seed.py", "future_only.py")
+    _git("commit", "-m", "future co-change that must never leak")
+    head_sha = _git("rev-parse", "HEAD")
+
+    q = QueryInstance(
+        query_id="lofo_impact::tiny::seed.py",
+        task="lofo_impact",
+        pr_task_id="tiny",
+        owner="o",
+        repo="r",
+        language="Python",
+        base_sha=base_sha,
+        head_sha=head_sha,
+        eval_sha=base_sha,
+        change_line_count=10,
+        max_context_level="Repo Level",
+        seed_files=["seed.py"],
+        targets=[GroundTruthTarget("t1", "historical_partner.py")],
+    )
+    out = FileHistoryRetriever().retrieve(q, tmp_path, max_budget=4000)
+    ranked_files = [item.file_path for item in out.items]
+    assert "historical_partner.py" in ranked_files
+    # future_only.py only co-changed with seed.py after base_sha (except initial commit
+    # where all 3 files were added), so historical_partner.py MUST outrank future_only.py
+    # and future_only.py must not gain any post-cutoff co-change boost.
+    if "future_only.py" in ranked_files:
+        assert ranked_files.index("historical_partner.py") < ranked_files.index("future_only.py")
+
+
+def test_runner_score_cache_round_trip(tmp_path: Path) -> None:
+    from evals.paper_ir.runner import _load_cached_scores, _save_cached_scores
+
+    q = QueryInstance(
+        query_id="defect_triage::cache_demo",
+        task="defect_triage",
+        pr_task_id="cache_demo",
+        owner="o",
+        repo="r",
+        language="Python",
+        base_sha="a" * 40,
+        head_sha="b" * 40,
+        eval_sha="b" * 40,
+        change_line_count=42,
+        max_context_level="Repo Level",
+        seed_files=["a.py"],
+        targets=[GroundTruthTarget("t1", "a.py", "foo", "e1", 1, 10)],
+    )
+    out = RetrievalOutput(
+        retriever="bm25",
+        query_id=q.query_id,
+        task=q.task,
+        items=[RetrievedItem(file_path="a.py", entity_name="foo", eid="e1", start_line=1, end_line=10, score=1.0, tokens=100)],
+        latency_ms=5.0,
+        total_tokens=100,
+    )
+    sc = score_query(q, out, ks=(1, 5), budgets=(1000, 2000))
+    cache_file = tmp_path / "defect_triage" / "bm25.jsonl"
+    _save_cached_scores(cache_file, [sc])
+
+    loaded = _load_cached_scores(cache_file, [q.query_id], ks=(1, 5), budgets=(1000, 2000))
+    assert loaded is not None
+    assert len(loaded) == 1
+    assert loaded[0].mrr == pytest.approx(sc.mrr)
+    assert loaded[0].recall_at_budget[1000] == pytest.approx(sc.recall_at_budget[1000])
+    # Missing requested budget must trigger cache miss
+    assert _load_cached_scores(cache_file, [q.query_id], ks=(1, 5), budgets=(1000, 4000)) is None
+
