@@ -77,10 +77,12 @@ def plot_recall_vs_budget(
         all_retrievers.insert(0, "gita")
 
     x = np.asarray(list(budgets), dtype=float)
+    shade_only_gita = len(all_retrievers) > 4
     for col_idx, task in enumerate(tasks):
         ax = axes[0, col_idx]
         _style_ax(ax)
         ret_map = summary["tasks"][task].get("retrievers", {})
+        plotted_max = 0.0
         for r_idx, r_name in enumerate(all_retrievers):
             if r_name not in ret_map:
                 continue
@@ -91,18 +93,35 @@ def plot_recall_vs_budget(
             hi = [float(rb.get(str(b), {}).get("ci_high", y)) for b, y in zip(budgets, ys)]
             color = _PALETTE[r_idx % len(_PALETTE)]
             marker = _MARKERS[r_idx % len(_MARKERS)]
-            lw = 2.4 if r_name == "gita" else 1.7
-            ax.plot(x, ys, label=r_name, color=color, marker=marker, linewidth=lw, markersize=6)
-            ax.fill_between(x, lo, hi, color=color, alpha=0.12)
+            is_gita = r_name == "gita"
+            lw = 2.5 if is_gita else 1.75
+            z = 10 if is_gita else 5
+            ax.plot(
+                x,
+                ys,
+                label=r_name,
+                color=color,
+                marker=marker,
+                linewidth=lw,
+                markersize=6 if is_gita else 5.5,
+                alpha=1.0 if is_gita else 0.9,
+                zorder=z,
+            )
+            plotted_max = max(plotted_max, max(ys, default=0.0))
+            if (not shade_only_gita) or is_gita:
+                ax.fill_between(x, lo, hi, color=color, alpha=0.16 if is_gita else 0.12, zorder=3)
+                plotted_max = max(plotted_max, max(hi, default=0.0))
 
         n_q = next(iter(ret_map.values()))["overall"].get("n_queries", 0) if ret_map else 0
         ax.set_title(f"{task_titles.get(task, task)}\n(n={n_q} queries)", fontsize=10.5, fontweight="bold")
         ax.set_xlabel("Token Budget (cl100k_base tokens)", fontsize=9.5)
         if col_idx == 0:
-            ax.set_ylabel("Recall@Budget (mean ± 95% CI)", fontsize=9.5)
+            ylabel = "Recall@Budget (mean; shaded = gita 95% CI)" if shade_only_gita else "Recall@Budget (mean ± 95% CI)"
+            ax.set_ylabel(ylabel, fontsize=9.5)
         ax.set_xticks(x)
         ax.set_xticklabels([f"{int(b // 1000)}k" if b >= 1000 else str(b) for b in budgets])
-        ax.set_ylim(-0.02, 1.05)
+        ylim_top = 1.05 if plotted_max > 0.55 else min(1.05, max(0.20, plotted_max * 1.25))
+        ax.set_ylim(-0.02 * ylim_top, ylim_top)
 
     handles, labels = axes[0, 0].get_legend_handles_labels()
     if handles:
@@ -115,7 +134,8 @@ def plot_recall_vs_budget(
             fontsize=9.5,
             bbox_to_anchor=(0.5, -0.02),
         )
-    fig.tight_layout(rect=(0, 0.08, 1, 1))
+    bottom_pad = 0.14 if len(labels) > 4 else 0.08
+    fig.tight_layout(rect=(0, bottom_pad, 1, 1))
 
     out_dir.mkdir(parents=True, exist_ok=True)
     written: list[Path] = []
@@ -148,15 +168,17 @@ def plot_evidence_density_and_mrr(
         all_retrievers.remove("gita")
         all_retrievers.insert(0, "gita")
 
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(10.5, 4.0), dpi=200)
+    many = len(all_retrievers) > 4
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(13.2 if many else 10.5, 4.5 if many else 4.0), dpi=200)
     x = np.arange(len(tasks))
-    width = 0.72 / max(1, len(all_retrievers))
+    width = 0.80 / max(1, len(all_retrievers))
 
     for ax, metric_key, title, ylabel in [
         (ax1, "mrr", "Mean Reciprocal Rank (MRR)", "MRR"),
         (ax2, f"density_{budget}", f"Evidence Density @ {budget // 1000}k Tokens", "Relevant Tokens / Emitted Tokens"),
     ]:
         _style_ax(ax)
+        max_v = 0.0
         for r_idx, r_name in enumerate(all_retrievers):
             vals = []
             for t in tasks:
@@ -165,28 +187,31 @@ def plot_evidence_density_and_mrr(
                     vals.append(float(agg.get("mrr", {}).get("mean", 0.0)))
                 else:
                     vals.append(float(agg.get("evidence_density_at_budget", {}).get(str(budget), {}).get("mean", 0.0)))
+            if vals:
+                max_v = max(max_v, max(vals))
             offset = (r_idx - (len(all_retrievers) - 1) / 2.0) * width
             bars = ax.bar(
                 x + offset,
                 vals,
-                width=width * 0.92,
+                width=width * 0.90,
                 label=r_name,
                 color=_PALETTE[r_idx % len(_PALETTE)],
             )
             for bar, v in zip(bars, vals):
                 ax.text(
                     bar.get_x() + bar.get_width() / 2.0,
-                    v + 0.015,
+                    v + max(0.012, max_v * 0.02),
                     f"{v:.2f}",
                     ha="center",
                     va="bottom",
-                    fontsize=8,
+                    fontsize=6.8 if many else 8,
+                    rotation=90 if many else 0,
                 )
         ax.set_title(title, fontsize=10.5, fontweight="bold")
         ax.set_ylabel(ylabel, fontsize=9.5)
         ax.set_xticks(x)
         ax.set_xticklabels([t.replace("_", "\n") for t in tasks], fontsize=9)
-        ax.set_ylim(0, 1.12)
+        ax.set_ylim(0, min(1.18, max(0.35, max_v * (1.32 if many else 1.20))))
 
     handles, labels = ax1.get_legend_handles_labels()
     if handles:

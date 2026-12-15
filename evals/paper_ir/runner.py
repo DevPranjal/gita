@@ -16,14 +16,128 @@ import json
 import sys
 import time
 from collections import defaultdict
+from dataclasses import asdict
 from pathlib import Path
 from typing import Any, Sequence
 
+from . import baselines as _baselines  # noqa: F401  (registers all Sprint 1 IR baselines)
 from .ground_truth import DEFAULT_MANIFEST_PATH, build_benchmark_queries, default_bench_dir
 from .metrics import QueryScore, aggregate_scores, paired_bootstrap_delta, score_query, stratify_scores
 from .plots import plot_evidence_density_and_mrr, plot_recall_vs_budget
 from .retriever import RETRIEVER_REGISTRY, get_retriever
 from .types import DEFAULT_BUDGETS, DEFAULT_KS, QueryInstance, TaskName
+
+
+def _score_to_dict(s: QueryScore) -> dict[str, Any]:
+    raw = asdict(s)
+    for key in (
+        "recall_at_k",
+        "ndcg_at_k",
+        "recall_at_budget",
+        "precision_at_budget",
+        "evidence_density_at_budget",
+        "tokens_used_at_budget",
+        "file_recall_at_k",
+        "file_recall_at_budget",
+    ):
+        raw[key] = {str(k): v for k, v in raw[key].items()}
+    return raw
+
+
+def _score_from_dict(d: dict[str, Any]) -> QueryScore:
+    return QueryScore(
+        query_id=str(d["query_id"]),
+        pr_task_id=str(d["pr_task_id"]),
+        task=str(d["task"]),
+        retriever=str(d["retriever"]),
+        language=str(d["language"]),
+        max_context_level=str(d["max_context_level"]),
+        size_bucket=str(d["size_bucket"]),
+        num_targets=int(d["num_targets"]),
+        num_retrieved=int(d["num_retrieved"]),
+        latency_ms=float(d["latency_ms"]),
+        mrr=float(d["mrr"]),
+        recall_at_k={int(k): float(v) for k, v in d["recall_at_k"].items()},
+        ndcg_at_k={int(k): float(v) for k, v in d["ndcg_at_k"].items()},
+        recall_at_budget={int(b): float(v) for b, v in d["recall_at_budget"].items()},
+        precision_at_budget={int(b): float(v) for b, v in d["precision_at_budget"].items()},
+        evidence_density_at_budget={int(b): float(v) for b, v in d["evidence_density_at_budget"].items()},
+        tokens_used_at_budget={int(b): int(v) for b, v in d["tokens_used_at_budget"].items()},
+        file_mrr=float(d["file_mrr"]),
+        file_recall_at_k={int(k): float(v) for k, v in d["file_recall_at_k"].items()},
+        file_recall_at_budget={int(b): float(v) for b, v in d["file_recall_at_budget"].items()},
+    )
+
+
+def _load_cached_scores(
+    cache_path: Path,
+    expected_qids: list[str],
+    ks: Sequence[int],
+    budgets: Sequence[int],
+) -> list[QueryScore] | None:
+    if not cache_path.exists():
+        return None
+    by_qid: dict[str, QueryScore] = {}
+    try:
+        for line in cache_path.read_text(encoding="utf-8").splitlines():
+            if not line.strip():
+                continue
+            sc = _score_from_dict(json.loads(line))
+            by_qid[sc.query_id] = sc
+    except Exception:
+        return None
+    if len(by_qid) < len(expected_qids):
+        return None
+    ordered: list[QueryScore] = []
+    req_ks = set(ks)
+    req_bs = set(budgets)
+    for qid in expected_qids:
+        sc = by_qid.get(qid)
+        if sc is None:
+            return None
+        if not req_ks.issubset(sc.recall_at_k.keys()) or not req_bs.issubset(sc.recall_at_budget.keys()):
+            return None
+        ordered.append(sc)
+    return ordered
+
+
+def _save_cached_scores(cache_path: Path, scores: Sequence[QueryScore]) -> None:
+    cache_path.parent.mkdir(parents=True, exist_ok=True)
+    with cache_path.open("w", encoding="utf-8") as fh:
+        for s in scores:
+            fh.write(json.dumps(_score_to_dict(s)) + "\n")
+
+
+def _compute_paired_deltas(
+    cand_scores: Sequence[QueryScore],
+    ref_scores: Sequence[QueryScore],
+    budgets: Sequence[int],
+    n_resamples: int,
+) -> dict[str, Any]:
+    deltas: dict[str, Any] = {
+        "mrr": paired_bootstrap_delta(
+            [s.mrr for s in cand_scores],
+            [s.mrr for s in ref_scores],
+            n_resamples=n_resamples,
+        ),
+        "recall_at_5": paired_bootstrap_delta(
+            [s.recall_at_k.get(5, 0.0) for s in cand_scores],
+            [s.recall_at_k.get(5, 0.0) for s in ref_scores],
+            n_resamples=n_resamples,
+        ),
+    }
+    for b in budgets:
+        deltas[f"recall_at_budget_{b}"] = paired_bootstrap_delta(
+            [s.recall_at_budget.get(b, 0.0) for s in cand_scores],
+            [s.recall_at_budget.get(b, 0.0) for s in ref_scores],
+            n_resamples=n_resamples,
+        )
+        deltas[f"evidence_density_{b}"] = paired_bootstrap_delta(
+            [s.evidence_density_at_budget.get(b, 0.0) for s in cand_scores],
+            [s.evidence_density_at_budget.get(b, 0.0) for s in ref_scores],
+            n_resamples=n_resamples,
+        )
+    return deltas
 
 
 def evaluate_queries(
@@ -34,6 +148,7 @@ def evaluate_queries(
     ks: Sequence[int] = DEFAULT_KS,
     budgets: Sequence[int] = DEFAULT_BUDGETS,
     n_resamples: int = 1000,
+    cache_dir: Path | None = None,
     verbose: bool = True,
 ) -> dict[str, Any]:
     """Run all selected retrievers across ``queries`` and return structured results."""
@@ -63,24 +178,48 @@ def evaluate_queries(
             "n_prs": len({q.pr_task_id for q in task_queries}),
             "retrievers": {},
             "paired_deltas_vs_git_raw": {},
+            "paired_deltas_gita_vs_baseline": {},
         }
         per_ret_scores: dict[str, list[QueryScore]] = {}
+        expected_qids = [q.query_id for q in task_queries]
+        uncached_retrievers = []
 
         for ret in retrievers:
+            cache_path = (cache_dir / task_name / f"{ret.name}.jsonl") if cache_dir else None
+            cached = (
+                _load_cached_scores(cache_path, expected_qids, ks, budgets)
+                if cache_path is not None
+                else None
+            )
+            if cached is not None:
+                per_ret_scores[ret.name] = cached
+                if verbose:
+                    print(f"  [{task_name} | {ret.name}] loaded {len(cached)} cached scores from {cache_path}", flush=True)
+            else:
+                per_ret_scores[ret.name] = []
+                uncached_retrievers.append((ret, cache_path))
+
+        # Run uncached retrievers query-by-query so per-PR snapshot caches stay hot!
+        if uncached_retrievers:
             t0 = time.perf_counter()
-            scores: list[QueryScore] = []
             for idx, q in enumerate(task_queries, start=1):
                 rdir = repos_root / q.pr_task_id
-                out = ret.retrieve(q, rdir, max_budget=max_budget)
-                scores.append(score_query(q, out, ks=ks, budgets=budgets))
-                if verbose and (idx % 25 == 0 or idx == len(task_queries)):
+                for ret, _ in uncached_retrievers:
+                    out = ret.retrieve(q, rdir, max_budget=max_budget)
+                    per_ret_scores[ret.name].append(score_query(q, out, ks=ks, budgets=budgets))
+                if verbose and (idx % 20 == 0 or idx == len(task_queries)):
+                    names = ",".join(r.name for r, _ in uncached_retrievers)
                     print(
-                        f"  [{task_name} | {ret.name}] {idx}/{len(task_queries)} "
+                        f"  [{task_name} | {names}] {idx}/{len(task_queries)} "
                         f"({time.perf_counter() - t0:.1f}s)",
                         flush=True,
                     )
+            for ret, cache_path in uncached_retrievers:
+                if cache_path is not None:
+                    _save_cached_scores(cache_path, per_ret_scores[ret.name])
 
-            per_ret_scores[ret.name] = scores
+        for ret in retrievers:
+            scores = per_ret_scores[ret.name]
             overall = aggregate_scores(scores, ks=ks, budgets=budgets, n_resamples=n_resamples)
             strata = stratify_scores(scores, ks=ks, budgets=budgets, n_resamples=min(500, n_resamples))
             task_block["retrievers"][ret.name] = {
@@ -95,30 +234,19 @@ def evaluate_queries(
             for r_name, r_scores in per_ret_scores.items():
                 if r_name == "git_raw":
                     continue
-                deltas: dict[str, Any] = {
-                    "mrr": paired_bootstrap_delta(
-                        [s.mrr for s in r_scores],
-                        [s.mrr for s in base_scores],
-                        n_resamples=n_resamples,
-                    ),
-                    "recall_at_5": paired_bootstrap_delta(
-                        [s.recall_at_k.get(5, 0.0) for s in r_scores],
-                        [s.recall_at_k.get(5, 0.0) for s in base_scores],
-                        n_resamples=n_resamples,
-                    ),
-                }
-                for b in budgets:
-                    deltas[f"recall_at_budget_{b}"] = paired_bootstrap_delta(
-                        [s.recall_at_budget.get(b, 0.0) for s in r_scores],
-                        [s.recall_at_budget.get(b, 0.0) for s in base_scores],
-                        n_resamples=n_resamples,
-                    )
-                    deltas[f"evidence_density_{b}"] = paired_bootstrap_delta(
-                        [s.evidence_density_at_budget.get(b, 0.0) for s in r_scores],
-                        [s.evidence_density_at_budget.get(b, 0.0) for s in base_scores],
-                        n_resamples=n_resamples,
-                    )
-                task_block["paired_deltas_vs_git_raw"][r_name] = deltas
+                task_block["paired_deltas_vs_git_raw"][r_name] = _compute_paired_deltas(
+                    r_scores, base_scores, budgets, n_resamples
+                )
+
+        # Paired bootstrap significance tests of gita against EVERY baseline.
+        if "gita" in per_ret_scores:
+            gita_scores = per_ret_scores["gita"]
+            for r_name, r_scores in per_ret_scores.items():
+                if r_name == "gita":
+                    continue
+                task_block["paired_deltas_gita_vs_baseline"][r_name] = _compute_paired_deltas(
+                    gita_scores, r_scores, budgets, n_resamples
+                )
 
         summary["tasks"][task_name] = task_block
 
@@ -247,6 +375,22 @@ def write_artifacts(
                 )
             md_lines.append("")
 
+        gita_deltas = tdata.get("paired_deltas_gita_vs_baseline") or {}
+        if gita_deltas:
+            md_lines.append("### Paired Bootstrap Deltas: `gita` minus Baseline")
+            md_lines.append("")
+            md_lines.append("| Baseline | Δ MRR (95% CI, p) | Δ R@2k (95% CI, p) | Δ R@4k (95% CI, p) | Δ Density@4k (95% CI, p) |")
+            md_lines.append("| --- | --- | --- | --- | --- |")
+            for r_name, d in gita_deltas.items():
+                def _fmt_g(entry: dict[str, float]) -> str:
+                    return f"{entry['delta']:+.3f} [{entry['ci_low']:+.3f}, {entry['ci_high']:+.3f}] (p={entry['p_value']:.4f})"
+                md_lines.append(
+                    f"| `{r_name}` | {_fmt_g(d['mrr'])} | {_fmt_g(d.get('recall_at_budget_2000', {'delta':0,'ci_low':0,'ci_high':0,'p_value':1}))} "
+                    f"| {_fmt_g(d.get('recall_at_budget_4000', {'delta':0,'ci_low':0,'ci_high':0,'p_value':1}))} "
+                    f"| {_fmt_g(d.get('evidence_density_4000', {'delta':0,'ci_low':0,'ci_high':0,'p_value':1}))} |"
+                )
+            md_lines.append("")
+
     md_path = out_dir / f"{prefix}_report.md"
     md_path.write_text("\n".join(md_lines) + "\n", encoding="utf-8")
     written["report_md"] = md_path
@@ -281,6 +425,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--max-lofo-folds", type=int, default=5, help="Max Leave-One-File-Out folds per multi-file PR.")
     parser.add_argument("--out-dir", type=Path, default=Path("research/artifacts/sprint1_ir"))
     parser.add_argument("--prefix", type=str, default="ir_eval")
+    parser.add_argument("--cache-dir", type=Path, default=None, help="Optional directory to cache per-(task, retriever) QueryScore JSONL.")
     parser.add_argument("--no-plots", action="store_true")
     parser.add_argument("--quiet", action="store_true")
     args = parser.parse_args(argv)
@@ -304,6 +449,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         bench_dir=args.bench_dir,
         retriever_names=args.retrievers,
         budgets=args.budgets,
+        cache_dir=args.cache_dir,
         verbose=not args.quiet,
     )
     written = write_artifacts(
