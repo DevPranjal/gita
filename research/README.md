@@ -36,6 +36,13 @@ python -m evals.paper_ir.runner \
   --retrievers git_raw bm25 dense ast_static dep_graph history_file hybrid gita \
   --out-dir research/artifacts/sprint1_ir \
   --prefix table1_all8_142
+
+# Sprint 1 Step 3 (#24): 9-case Git topology temporal-leakage tests + 142-PR Table 4 audit
+python -m pytest tests/test_temporal_leakage.py -v
+python -m evals.paper_ir.leakage_audit \
+  --bench-dir "$GITA_AACR_BENCH_DIR" \
+  --out-dir research/artifacts/sprint1_leakage \
+  --prefix table4_leakage_142
 ```
 
 ## Artifact Format Conventions

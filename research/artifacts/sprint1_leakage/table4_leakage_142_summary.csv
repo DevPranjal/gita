@@ -1,0 +1,7 @@
+task,arm,n_queries,mrr,mrr_ci_low,mrr_ci_high,recall_at_5,recall_at_10,recall_at_4000,density_at_4000
+lofo_impact,gita_permuted,471,0.0059,0.002,0.0115,0.0064,0.017,0.0361,0.0017
+lofo_impact,gita_strict,471,0.0748,0.0549,0.0956,0.1062,0.1316,0.1338,0.0287
+lofo_impact,gita_leaky,471,0.4303,0.389,0.4755,0.4756,0.4883,0.4883,0.2248
+supporting_context,gita_permuted,49,0.0,0.0,0.0,0.0,0.0,0.0,0.0
+supporting_context,gita_strict,49,0.0047,0.0,0.0128,0.0,0.0102,0.0306,0.0035
+supporting_context,gita_leaky,49,0.0115,0.0,0.0285,0.0204,0.0306,0.051,0.0041
