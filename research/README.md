@@ -15,7 +15,7 @@ across 9 programming languages).
 | `research/artifacts/sprint1_ir/` | Offline Information Retrieval evaluation harness results (`ir_baseline_142_*`), full 8-arm offline IR leaderboard (`table1_all8_142_*`, Table 1), Recall-vs-Budget & Evidence Density figures (Fig 1) | `DevPranjal/gita#17`, `DevPranjal/gita#16` |
 | `research/artifacts/sprint1_leakage/` | Automated temporal-leakage verification audit + Leaky (`> t`) & Permuted-History negative controls (Table 4) | `DevPranjal/gita#24` |
 | `research/artifacts/sprint1_scaling/` | Cold index build, incremental update, p50/p95/p99 query latency, RAM/SQLite footprint, and query payback amortization (Fig 5) | `DevPranjal/gita#23` |
-| `research/specs/` | Formal definitions of the evolutionary repository graph $G_t$ and budgeted retrieval operator $R(G_t, q, B)$ aligned directly to Schema v4 and `evals/paper_ir/` | `DevPranjal/gita#13`, `DevPranjal/gita#14` |
+| `research/specs/` | Formal paradigm definition ([evolutionary_retrieval.md](./specs/evolutionary_retrieval.md)) and mathematical formulation of $G_t$ and $R(G_t, q, B)$ ([evolutionary_graph_gt.md](./specs/evolutionary_graph_gt.md)) aligned directly to Schema v4 and Sprint 1 empirical tables | `DevPranjal/gita#13`, `DevPranjal/gita#14` |
 
 ## Reproducibility Commands
 
