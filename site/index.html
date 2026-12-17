@@ -1,0 +1,462 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Gita — Repository Evolution as Persistent Retrieval Memory</title>
+  <meta name="description" content="Zero-LLM AST entity lineage and co-change memory for coding agents. Accepted at FrontierIR Workshop @ AAAI." />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500;600&family=Newsreader:opsz,wght@6..72,400;6..72,500;6..72,600&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+
+  <header class="topbar">
+    <div class="topbar-inner">
+      <a class="brand" href="#">gita <span class="brand-meta">FrontierIR @ AAAI</span></a>
+      <nav class="nav" aria-label="Primary">
+        <a class="hide-sm" href="#how">Architecture</a>
+        <a href="#results">Results</a>
+        <a href="#quickstart">Install</a>
+        <a class="nav-gh" href="https://github.com/DevPranjal/gita" target="_blank" rel="noopener">
+          <svg viewBox="0 0 16 16" fill="currentColor" width="14" height="14" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/></svg>
+          GitHub
+        </a>
+      </nav>
+    </div>
+  </header>
+
+  <main class="wrap">
+
+    <!-- Hero -->
+    <section class="hero">
+      <div class="eyebrow">
+        <span class="eyebrow-dot" aria-hidden="true"></span>
+        Accepted &middot; FrontierIR Workshop @ AAAI
+      </div>
+
+      <h1>Repository Evolution as Persistent Retrieval Memory</h1>
+
+      <p class="hero-sub">
+        Zero-LLM AST entity lineage and co-change memory for coding agents.
+      </p>
+
+      <div class="hero-meta">
+        <span class="author"><strong>Pranjal Gulati</strong> &middot; Independent</span>
+        <a class="pill pill-dark" href="https://github.com/DevPranjal/gita" target="_blank" rel="noopener">Code</a>
+        <a class="pill" href="https://pypi.org/project/gita-engine/" target="_blank" rel="noopener">PyPI</a>
+        <a class="pill" href="#cite">Cite</a>
+      </div>
+
+      <div class="demo-frame">
+        <img src="./assets/gita-demo.gif" alt="Gita demo: semantic AST diff, co-change impact, and rename-safe entity context." width="960" height="520" />
+      </div>
+
+      <div class="demo-tags">
+        <span><code>gita diff</code> AST diff + caller alerts</span>
+        <span>&middot;</span>
+        <span><code>gita impact</code> grep-blind co-change</span>
+        <span>&middot;</span>
+        <span><code>gita context</code> rename-safe lineage</span>
+      </div>
+
+      <div class="stats">
+        <div class="stat">
+          <div class="stat-num">&minus;13.9%</div>
+          <div class="stat-label">Uncached tokens</div>
+          <div class="stat-sub">n=80 &middot; p = 1.05&times;10<sup>&minus;6</sup></div>
+        </div>
+        <div class="stat">
+          <div class="stat-num green">+4.65 pp</div>
+          <div class="stat-label">Large-PR Macro F1</div>
+          <div class="stat-sub">&gt;134 LOC &middot; p = 0.0176</div>
+        </div>
+        <div class="stat">
+          <div class="stat-num teal">+40.2%</div>
+          <div class="stat-label">F1 per 10k tokens</div>
+          <div class="stat-sub">4-step causal ablation</div>
+        </div>
+        <div class="stat">
+          <div class="stat-num">0 / 40</div>
+          <div class="stat-label">Temporal leakage</div>
+          <div class="stat-sub">100% indexed &le; head_sha</div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Visual Architecture -->
+    <section id="how">
+      <div class="section-head">
+        <h2>How it works</h2>
+        <span class="head-note">Tree-sitter + SQLite + MCP</span>
+      </div>
+
+      <div class="arch-frame">
+        <svg viewBox="0 0 840 218" role="img" aria-label="Raw Git file scanning versus Gita persistent SQLite retrieval memory">
+          <defs>
+            <marker id="am" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5.5" markerHeight="5.5" orient="auto-start-reverse">
+              <path d="M 0 1 L 10 5 L 0 9 z" fill="#9ca3af"/>
+            </marker>
+            <marker id="ab" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5.5" markerHeight="5.5" orient="auto-start-reverse">
+              <path d="M 0 1 L 10 5 L 0 9 z" fill="#0f4d92"/>
+            </marker>
+          </defs>
+
+          <!-- Baseline -->
+          <text x="8" y="18" font-family="JetBrains Mono, monospace" font-size="10.5" font-weight="600" fill="#858c99">RAW GIT AGENT</text>
+
+          <rect x="8" y="30" width="185" height="52" rx="8" fill="#fcfcfb" stroke="#e2dfd7"/>
+          <text x="100" y="53" text-anchor="middle" font-family="Inter, sans-serif" font-size="12.5" font-weight="600" fill="#111318">Raw Line Diffs</text>
+          <text x="100" y="70" text-anchor="middle" font-family="Inter, sans-serif" font-size="11" fill="#858c99">Format + import noise</text>
+
+          <line x1="193" y1="56" x2="225" y2="56" stroke="#9ca3af" stroke-width="1.5" marker-end="url(#am)"/>
+
+          <rect x="231" y="30" width="200" height="52" rx="8" fill="#fcfcfb" stroke="#e2dfd7"/>
+          <text x="331" y="53" text-anchor="middle" font-family="Inter, sans-serif" font-size="12.5" font-weight="600" fill="#111318">Full-File Reads &amp; Grep</text>
+          <text x="331" y="70" text-anchor="middle" font-family="Inter, sans-serif" font-size="11" fill="#9e3535">Up to 71% of tool tokens</text>
+
+          <line x1="431" y1="56" x2="463" y2="56" stroke="#9ca3af" stroke-width="1.5" marker-end="url(#am)"/>
+
+          <rect x="469" y="30" width="175" height="52" rx="8" fill="#fcfcfb" stroke="#e2dfd7"/>
+          <text x="556" y="53" text-anchor="middle" font-family="Inter, sans-serif" font-size="12.5" font-weight="600" fill="#111318">Transient Context</text>
+          <text x="556" y="70" text-anchor="middle" font-family="Inter, sans-serif" font-size="11" fill="#858c99">Blind to co-change</text>
+
+          <line x1="644" y1="56" x2="676" y2="56" stroke="#9ca3af" stroke-width="1.5" marker-end="url(#am)"/>
+
+          <rect x="682" y="30" width="150" height="52" rx="8" fill="#fcedec" stroke="#e7bcbc"/>
+          <text x="757" y="53" text-anchor="middle" font-family="Inter, sans-serif" font-size="12.5" font-weight="600" fill="#9e3535">Context Bloat</text>
+          <text x="757" y="70" text-anchor="middle" font-family="Inter, sans-serif" font-size="11" fill="#9e3535">More FPs on large PRs</text>
+
+          <!-- Divider -->
+          <line x1="8" y1="106" x2="832" y2="106" stroke="#eae8e1" stroke-dasharray="4 4"/>
+
+          <!-- Gita -->
+          <text x="8" y="131" font-family="JetBrains Mono, monospace" font-size="10.5" font-weight="600" fill="#0f4d92">GITA RETRIEVAL MEMORY</text>
+
+          <rect x="8" y="143" width="185" height="62" rx="8" fill="#f4f8fd" stroke="#adc9e8"/>
+          <text x="100" y="168" text-anchor="middle" font-family="Inter, sans-serif" font-size="12.5" font-weight="600" fill="#0f4d92">Git History (&le; t)</text>
+          <text x="100" y="186" text-anchor="middle" font-family="Inter, sans-serif" font-size="11" fill="#525866">Tree-sitter AST parse</text>
+
+          <line x1="193" y1="174" x2="225" y2="174" stroke="#0f4d92" stroke-width="1.6" marker-end="url(#ab)"/>
+
+          <rect x="231" y="143" width="200" height="62" rx="8" fill="#f4f8fd" stroke="#adc9e8"/>
+          <text x="331" y="168" text-anchor="middle" font-family="Inter, sans-serif" font-size="12.5" font-weight="600" fill="#0f4d92">Local SQLite Index</text>
+          <text x="331" y="186" text-anchor="middle" font-family="Inter, sans-serif" font-size="11" fill="#525866">eid1 lineage + co-change</text>
+
+          <line x1="431" y1="174" x2="463" y2="174" stroke="#0f4d92" stroke-width="1.6" marker-end="url(#ab)"/>
+
+          <rect x="469" y="143" width="175" height="62" rx="8" fill="#f4f8fd" stroke="#adc9e8"/>
+          <text x="556" y="168" text-anchor="middle" font-family="Inter, sans-serif" font-size="12.5" font-weight="600" fill="#0f4d92">6 Budgeted MCP Tools</text>
+          <text x="556" y="186" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="10.2" fill="#525866">diff &middot; impact &middot; context</text>
+
+          <line x1="644" y1="174" x2="676" y2="174" stroke="#0f4d92" stroke-width="1.6" marker-end="url(#ab)"/>
+
+          <rect x="682" y="143" width="150" height="62" rx="8" fill="#ebf6ee" stroke="#9ad1ab"/>
+          <text x="757" y="168" text-anchor="middle" font-family="Inter, sans-serif" font-size="12.5" font-weight="600" fill="#1f6b3b">Pareto Win</text>
+          <text x="757" y="186" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="10.8" font-weight="600" fill="#1f6b3b">&minus;13.9% tok &middot; +4.65 F1</text>
+        </svg>
+
+        <div class="arch-foot">
+          <span>No LLM &middot; No embeddings &middot; No LSP &middot; 100% local</span>
+          <span>40 AACR-Bench v2 PRs &middot; 24 repos &middot; 7 languages</span>
+        </div>
+      </div>
+
+      <details class="disclosure">
+        <summary>Read paper abstract</summary>
+        <div class="abstract-body">
+          Coding agents spend up to 71% of tool-output tokens dumping full files and scanning noisy line-based Git diffs, while missing evolutionary coupling between files that share no static import. <strong>Gita</strong> turns Git commit history into a persistent, deterministic, read-only SQLite retrieval index of AST entities with rename-safe identities (<code>eid1_...</code>), external caller links, and strictly causal (<code>&le; t</code>) co-change graphs exposed via six token-budgeted MCP tools. In a paired, order-counterbalanced, zero-leakage evaluation across 40 AACR-Bench v2 PRs on Claude Opus 5.5 and GPT-6.1-Sol (blinded cross-family judge), Gita cuts uncached input tokens by &minus;13.9% (p = 1.05&times;10<sup>&minus;6</sup>) and billing cost by &minus;9.5% (p = 0.0021), while on large PRs (&gt;134 LOC) simultaneously improving Macro F1 by +4.65 pp (p = 0.0176).
+        </div>
+      </details>
+    </section>
+
+    <!-- Results Visual Gallery -->
+    <section id="results">
+      <div class="section-head">
+        <h2>Paper Results</h2>
+        <span class="head-note">Click any figure to zoom</span>
+      </div>
+
+      <div class="seg-tabs" role="tablist" aria-label="Paper figures">
+        <button class="seg-btn active" role="tab" aria-selected="true" data-tab="headline">Headline</button>
+        <button class="seg-btn" role="tab" aria-selected="false" data-tab="regime">Diff Size</button>
+        <button class="seg-btn" role="tab" aria-selected="false" data-tab="ablation">Ablation</button>
+        <button class="seg-btn" role="tab" aria-selected="false" data-tab="styles">Tool Use</button>
+      </div>
+
+      <!-- 1. Headline -->
+      <div class="tab-panel active" id="panel-headline" role="tabpanel">
+        <div class="fig-box">
+          <div class="fig-zoom" data-zoom="./assets/fig_headline.png">
+            <img src="./assets/fig_headline.png" alt="Headline results across 40 PRs on Claude Opus 5.5 and GPT-6.1-Sol" />
+            <span class="zoom-badge">Zoom</span>
+          </div>
+          <div class="takeaway-bar">
+            <span class="chip good"><strong>Opus 5.5:</strong> +3.30 pp Macro F1 &middot; &minus;13.3% tokens &middot; &minus;20.5% FPs</span>
+            <span class="chip good"><strong>GPT-6.1-Sol:</strong> &minus;14.3% tokens &middot; &minus;8.1% billing</span>
+            <span class="chip"><strong>Holdout (32 PRs):</strong> &minus;13.5%* / &minus;16.5%***</span>
+          </div>
+        </div>
+
+        <details class="disclosure">
+          <summary>View full table</summary>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Model &amp; Arm</th>
+                  <th class="num">Micro F1</th>
+                  <th class="num">Macro F1</th>
+                  <th class="num">Micro P</th>
+                  <th class="num">Uncached Tok</th>
+                  <th class="num">Billing Tok</th>
+                  <th class="num">F1 / 10k</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td>Opus 5.5 &mdash; Raw Git</td>
+                  <td class="num">29.15%</td>
+                  <td class="num">32.04%</td>
+                  <td class="num">39.17%</td>
+                  <td class="num">16,655</td>
+                  <td class="num">40,074</td>
+                  <td class="num">0.175</td>
+                </tr>
+                <tr class="hi">
+                  <td>Opus 5.5 &mdash; Gita</td>
+                  <td class="num">31.82% <span class="pos">+2.67</span></td>
+                  <td class="num">35.34% <span class="pos">+3.30</span></td>
+                  <td class="num">46.79% <span class="pos">+7.62</span></td>
+                  <td class="num">14,439 <span class="pos">&minus;13.3%**</span></td>
+                  <td class="num">35,597 <span class="pos">&minus;11.2%</span></td>
+                  <td class="num">0.220 <span class="pos">+25.9%</span></td>
+                </tr>
+                <tr>
+                  <td>GPT-6.1-Sol &mdash; Raw Git</td>
+                  <td class="num">15.43%</td>
+                  <td class="num">17.00%</td>
+                  <td class="num">25.00%</td>
+                  <td class="num">26,829</td>
+                  <td class="num">45,467</td>
+                  <td class="num">0.058</td>
+                </tr>
+                <tr>
+                  <td>GPT-6.1-Sol &mdash; Gita</td>
+                  <td class="num">15.59% <span class="pos">+0.16</span></td>
+                  <td class="num">17.46% <span class="pos">+0.46</span></td>
+                  <td class="num">25.84% <span class="pos">+0.84</span></td>
+                  <td class="num">23,004 <span class="pos">&minus;14.3%***</span></td>
+                  <td class="num">41,805 <span class="pos">&minus;8.1%**</span></td>
+                  <td class="num">0.068 <span class="pos">+17.8%</span></td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </details>
+      </div>
+
+      <!-- 2. Regime Shift -->
+      <div class="tab-panel" id="panel-regime" role="tabpanel">
+        <div class="fig-box">
+          <div class="fig-zoom" data-zoom="./assets/fig_regime_shift.png">
+            <img src="./assets/fig_regime_shift.png" alt="Diff-size regime shift across 40 PRs and 7 languages" />
+            <span class="zoom-badge">Zoom</span>
+          </div>
+          <div class="takeaway-bar">
+            <span class="chip"><strong>Small/Med (&le;134 LOC):</strong> &minus;15.9%*** tokens at parity</span>
+            <span class="chip good"><strong>Large (&gt;134 LOC):</strong> +4.65 pp Macro F1 (p=0.0176) &middot; &minus;12.5%*** tokens</span>
+            <span class="chip"><strong>Cross-model wins:</strong> cline#5955 &middot; gofr#1355</span>
+          </div>
+        </div>
+      </div>
+
+      <!-- 3. Ablation -->
+      <div class="tab-panel" id="panel-ablation" role="tabpanel">
+        <div class="fig-box">
+          <div class="fig-zoom" data-zoom="./assets/fig_ablation.png">
+            <img src="./assets/fig_ablation.png" alt="Four-step causal ablation ladder on 20 Large PRs" />
+            <span class="zoom-badge">Zoom</span>
+          </div>
+          <div class="takeaway-bar">
+            <span class="chip good"><strong>Monotonic 0 &rarr; 3:</strong> +4.30 pp F1 &middot; &minus;18.3%** tokens &middot; &minus;11.7%** LLM time</span>
+            <span class="chip"><strong>ClickHouse#75218:</strong> 0% &rarr; 50% F1, caller alerts cut &minus;62% vs AST-only</span>
+          </div>
+        </div>
+
+        <details class="disclosure">
+          <summary>View ablation table</summary>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Step (n=20 Large PRs, Opus 5.5)</th>
+                  <th class="num">Micro F1</th>
+                  <th class="num">Micro P</th>
+                  <th class="num">Micro R</th>
+                  <th class="num">Uncached Tok</th>
+                  <th class="num">F1 / 10k</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td>0. Raw Git</td>
+                  <td class="num">29.68%</td>
+                  <td class="num">40.54%</td>
+                  <td class="num">23.40%</td>
+                  <td class="num">21,896</td>
+                  <td class="num">0.136</td>
+                </tr>
+                <tr>
+                  <td>1. + Line Numbers</td>
+                  <td class="num">30.28%</td>
+                  <td class="num">42.86%</td>
+                  <td class="num">23.40%</td>
+                  <td class="num">21,002 (&minus;4.1%)</td>
+                  <td class="num">0.144</td>
+                </tr>
+                <tr>
+                  <td>2. + AST Diff &amp; Noise Filter</td>
+                  <td class="num">30.78%</td>
+                  <td class="num">44.93%</td>
+                  <td class="num">23.40%</td>
+                  <td class="num">19,347 (&minus;11.6%)</td>
+                  <td class="num">0.159</td>
+                </tr>
+                <tr class="hi">
+                  <td>3. Full Indexed Gita</td>
+                  <td class="num">33.97% <span class="pos">+4.30</span></td>
+                  <td class="num">50.75% <span class="pos">+10.21</span></td>
+                  <td class="num">25.53% <span class="pos">+2.13</span></td>
+                  <td class="num">17,881 <span class="pos">&minus;18.3%**</span></td>
+                  <td class="num">0.190 <span class="pos">+40.2%</span></td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </details>
+      </div>
+
+      <!-- 4. Tool Use -->
+      <div class="tab-panel" id="panel-styles" role="tabpanel">
+        <div class="fig-box">
+          <div class="fig-zoom" data-zoom="./assets/fig_tool_attribution.png">
+            <img src="./assets/fig_tool_attribution.png" alt="Tool output attribution across Claude Opus 5.5 and GPT-6.1-Sol" />
+            <span class="zoom-badge">Zoom</span>
+          </div>
+          <div class="takeaway-bar">
+            <span class="chip"><strong>Opus 5.5 (Minimalist):</strong> &minus;23.7% diff &middot; &minus;29.2% search &middot; &minus;2.6% wall time</span>
+            <span class="chip good"><strong>GPT-6.1-Sol (Exploratory):</strong> &minus;31.8% read_file (p=2e&minus;7) &middot; 127 &rarr; 0 raw git</span>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Quickstart -->
+    <section id="quickstart">
+      <div class="section-head">
+        <h2>Quickstart</h2>
+        <span class="head-note">Python 3.11+ &middot; Read-only MCP &middot; MIT</span>
+      </div>
+
+      <div class="code-box">
+        <button class="copy-btn" data-copy="qs-code" type="button">Copy</button>
+        <pre id="qs-code"><span class="c-cmd">pip install</span> gita-engine
+<span class="c-cmd">gita setup</span> <span class="c-flag">--index</span>           <span class="c-dim"># register MCP + build local SQLite index</span>
+<span class="c-cmd">gita diff</span> main...HEAD <span class="c-flag">--budget</span> 1500</pre>
+      </div>
+
+      <div class="tools-strip" aria-label="Six MCP tools">
+        <div class="tool-cell"><code>gita_diff</code><span>Semantic AST diff + callers</span></div>
+        <div class="tool-cell"><code>gita_impact</code><span>Missed co-changed files</span></div>
+        <div class="tool-cell"><code>gita_context</code><span>Source, churn &amp; lineage</span></div>
+        <div class="tool-cell"><code>gita_entity</code><span>Surgical symbol lookup</span></div>
+        <div class="tool-cell"><code>gita_show</code><span>Budgeted hunk expansion</span></div>
+        <div class="tool-cell"><code>gita_related</code><span>Co-change neighborhood</span></div>
+      </div>
+    </section>
+
+    <!-- BibTeX -->
+    <section id="cite">
+      <div class="section-head">
+        <h2>Cite</h2>
+        <span class="head-note">FrontierIR @ AAAI</span>
+      </div>
+
+      <div class="code-box">
+        <button class="copy-btn" data-copy="bib-code" type="button">Copy</button>
+        <pre id="bib-code">@inproceedings{gulati_gita_frontierir,
+  title     = {Gita: Repository Evolution as Persistent Retrieval Memory for Coding Agents},
+  author    = {Gulati, Pranjal},
+  booktitle = {AAAI Workshop on New Frontiers in Information Retrieval (FrontierIR)},
+  url       = {https://github.com/DevPranjal/gita}
+}</pre>
+      </div>
+    </section>
+
+  </main>
+
+  <footer>
+    <div class="wrap footer-row">
+      <span>Pranjal Gulati &middot; MIT License</span>
+      <div class="footer-links">
+        <a href="https://github.com/DevPranjal/gita" target="_blank" rel="noopener">GitHub</a>
+        <a href="https://pypi.org/project/gita-engine/" target="_blank" rel="noopener">PyPI</a>
+        <a href="./docs/">Docs</a>
+      </div>
+    </div>
+  </footer>
+
+  <div class="lightbox" id="lightbox" role="dialog" aria-modal="true" aria-label="Zoomed figure">
+    <img id="lightbox-img" src="" alt="Zoomed paper figure" />
+  </div>
+
+  <script>
+    (function () {
+      const btns = document.querySelectorAll('.seg-btn');
+      const panels = document.querySelectorAll('.tab-panel');
+      btns.forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const target = btn.getAttribute('data-tab');
+          btns.forEach((b) => {
+            const on = b === btn;
+            b.classList.toggle('active', on);
+            b.setAttribute('aria-selected', String(on));
+          });
+          panels.forEach((p) => p.classList.toggle('active', p.id === 'panel-' + target));
+        });
+      });
+
+      document.querySelectorAll('.copy-btn').forEach((btn) => {
+        btn.addEventListener('click', async () => {
+          const el = document.getElementById(btn.getAttribute('data-copy'));
+          if (!el) return;
+          const prev = btn.textContent;
+          try {
+            await navigator.clipboard.writeText(el.innerText.trim());
+            btn.textContent = 'Copied';
+            btn.classList.add('copied');
+            setTimeout(() => { btn.textContent = prev; btn.classList.remove('copied'); }, 1500);
+          } catch {}
+        });
+      });
+
+      const lb = document.getElementById('lightbox');
+      const lbImg = document.getElementById('lightbox-img');
+      document.querySelectorAll('.fig-zoom').forEach((z) => {
+        z.addEventListener('click', () => {
+          lbImg.src = z.getAttribute('data-zoom');
+          lb.classList.add('open');
+        });
+      });
+      lb.addEventListener('click', () => { lb.classList.remove('open'); lbImg.src = ''; });
+      document.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape' && lb.classList.contains('open')) {
+          lb.classList.remove('open'); lbImg.src = '';
+        }
+      });
+    })();
+  </script>
+</body>
+</html>
